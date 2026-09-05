@@ -504,6 +504,51 @@ def _compensation_summary(job: dict[str, Any]) -> Optional[str]:
     return str(summary).strip() or None
 
 
+def _extract_req_id(job: dict[str, Any], provider: str) -> Optional[str]:
+    """The ATS's own stable identifier for this posting, when the payload carries one.
+
+    This feeds `role_sightings.req_id` (see `freshness.py`): a value that
+    changes between sweeps for what still looks like "the same" posting is
+    what lets `repost_count` and `body_drift` tell a genuine repost apart from
+    an ordinary re-fetch. Only an id the provider itself assigns to the
+    posting is used here -- never anything derived from the URL, which would
+    manufacture a fake "repost" the moment a slug or region segment in the URL
+    changed, even though nothing about the posting did.
+
+    Called from inside `normalize_stub` itself, so `req_id` is part of every
+    stub's canonical shape -- not a bolt-on some call sites remember and
+    others forget. `job_api_provider.py`'s own normalizers
+    (`normalize_indeed_job`, `normalize_dice_job`, `_stub_from_extracted`)
+    populate the same key their own way, since they never call this function
+    (their raw payloads have nothing in common with an ATS job dict); see
+    their docstrings for what each of them can actually find.
+
+    - greenhouse: `id` -- the board's own job id (int in the feed, stringified
+      here). Stable for the life of the posting.
+    - ashby: `id` -- a UUID Ashby assigns per posting, present on both the
+      REST `posting-api` shape and the GraphQL `jobPostings` shape used for
+      `non-user-graphql` boards (the query explicitly selects `id`).
+    - lever: `id` -- Lever's own posting UUID.
+    - smartrecruiters and workday: this function returns `None` for them.
+      Both providers' *list* feeds are stripped down before they ever reach
+      `normalize_stub` -- `fetch_smartrecruiters_jobs` builds a synthetic job
+      dict for it (title/location/date only) and `fetch_workday_jobs` passes
+      only `{"title": ...}` -- so there is nothing here to read regardless of
+      what `provider` says. `fetch_smartrecruiters_jobs` sets `req_id`
+      directly from the posting id it already has in hand once the stub
+      exists. Workday's list endpoint carries no requisition id at all; if
+      one turns up later it is on the per-posting detail payload
+      (`jobPostingInfo.jobReqId`), which `_apply_workday_detail` fills in
+      during hydration -- not here, and not synthesized from `externalPath`.
+    """
+    if provider not in ("greenhouse", "ashby", "lever"):
+        return None
+    value = job.get("id")
+    if value is None or str(value).strip() == "":
+        return None
+    return str(value).strip()
+
+
 def normalize_stub(job: dict[str, Any], company: TrackedCompany, provider: str) -> dict[str, Any]:
     title = str(job.get("title") or job.get("text") or "").strip()
     url = str(job.get("url") or job.get("absolute_url") or job.get("jobUrl") or job.get("hostedUrl") or job.get("applyUrl") or "").strip()
@@ -537,6 +582,14 @@ def normalize_stub(job: dict[str, Any], company: TrackedCompany, provider: str) 
         "description_text": description_text or None,
         "provider": provider,
         "sponsorship_policy": company.sponsorship_policy,
+        # The ATS's own stable id for this posting, when the payload carries
+        # one -- see `_extract_req_id`. Part of the canonical stub shape (not
+        # a bolt-on): every stub, from every source this codebase produces
+        # one from, must carry this key so `role_sightings.req_id` and
+        # `freshness.py`'s `repost_count`/`body_drift` work identically
+        # regardless of which tier a posting came from. `None` where no
+        # stable id exists -- never derived from `url`.
+        "req_id": _extract_req_id(job, provider),
     }
 
 
@@ -685,6 +738,13 @@ def fetch_smartrecruiters_jobs(
         stub["source_domain"] = "jobs.smartrecruiters.com"
         stub["detail_url"] = f"https://api.smartrecruiters.com/v1/companies/{identifier}/postings/{posting_id}"
         stub["needs_hydration"] = True
+        # `normalize_stub` was called above with a synthetic job dict (title,
+        # location, date only), so its own `_extract_req_id` never saw the
+        # real payload and always returned None for this provider. The
+        # posting id SmartRecruiters assigned is right here, though, so set
+        # it directly rather than threading the raw payload through
+        # `normalize_stub` for this one field.
+        stub["req_id"] = posting_id
         stubs.append(stub)
     return stubs
 
@@ -712,6 +772,16 @@ def _apply_workday_detail(stub: dict[str, Any], payload: Any) -> None:
         stub["employment_type"] = str(info["timeType"])
     if info.get("externalUrl"):
         stub["apply_url"] = str(info["externalUrl"])
+    # Workday's list feed (`fetch_workday_jobs`) carries no requisition id --
+    # only the per-posting detail payload sometimes does, as `jobReqId`
+    # (Workday's human-readable requisition number, e.g. "R-012345"; distinct
+    # from `jobPostingInfo.id`, which is an internal GUID that is not
+    # guaranteed stable across a repost the way the requisition number is).
+    # Left unset -- not synthesized from `externalPath` -- when the tenant
+    # does not expose it, per `_extract_req_id`'s docstring.
+    job_req_id = str(info.get("jobReqId") or "").strip()
+    if job_req_id:
+        stub["req_id"] = job_req_id
     stub["remote_mode"] = _infer_remote_mode(stub)
 
 

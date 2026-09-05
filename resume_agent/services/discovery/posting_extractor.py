@@ -87,6 +87,11 @@ class ExtractedPosting:
     raw_text: str
     raw_text_hash: str | None
     source_quality: str
+    # schema.org JobPosting.identifier, when the page's JSON-LD carries one --
+    # see `_extract_identifier`. None when the page has no JSON-LD JobPosting
+    # node, or that node has no `identifier` at all. Never derived from the
+    # URL. Feeds `job_api_provider.ingest_posting`'s stub as `req_id`.
+    identifier: str | None
 
 
 def _clean_text(text: str) -> str:
@@ -120,6 +125,38 @@ def _flatten_job_posting(node: dict) -> dict | None:
         for item in graph:
             if isinstance(item, dict) and str(item.get("@type") or "").lower() == "jobposting":
                 return item
+    return None
+
+
+def _extract_identifier(posting: dict) -> str | None:
+    """schema.org `JobPosting.identifier`, in either shape it legitimately takes.
+
+    The spec allows a bare string ("REQ-4821") or a `PropertyValue` object
+    (`{"@type": "PropertyValue", "name": "req", "value": "REQ-4821"}`), and
+    ATS-rendered boards use both -- reading only one shape would work on some
+    boards and silently return None on others, the same failure mode
+    `ats_provider._extract_req_id` was written to avoid for the ATS-swept
+    path. Some boards emit a list of `PropertyValue` objects (one per id
+    scheme); the first with a usable `value` wins. Never derived from the
+    URL, for the same reason `ats_provider._extract_req_id` never is: a
+    URL-derived id would manufacture a fake repost the moment the URL
+    changed, even though nothing about the posting did.
+    """
+    identifier = posting.get("identifier")
+    if isinstance(identifier, str):
+        value = identifier.strip()
+        return value or None
+    if isinstance(identifier, dict):
+        value = identifier.get("value")
+        if value is None:
+            return None
+        value = str(value).strip()
+        return value or None
+    if isinstance(identifier, list):
+        for item in identifier:
+            resolved = _extract_identifier({"identifier": item})
+            if resolved:
+                return resolved
     return None
 
 
@@ -200,12 +237,14 @@ def extract_posting_from_html(url: str, html: str, matched_title_variant: str | 
     remote_mode = "unknown"
     employment_type = "unknown"
     confidence = 0.2
+    identifier = None
 
     for node in _extract_json_ld(soup):
         posting = _flatten_job_posting(node)
         if not posting:
             continue
         title = title or str(posting.get("title") or "").strip()
+        identifier = identifier or _extract_identifier(posting)
         hiring_org = posting.get("hiringOrganization")
         if isinstance(hiring_org, dict):
             company = company or str(hiring_org.get("name") or "").strip()
@@ -295,4 +334,5 @@ def extract_posting_from_html(url: str, html: str, matched_title_variant: str | 
         raw_text=readable_text,
         raw_text_hash=raw_text_hash,
         source_quality=source_quality,
+        identifier=identifier,
     )

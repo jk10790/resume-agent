@@ -137,6 +137,13 @@ def _stub_from_extracted(posting: ExtractedPosting) -> dict[str, Any]:
         "description_text": posting.raw_text or None,
         "provider": "ingest",
         "sponsorship_policy": "unknown",
+        # schema.org `JobPosting.identifier`, when the page's JSON-LD carries
+        # one -- see `posting_extractor._extract_identifier`, which reads
+        # both shapes the field legitimately takes (bare string and
+        # `PropertyValue`). `None` when the page has no JSON-LD JobPosting
+        # node, or that node has no `identifier`. Never derived from `url`,
+        # for the same reason `ats_provider._extract_req_id` never is.
+        "req_id": posting.identifier,
     }
 
 
@@ -181,6 +188,15 @@ def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
     "snippet"). If the live schema differs, only the `_first_present` lookups
     here need updating -- the stub shape and the guardrails downstream do not
     change.
+
+    `req_id` ASSUMPTION: Indeed's own posting key ("jobkey" in its public web
+    UI, where it also happens to appear as the `jk=` query parameter on
+    `viewjob` URLs) is read from a *payload field* ("jobkey"/"job_key"/"id"),
+    never parsed out of `url` -- reading the same value from two places would
+    make it look sourced from the payload while actually being URL-derived,
+    which is exactly what `ats_provider._extract_req_id` refuses to do.
+    Unconfirmed against a live response; `None` if none of these keys are
+    present, which is the honest answer until the schema is verified.
     """
     title = str(_first_present(job, "title", "jobTitle", "job_title") or "").strip()
     company = str(_first_present(job, "company", "companyName", "company_name") or "").strip()
@@ -190,6 +206,7 @@ def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
     posted_at = _first_present(job, "postedAt", "posted_at", "datePosted")
     employment_type = str(_first_present(job, "jobType", "job_type", "employmentType") or "unknown").strip() or "unknown"
     domain = urlparse(url).netloc.lower() if url else "indeed.com"
+    req_id = _first_present(job, "jobkey", "job_key", "jobKey", "id")
     return {
         "title": title,
         "url": url,
@@ -207,6 +224,7 @@ def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
         "description_text": description or None,
         "provider": "indeed",
         "sponsorship_policy": "unknown",
+        "req_id": str(req_id) if req_id not in (None, "") else None,
     }
 
 
@@ -220,6 +238,12 @@ def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
     `sponsorship_policy` when present, since Dice's own filter for it is named
     in the plan as a first-class, structured signal worth keeping rather than
     discarding at normalization time.
+
+    `req_id` ASSUMPTION: Dice job listings are conventionally keyed by a GUID
+    ("id"/"jobId"/"guid" in similar public job-board payloads); read the same
+    way as Indeed's, from a payload field only, never parsed out of `url`.
+    Unconfirmed against a live response -- `None` when none of these keys are
+    present.
     """
     title = str(_first_present(job, "title", "jobTitle", "positionTitle") or "").strip()
     company = str(_first_present(job, "company", "companyName", "employerName") or "").strip()
@@ -234,6 +258,7 @@ def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
         sponsors = job.get("willing_to_sponsor")
     sponsorship_policy = "yes" if sponsors is True else "no" if sponsors is False else "unknown"
     domain = urlparse(url).netloc.lower() if url else "dice.com"
+    req_id = _first_present(job, "id", "jobId", "job_id", "guid", "positionId")
     return {
         "title": title,
         "url": url,
@@ -251,4 +276,5 @@ def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
         "description_text": description or None,
         "provider": "dice",
         "sponsorship_policy": sponsorship_policy,
+        "req_id": str(req_id) if req_id not in (None, "") else None,
     }

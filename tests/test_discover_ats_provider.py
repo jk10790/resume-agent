@@ -7,7 +7,9 @@ from resume_agent.services.discovery.ats_provider import (
     dedupe_survivors,
     _apply_greenhouse_detail,
     _apply_workday_detail,
+    _extract_req_id,
     allowed_title_terms,
+    normalize_stub,
     prune_unreachable_bodies,
     title_term_families,
     fetch_smartrecruiters_jobs,
@@ -635,3 +637,223 @@ def test_lever_feeds_are_pruned_too_despite_their_different_shape():
     pruned = prune_unreachable_bodies(payload, guardrails)
 
     assert pruned[0]["descriptionPlain"] == ""
+
+
+# ---------------------------------------------------------------------------
+# req_id threading (WP5 integration, Task 1): each provider's own stable
+# posting id, carried from the raw payload through to the normalized stub.
+# `role_sightings.req_id` is inert without this -- freshness.py's
+# `repost_count` and `body_drift` silently report 0/False forever if it is
+# never populated. Every assertion below pins the *specific* id from the
+# payload, not merely "is not None" -- and the "no id" cases use a payload
+# that is otherwise completely normal, so a None result can only be
+# explained by the missing/ignored id, not some other branch short-circuiting
+# first.
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_stub_carries_req_id_as_part_of_its_canonical_shape():
+    """`req_id` is part of every stub `normalize_stub` produces -- not a
+    bolt-on a caller has to remember to add. `job_api_provider.py`'s own
+    normalizers (a different work package, same shape contract) populate the
+    same key their own way and are anchored against this shape by
+    `tests/test_job_api_provider.py::test_normalize_stub_reference_shape_sanity`."""
+    company = _company("Example GH", "greenhouse", "https://job-boards.greenhouse.io/example", "https://boards-api.greenhouse.io/v1/boards/example/jobs")
+    job = {"id": 555, "title": "Backend Engineer", "absolute_url": "https://job-boards.greenhouse.io/example/jobs/555"}
+
+    stub = normalize_stub(job, company, "greenhouse")
+
+    assert stub["req_id"] == "555"
+
+
+def test_extract_req_id_reads_the_greenhouse_id_field():
+    assert _extract_req_id({"id": 555}, "greenhouse") == "555"
+
+
+def test_extract_req_id_ignores_the_id_field_for_providers_it_does_not_trust():
+    """smartrecruiters and workday go through a different path entirely (see
+    `_extract_req_id`'s docstring) -- it must not read `id` for them even when
+    one happens to be present in the dict, proving the provider gate is what
+    decides this, not merely the key's absence."""
+    assert _extract_req_id({"id": "should-be-ignored"}, "workday") is None
+    assert _extract_req_id({"id": "should-be-ignored"}, "smartrecruiters") is None
+
+
+def test_extract_req_id_returns_none_when_the_id_key_is_absent():
+    assert _extract_req_id({"title": "Backend Engineer"}, "greenhouse") is None
+
+
+def test_greenhouse_stub_carries_the_boards_own_job_id():
+    payload = {
+        "jobs": [
+            {
+                "id": 987654321,
+                "title": "Senior Backend Engineer",
+                "absolute_url": "https://job-boards.greenhouse.io/example/jobs/987654321",
+                "location": {"name": "Remote - United States"},
+                "updated_at": "2026-04-20T12:00:00Z",
+                "content": "<p>Build APIs and distributed systems.</p>",
+            }
+        ]
+    }
+    company = _company("Example GH", "greenhouse", "https://job-boards.greenhouse.io/example", "https://boards-api.greenhouse.io/v1/boards/example/jobs")
+
+    jobs = fetch_greenhouse_jobs(payload, company)
+
+    assert len(jobs) == 1
+    assert jobs[0]["req_id"] == "987654321"
+
+
+def test_greenhouse_stub_without_an_id_is_none_not_synthesized_from_the_url():
+    payload = {
+        "jobs": [
+            {
+                "title": "Senior Backend Engineer",
+                "absolute_url": "https://job-boards.greenhouse.io/example/jobs/123",
+                "location": {"name": "Remote - United States"},
+                "updated_at": "2026-04-20T12:00:00Z",
+                "content": "<p>Build APIs and distributed systems.</p>",
+            }
+        ]
+    }
+    company = _company("Example GH", "greenhouse", "https://job-boards.greenhouse.io/example", "https://boards-api.greenhouse.io/v1/boards/example/jobs")
+
+    jobs = fetch_greenhouse_jobs(payload, company)
+
+    assert len(jobs) == 1
+    assert jobs[0]["title"] == "Senior Backend Engineer"  # the rest of the stub is normal
+    assert jobs[0]["url"]  # a URL is present and, by construction, unused for req_id
+    assert jobs[0]["req_id"] is None
+
+
+def test_ashby_stub_carries_the_boards_own_job_id():
+    payload = {
+        "jobs": [
+            {
+                "id": "ashby-uuid-1234",
+                "title": "Staff Platform Engineer",
+                "jobUrl": "https://jobs.ashbyhq.com/example/abcd",
+                "location": "Remote (US)",
+                "employmentType": "Full-time",
+                "publishedDate": "2026-04-18T10:00:00Z",
+                "descriptionHtml": "<p>Operate platform systems and developer tooling.</p>",
+            }
+        ]
+    }
+    company = _company("Example Ashby", "ashby", "https://jobs.ashbyhq.com/example", "https://api.ashbyhq.com/posting-api/job-board/example?includeCompensation=true")
+
+    jobs = fetch_ashby_jobs(payload, company)
+
+    assert len(jobs) == 1
+    assert jobs[0]["req_id"] == "ashby-uuid-1234"
+
+
+def test_lever_stub_carries_the_boards_own_job_id():
+    payload = [
+        {
+            "id": "lever-posting-5678",
+            "text": "Principal Software Engineer",
+            "hostedUrl": "https://jobs.lever.co/example/xyz",
+            "applyUrl": "https://jobs.lever.co/example/apply/xyz",
+            "categories": {"location": "New York, NY", "commitment": "Full-time"},
+            "descriptionPlain": "Own backend systems and platform reliability.",
+        }
+    ]
+    company = _company("Example Lever", "lever", "https://jobs.lever.co/example", "https://api.lever.co/v0/postings/example?mode=json")
+
+    jobs = fetch_lever_jobs(payload, company)
+
+    assert len(jobs) == 1
+    assert jobs[0]["req_id"] == "lever-posting-5678"
+
+
+def test_smartrecruiters_stub_carries_the_postings_own_id():
+    postings = [
+        {
+            "id": "sr-posting-42",
+            "name": "Backend Engineer",
+            "company": {"identifier": "example-co"},
+            "location": {"city": "Remote", "region": "REMOTE", "country": "US"},
+            "releasedDate": "2026-04-15T00:00:00Z",
+            "typeOfEmployment": {"label": "Full-time"},
+        }
+    ]
+    company = _company(
+        "Example SR",
+        "smartrecruiters",
+        "https://jobs.smartrecruiters.com/example-co",
+        "https://api.smartrecruiters.com/v1/companies/example-co/postings",
+    )
+
+    jobs = fetch_smartrecruiters_jobs(postings, company)
+
+    assert len(jobs) == 1
+    assert jobs[0]["req_id"] == "sr-posting-42"
+
+
+def test_smartrecruiters_posting_without_id_produces_no_stub_at_all():
+    """Genuinely different from the greenhouse "no id" case: without an id
+    `fetch_smartrecruiters_jobs` cannot build a detail URL and drops the
+    posting outright, so there is no stub with `req_id: None` to check --
+    the posting itself never survives."""
+    postings = [{"name": "No Id Role", "company": {"identifier": "example-co"}}]
+    company = _company(
+        "Example SR",
+        "smartrecruiters",
+        "https://jobs.smartrecruiters.com/example-co",
+        "https://api.smartrecruiters.com/v1/companies/example-co/postings",
+    )
+
+    jobs = fetch_smartrecruiters_jobs(postings, company)
+
+    assert jobs == []
+
+
+def test_workday_list_stub_has_no_req_id_until_hydration_supplies_one():
+    """The Workday list feed carries only a title and `externalPath` -- no
+    requisition id -- so `fetch_workday_jobs` must leave it unset rather than
+    inventing one from `externalPath`."""
+    company = _company(
+        "Example WD",
+        "workday",
+        "https://example.wd1.myworkdayjobs.com/Example",
+        "https://example.wd1.myworkdayjobs.com/wday/cxs/example/Example/jobs",
+    )
+    postings = [{"title": "Senior Backend Engineer", "externalPath": "/job/Remote/Senior-Backend-Engineer_R-12345"}]
+
+    jobs = fetch_workday_jobs(postings, company, company.api_url)
+
+    assert len(jobs) == 1
+    # `normalize_stub` still sets the key (it is part of the canonical
+    # shape), but `_extract_req_id` returns None for workday regardless of
+    # what the (here, title-only) job dict contains -- there is nothing to
+    # read at the list-feed stage.
+    assert jobs[0]["req_id"] is None
+
+
+def test_workday_hydration_fills_in_the_requisition_number():
+    """Once the per-posting detail page is fetched, `jobReqId` (Workday's
+    human-readable requisition number -- distinct from the internal GUID
+    `jobPostingInfo.id`) lands on the stub as `req_id`."""
+    stub = {"provider": "workday", "req_id": None, "location": "", "locations": []}
+    detail_payload = {
+        "jobPostingInfo": {
+            "jobDescription": "<p>Build backend services.</p>",
+            "location": "Remote - United States",
+            "jobReqId": "R-012345",
+            "startDate": "2026-04-01",
+        }
+    }
+
+    _apply_workday_detail(stub, detail_payload)
+
+    assert stub["req_id"] == "R-012345"
+
+
+def test_workday_hydration_leaves_req_id_none_when_the_tenant_exposes_none():
+    stub = {"provider": "workday", "req_id": None, "location": "", "locations": []}
+    detail_payload = {"jobPostingInfo": {"jobDescription": "<p>Build backend services.</p>", "location": "Remote"}}
+
+    _apply_workday_detail(stub, detail_payload)
+
+    assert stub["req_id"] is None

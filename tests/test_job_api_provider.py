@@ -34,6 +34,7 @@ _STUB_KEYS = {
     "description_text",
     "provider",
     "sponsorship_policy",
+    "req_id",
 }
 
 # The same clearance requirement `body_guardrails.exclude` in
@@ -74,6 +75,37 @@ def test_ingest_posting_stub_matches_normalize_stub_shape(monkeypatch):
     assert set(stub.keys()) == _STUB_KEYS
     assert stub["company"] == "Acme"
     assert stub["provider"] == "ingest"
+    # This page carries no JSON-LD at all, so there is nothing for
+    # `posting_extractor._extract_identifier` to read -- genuinely None, not
+    # a value this path forgot to set. In particular NOT derived from the
+    # URL, which is right there in `stub["url"]` and deliberately unused for
+    # this. See `test_ingest_posting_carries_the_json_ld_identifier_as_req_id`
+    # below for the case where the page does carry one.
+    assert stub["req_id"] is None
+
+
+def test_ingest_posting_carries_the_json_ld_identifier_as_req_id(monkeypatch):
+    """Closes the tier C gap: a session-ingested posting whose page emits
+    schema.org JSON-LD with an `identifier` now yields a real `req_id`, the
+    same as an ATS-swept posting does -- see
+    `posting_extractor._extract_identifier` and `tests/test_posting_extractor.py`
+    for the identifier-shape coverage this end-to-end case builds on."""
+    html = """
+    <html><head><title>Backend Engineer at Acme</title>
+    <script type="application/ld+json">
+    {"@context": "https://schema.org/", "@type": "JobPosting", "title": "Backend Engineer",
+     "identifier": {"@type": "PropertyValue", "name": "req", "value": "REQ-4821"},
+     "hiringOrganization": {"@type": "Organization", "name": "Acme"}, "datePosted": "2026-04-01"}
+    </script>
+    </head>
+    <body><main><h1>Backend Engineer</h1><p>Build APIs and distributed services.</p></main></body></html>
+    """
+    monkeypatch.setattr(job_api_provider, "fetch_posting_html", lambda url, timeout=20: html)
+
+    stub = ingest_posting("https://careers.example.com/jobs/backend-engineer")
+
+    assert set(stub.keys()) == _STUB_KEYS
+    assert stub["req_id"] == "REQ-4821"
 
 
 def test_normalize_indeed_job_matches_stub_shape():
@@ -92,6 +124,21 @@ def test_normalize_indeed_job_matches_stub_shape():
     assert stub["provider"] == "indeed"
     assert stub["title"] == "Staff Backend Engineer"
     assert stub["declared_remote_mode"] == "remote"
+    # No "jobkey"/"job_key"/"id" field in this payload -- the `jk=abc123` in
+    # the URL must NOT leak into req_id.
+    assert stub["req_id"] is None
+
+
+def test_normalize_indeed_job_carries_the_jobkey_when_present():
+    stub = normalize_indeed_job(
+        {
+            "title": "Staff Backend Engineer",
+            "company": "Example Co",
+            "url": "https://www.indeed.com/viewjob?jk=abc123",
+            "jobkey": "abc123",
+        }
+    )
+    assert stub["req_id"] == "abc123"
 
 
 def test_normalize_dice_job_matches_stub_shape_and_carries_sponsorship_signal():
@@ -110,6 +157,21 @@ def test_normalize_dice_job_matches_stub_shape_and_carries_sponsorship_signal():
     assert set(stub.keys()) == _STUB_KEYS
     assert stub["provider"] == "dice"
     assert stub["sponsorship_policy"] == "yes"
+    # No "id"/"jobId"/"guid"/"positionId" field in this payload -- the "xyz"
+    # embedded in the URL must NOT leak into req_id.
+    assert stub["req_id"] is None
+
+
+def test_normalize_dice_job_carries_its_id_when_present():
+    stub = normalize_dice_job(
+        {
+            "title": "Senior Platform Engineer",
+            "company": "Example Co",
+            "url": "https://www.dice.com/job-detail/xyz",
+            "id": "dice-guid-999",
+        }
+    )
+    assert stub["req_id"] == "dice-guid-999"
 
 
 def test_fetch_posting_html_refuses_out_of_scope_domains():
