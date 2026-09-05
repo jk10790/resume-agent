@@ -15,6 +15,8 @@ from resume_agent.services.discover_roles_service import (
     DiscoverSearchCriteria,
 )
 from resume_agent.llm.pipeline import PipelineError
+from resume_agent.pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
+from resume_agent.pipelines.resumable import get_run as get_pipeline_run_status
 from resume_agent.services.resume_source import ResumeUnavailable
 from resume_agent.services.llm_service import LLMService
 from resume_agent.storage.user_store import get_user_by_id
@@ -285,3 +287,82 @@ async def open_discovered_role_in_tailor(role_id: int, request: Request):
         raise HTTPException(status_code=404, detail="Discovered role not found")
     except PermissionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+# WP7: the app as review surface -- resolving `/tailor/run/{run_id}` deep links.
+#
+# `GET /roles/{role_id}` above already resolves `/discover/role/{id}` (it is
+# user-scoped via `get_role_detail` -> `get_discovered_role_for_user`, which
+# returns None for both an unknown id and one owned by someone else, so it
+# already 404s exactly the way this module's other lookups do). Nothing new
+# was needed for that route; only the tailor-run route below is new.
+
+_PIPELINE_STEP_BUILDERS = {
+    "evaluate_fit": build_fit_pipeline,
+    "tailor_resume": build_tailor_pipeline,
+}
+
+
+def _pipeline_step_names(pipeline_name: str) -> list[str]:
+    builder = _PIPELINE_STEP_BUILDERS.get(pipeline_name)
+    if builder is None:
+        return []
+    return [step.name for step in builder().steps]
+
+
+def _owns_pipeline_run(row: dict, local_user: dict) -> bool:
+    """Whether `local_user` is the run's owner.
+
+    A run with no `user_id` on it (should not happen for anything started
+    through the app, but the column is nullable) belongs to nobody and is
+    therefore never resolvable via this endpoint -- treated as not found,
+    the same as a run owned by a different user, rather than as public.
+    """
+    owner = row.get("user_id")
+    if owner is None:
+        return False
+    try:
+        return int(owner) == int(local_user["id"])
+    except (TypeError, ValueError):
+        return False
+
+
+@router.get("/tailor-runs/{run_id}")
+async def get_discover_tailor_run(run_id: str, request: Request):
+    """Resolve a `/tailor/run/{run_id}` deep link for the review surface.
+
+    Exposes only what the app needs to show progress: status, the step
+    currently in flight (the first one not yet in `completed_steps` --
+    whichever step raised `NeedsCompletion` last, or failed), and whether the
+    session still owes a completion. Never the stored context, prompts or
+    tape (`pipeline_runs.context_json` / `tape_json`) -- those carry resume
+    and job-description text and are for the session/executor side only, not
+    the browser.
+
+    A run belonging to another user is treated exactly like an unknown run
+    (404), not 403 -- same convention `get_discovered_role` above follows,
+    so this endpoint can't be used to distinguish "not yours" from
+    "does not exist".
+    """
+    local_user = get_local_user(request)
+    row = get_pipeline_run_status(run_id)
+    if not row or not _owns_pipeline_run(row, local_user):
+        raise HTTPException(status_code=404, detail="Tailor run not found")
+
+    completed_steps = list(row.get("completed_steps") or [])
+    step_names = _pipeline_step_names(row.get("pipeline") or "")
+    current_step = next((name for name in step_names if name not in completed_steps), None)
+    pending_task = row.get("pending_task") or {}
+
+    return {
+        "run_id": row["run_id"],
+        "pipeline": row["pipeline"],
+        "status": row["status"],
+        "awaiting_completion": row["status"] == "awaiting_completion",
+        "current_step": current_step,
+        "completed_steps": completed_steps,
+        "pending_task_id": pending_task.get("task_id"),
+        "error": row.get("error"),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }

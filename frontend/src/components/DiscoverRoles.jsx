@@ -137,7 +137,13 @@ function ResultsSkeleton() {
   )
 }
 
-export default function DiscoverRoles({ isAuthenticated, onOpenInTailor }) {
+export default function DiscoverRoles({
+  isAuthenticated,
+  onOpenInTailor,
+  initialRoleId,
+  onConsumedInitialRole,
+  onDetailRoleChange,
+}) {
   const [status, setStatus] = useState({ enabled: false, configured: false, provider: 'none', reason: null })
   const [loadingStatus, setLoadingStatus] = useState(true)
   const [searching, setSearching] = useState(false)
@@ -227,6 +233,30 @@ export default function DiscoverRoles({ isAuthenticated, onOpenInTailor }) {
       cancelled = true
     }
   }, [isAuthenticated, status.configured])
+
+  // Deep-link support (WP7): `/discover/role/{id}` hands this component a
+  // role id from the URL instead of a click. Applied once discovery is known
+  // to be reachable and the user is signed in -- before either is true this
+  // simply waits (it re-runs whenever those flip), so a link opened while
+  // signed out still lands on the right role once sign-in completes, rather
+  // than being silently dropped. `onConsumedInitialRole` clears the seed in
+  // the parent so a later render with the same prop value (e.g. the parent
+  // re-rendering for an unrelated reason) does not reopen a modal the user
+  // has since closed.
+  useEffect(() => {
+    if (initialRoleId === null || initialRoleId === undefined) return
+    if (!isAuthenticated || !status.configured) return
+    setDetailRoleId(initialRoleId)
+    if (typeof onConsumedInitialRole === 'function') onConsumedInitialRole()
+  }, [initialRoleId, isAuthenticated, status.configured]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Mirror which role's detail modal is open (or that none is) up to the
+  // parent so the address bar can reflect it -- opened by click or by deep
+  // link, closed either way. The App-level router is the only thing that
+  // touches `window.location`; this component stays unaware of the URL.
+  useEffect(() => {
+    if (typeof onDetailRoleChange === 'function') onDetailRoleChange(detailRoleId)
+  }, [detailRoleId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadInbox = async (
     state = inboxFilter,
