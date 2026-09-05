@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from resume_agent.llm.pipeline import Pipeline, PipelineError, Step
+from resume_agent.llm.pipeline import Pipeline, PipelineError, PipelineSuspended, Step
 from resume_agent.models.agent_models import ResumeValidation
 from resume_agent.pipelines.context import (
     FitContext,
@@ -63,6 +63,12 @@ def test_a_step_missing_its_input_fails_the_run():
 
 
 def test_an_optional_step_that_fails_does_not_lose_the_run():
+    """An *ordinary* exception in an optional step degrades and the run continues.
+
+    Contrast `test_an_optional_step_that_suspends_stops_the_run_instead_of_degrading`
+    below: only a genuine failure gets this treatment. `PipelineSuspended`
+    does not, regardless of `optional`.
+    """
     pipeline = Pipeline(
         "demo",
         [
@@ -77,6 +83,68 @@ def test_an_optional_step_that_fails_does_not_lose_the_run():
     assert context.c == "C"
     assert run.record_for("flaky").status == "failed"
     assert run.record_for("last").status == "completed"
+
+
+def test_an_optional_step_that_suspends_stops_the_run_instead_of_degrading():
+    """`PipelineSuspended` means "waiting", not "failed" -- `optional` never applies to it.
+
+    An `optional` step tolerates a genuine failure by degrading and letting
+    the run continue (the test above). A suspension is a different thing
+    entirely: the run is not finished and has not failed, so an optional step
+    must not silently swallow it and report success having invented whatever
+    it was waiting on. This is the property the WP1b review found missing --
+    `score_ats`/`humanize` (both optional, in the real tailor pipeline) were
+    swallowing a session's `NeedsCompletion` exactly this way.
+    """
+
+    def _suspend(_context):
+        raise PipelineSuspended("waiting on something external", step="flaky")
+
+    pipeline = Pipeline(
+        "demo",
+        [
+            Step("first", lambda c: {"a": "A"}, produces=("a",)),
+            Step("flaky", _suspend, requires=("a",), optional=True),
+            Step("last", lambda c: {"c": "C"}, produces=("c",)),
+        ],
+    )
+    context = _Ctx()
+
+    with pytest.raises(PipelineSuspended):
+        pipeline.run(context)
+
+    # Not "last" -- the run stopped at the suspended step and never continued
+    # past it, unlike the genuine-failure case above.
+    assert context.c is None
+
+
+def test_an_optional_step_that_suspends_logs_as_suspended_not_as_a_failure(monkeypatch):
+    """A normal suspension must not read as a broken run in the logs.
+
+    `Pipeline.run` raises before it can return its `PipelineRun` (the
+    suspending step is, deliberately, never given a chance to finish), so the
+    step's `StepRecord` can't be inspected from outside afterward -- this
+    checks the same distinction the way an operator watching logs would:
+    `logger.error("Pipeline step failed: ...")` must not fire, and the
+    suspend-specific info line must.
+    """
+    from resume_agent.llm import pipeline as pipeline_module
+
+    errors: List[str] = []
+    infos: List[str] = []
+    monkeypatch.setattr(pipeline_module.logger, "error", lambda msg, **kw: errors.append(msg))
+    monkeypatch.setattr(pipeline_module.logger, "info", lambda msg, **kw: infos.append(msg))
+
+    def _suspend(_context):
+        raise PipelineSuspended("waiting", step="flaky")
+
+    pipeline = Pipeline("demo", [Step("flaky", _suspend, optional=True)])
+
+    with pytest.raises(PipelineSuspended):
+        pipeline.run(_Ctx())
+
+    assert not any("failed" in message.lower() for message in errors)
+    assert any("suspended" in message.lower() for message in infos)
 
 
 def test_a_step_that_does_not_produce_what_it_declared_fails():
