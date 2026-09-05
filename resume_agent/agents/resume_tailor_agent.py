@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from ..models.agent_models import ParsedResume, AnalyzedJD, ATSScore
     from ..models.resume import FitEvaluation
+from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 from ..storage.memory import load_memory
@@ -157,6 +158,11 @@ class ResumeTailorAgent:
                 metrics="\n".join(f"- {m}" for m in metrics),
                 resume_text=resume_text,
             ).strip()
+        except PipelineSuspended:
+            # Not a failure -- the run is waiting on a session completion.
+            # Returning None here would keep the flagged draft and report the
+            # run finished without ever asking for the removal pass.
+            raise
         except Exception as e:
             logger.warning(f"Metric removal pass failed: {e}")
             return None

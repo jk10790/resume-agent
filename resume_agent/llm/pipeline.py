@@ -40,6 +40,27 @@ class PipelineError(RuntimeError):
         self.code = code
 
 
+class PipelineSuspended(PipelineError):
+    """The run is not finished and has not failed -- it is waiting on something external.
+
+    A step raises this to mean "come back to this once external state
+    changes," never "something went wrong." That distinction matters to
+    `Pipeline.run`'s own bookkeeping: the step's `StepRecord` is marked
+    `suspended`, not `failed`; nothing is logged at error level for it; and it
+    is re-raised even through a step declared `optional=True`, because
+    `optional` is a statement about tolerating a *failure* in that step, and a
+    suspension is not one -- silently degrading a suspended optional step
+    would mean the run reports success having quietly invented the very
+    thing it was waiting on.
+
+    This class is deliberately empty of any opinion about *what* a run is
+    waiting on -- a completion from a caller's own model session
+    (`resume_agent.pipelines.resumable.NeedsCompletion`), a pending human
+    approval, anything else a future caller invents. This module is the
+    generic engine; it has no business knowing what a `PreparedTask` is.
+    """
+
+
 @dataclass(frozen=True)
 class Step(Generic[Context]):
     """One unit of work in a pipeline."""
@@ -208,6 +229,19 @@ class Pipeline(Generic[Context]):
                 after = snapshot() if callable(snapshot) else {}
                 delta = _usage_delta(before, after)
                 _merge_usage(run.usage, delta)
+
+                if isinstance(e, PipelineSuspended):
+                    # Not a failure -- ahead of the `optional` check on
+                    # purpose, and logged at info rather than error, so a
+                    # step waiting on a session completion doesn't read as a
+                    # broken run, and an optional step doesn't silently
+                    # invent the thing it was waiting on.
+                    run.steps.append(
+                        StepRecord(name=step.name, status="suspended", duration_ms=duration, error=str(e), usage=delta)
+                    )
+                    logger.info(f"Pipeline step suspended: {step.name}", pipeline=self.name, reason=str(e))
+                    raise
+
                 run.steps.append(
                     StepRecord(name=step.name, status="failed", duration_ms=duration, error=str(e), usage=delta)
                 )

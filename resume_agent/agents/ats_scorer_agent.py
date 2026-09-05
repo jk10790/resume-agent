@@ -6,6 +6,7 @@ This agent ONLY scores - it does NOT modify or tailor anything.
 
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
 from pydantic import ValidationError
+from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 from ..models.agent_models import ATSScore, ATSScoreStructured
@@ -268,6 +269,11 @@ class ATSScorerAgent:
                 technologies=", ".join(analyzed_jd.technologies_needed[:10]),
             )
             return ATSScoreStructured.model_validate(data).model_dump()
+        except PipelineSuspended:
+            # Not a failure -- the run is waiting on a session completion, not
+            # giving up. Let it propagate so the caller can actually supply
+            # one instead of this step quietly inventing a 75/75.
+            raise
         except Exception as e:
             # A missing ATS score degrades the result; it does not invalidate the
             # tailoring, so this stays a soft failure with a neutral placeholder.

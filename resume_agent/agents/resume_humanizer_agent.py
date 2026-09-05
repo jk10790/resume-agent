@@ -3,6 +3,7 @@ Resume Humanizer Agent
 Single responsibility: make tailored resume read more natural and human-written.
 """
 
+from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 
@@ -45,6 +46,11 @@ class ResumeHumanizerAgent:
                 return tailored_resume
 
             return result
+        except PipelineSuspended:
+            # Not a failure -- the run is waiting on a session completion.
+            # Falling back to the un-humanized draft here would report the
+            # run finished without ever having asked for one.
+            raise
         except Exception as e:
             logger.warning(f"Humanizer failed: {e}")
             return tailored_resume
