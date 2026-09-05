@@ -1,0 +1,645 @@
+"""The North Star Brief: a versioned, human-editable spec that compiles into search criteria.
+
+Why this exists: the old `DiscoverSearchCriteria` form could not represent "Staff
+or above, IC track -- a lateral Senior is a step backward", let alone *why*.
+Those criteria were a flat set of dropdown fields with no memory and no room
+for a hard rule that a keyword filter cannot express. The brief replaces the
+form with YAML the user owns and edits directly (see
+`docs/northstar_agentic_discovery.md` section 5): `brief.compile` turns it
+into filters a machine can run, and every rejected role can point back at the
+clause that rejected it -- the "auditable" property the design doc names as
+the whole point of doing this. A brief version is immutable once accepted
+(enforced by `resume_agent.storage.user_store`, not here); editing always
+produces version N+1, never a mutation of N.
+
+The dismissal-to-proposal path exists because personalization done silently is
+the thing `docs/discovery_feature.md` explicitly rules out. A repeated
+dismissal reason becomes a *proposal* -- diffable, cited, rejectable -- never a
+direct write. This module enforces that by construction: the only function in
+it that calls `user_store.save_brief` is the explicit-edit path
+(`save_new_version` / `accept_proposal`); the dismissal path only ever reaches
+`user_store.create_brief_proposal`. See `tests/test_brief_service.py::test_dismissal_flow_never_reaches_save_brief`.
+
+Every model-calling method comes in two forms, because the point of the North
+Star rearchitecture (WP1a) is that judgment can happen in the user's own
+Claude session with no API key configured: a headless form that calls
+`LLMService.run_task` directly, and a session form that returns a
+`PreparedTask` via `LLMService.prepare_task` for the session's own model to
+answer, then records that answer with `resume_agent.llm.session_executor.accept_completion`.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import yaml
+
+from ..llm.session_executor import PreparedTask, accept_completion
+from ..storage import user_store
+from .discovery.role_families import ROLE_FAMILY_EXPANSIONS
+
+# Three or more dismissals citing the *same* stated reason before a brief edit
+# is even considered. Matches the existing "suggestions only after repeated
+# structured signal" rule in docs/discovery_feature.md, and per
+# docs/northstar_implementation_plan.md WP3 this check happens in Python,
+# before any completion (headless or session) is spent.
+PROPOSAL_DISMISSAL_THRESHOLD = 3
+
+# Every field brief.compile.md's response schema declares. compile_brief
+# treats all of these as required: a brief that "compiles" with several of
+# them silently missing would fall back to empty lists everywhere, and an
+# empty criteria set matches everything -- the worst failure mode for a
+# filter, so it is refused outright rather than tolerated.
+_REQUIRED_COMPILE_KEYS = (
+    "role_families",
+    "seniority",
+    "title_positive",
+    "title_negative",
+    "remote_modes",
+    "include_locations",
+    "exclude_locations",
+    "must_have_keywords",
+    "avoid_keywords",
+    "hard_filters",
+    "scoring_emphasis",
+    "research_questions",
+    "core_domain",
+    "centrality_test",
+    "unresolved_tensions",
+)
+
+_LIST_COMPILE_KEYS = (
+    "role_families",
+    "title_positive",
+    "title_negative",
+    "remote_modes",
+    "include_locations",
+    "exclude_locations",
+    "must_have_keywords",
+    "avoid_keywords",
+    "hard_filters",
+    "scoring_emphasis",
+    "research_questions",
+    "unresolved_tensions",
+)
+
+
+class BriefError(ValueError):
+    """A brief, or a brief.compile response, could not be understood.
+
+    Always names the specific problem (malformed YAML, a response that is not
+    a mapping, a missing or mistyped key) so the caller -- a human editing
+    YAML, or an agent retrying a completion -- can fix the actual thing that
+    is wrong, rather than getting a generic parse failure.
+    """
+
+
+@dataclass(frozen=True)
+class CompiledBrief:
+    """The machine-usable half of a compiled brief.
+
+    Holds every field `brief.compile.md`'s schema declares. Some of it maps
+    onto today's `DiscoverSearchCriteria` (`to_search_criteria_kwargs`); the
+    rest -- hard filters, research questions, scoring emphasis, the domain
+    centrality test, named tensions -- has no home there yet and is carried
+    here instead of being silently dropped. `raw` is the untouched parsed
+    payload, so nothing this dataclass does not surface explicitly is ever
+    unrecoverable.
+    """
+
+    role_families: List[str]
+    seniority: str
+    title_positive: List[str]
+    title_negative: List[str]
+    remote_modes: List[str]
+    include_locations: List[str]
+    exclude_locations: List[str]
+    must_have_keywords: List[str]
+    avoid_keywords: List[str]
+    hard_filters: List[Dict[str, str]]
+    scoring_emphasis: List[Dict[str, str]]
+    research_questions: List[Dict[str, str]]
+    core_domain: str
+    centrality_test: str
+    unresolved_tensions: List[str]
+    raw: Dict[str, Any]
+
+    def to_search_criteria_kwargs(self) -> Dict[str, Any]:
+        """The subset of compiled fields `DiscoverSearchCriteria` can hold today.
+
+        TODO(integration): `DiscoverSearchCriteria` in
+        `resume_agent/services/discover_roles_service.py` needs two new fields
+        to stop losing information here -- `hard_filters: list[str]` and
+        `research_questions: list[str]` (see
+        docs/northstar_implementation_plan.md, WP3 "Design"). This module may
+        not edit that file, so those two fields (plus `scoring_emphasis`,
+        `core_domain`, `centrality_test`, `unresolved_tensions`, and the
+        `title_positive`/`title_negative` fragments, none of which the
+        dataclass has room for either) are carried on `CompiledBrief` instead
+        and must be threaded through by whoever adds those fields, not dropped
+        on the floor.
+        """
+        return {
+            "role_families": list(self.role_families),
+            "seniority": self.seniority or "any",
+            "remote_modes": list(self.remote_modes),
+            "include_locations": list(self.include_locations),
+            "exclude_locations": list(self.exclude_locations),
+            "must_have_keywords": list(self.must_have_keywords),
+            "avoid_keywords": list(self.avoid_keywords),
+        }
+
+    def build_search_criteria(self, **overrides: Any):
+        """Build the actual `DiscoverSearchCriteria` the ATS path consumes today."""
+        from .discover_roles_service import DiscoverSearchCriteria
+
+        kwargs = self.to_search_criteria_kwargs()
+        kwargs.update(overrides)
+        return DiscoverSearchCriteria(**kwargs)
+
+
+@dataclass(frozen=True)
+class FilterVerdict:
+    """The outcome of checking one role against a compiled brief's hard filters.
+
+    `clause` is always populated on a rejection -- per
+    docs/northstar_agentic_discovery.md section 5, "every rejected role cites
+    the brief clause that rejected it" is the point of this check, not a side
+    effect of it.
+    """
+
+    accepted: bool
+    clause: Optional[str] = None
+    reason: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# YAML parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_brief_yaml(body_yaml: str) -> Dict[str, Any]:
+    if not isinstance(body_yaml, str) or not body_yaml.strip():
+        raise BriefError("brief body_yaml is empty")
+    try:
+        parsed = yaml.safe_load(body_yaml)
+    except yaml.YAMLError as exc:
+        raise BriefError(f"brief body_yaml is not valid YAML: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise BriefError(
+            f"brief body_yaml must parse to a mapping, got {type(parsed).__name__}"
+        )
+    return parsed
+
+
+def _available_role_families() -> str:
+    return ", ".join(sorted(ROLE_FAMILY_EXPANSIONS.keys()))
+
+
+# ---------------------------------------------------------------------------
+# Compiled-payload validation
+# ---------------------------------------------------------------------------
+
+
+def _compiled_brief_from_payload(payload: Any) -> CompiledBrief:
+    if not isinstance(payload, dict):
+        raise BriefError(
+            f"brief.compile response must be a JSON object, got {type(payload).__name__}"
+        )
+
+    missing = [key for key in _REQUIRED_COMPILE_KEYS if key not in payload]
+    if missing:
+        raise BriefError(
+            "brief.compile response is missing required key(s): " + ", ".join(missing)
+        )
+
+    wrong_type = [key for key in _LIST_COMPILE_KEYS if not isinstance(payload.get(key), list)]
+    if wrong_type:
+        raise BriefError(
+            "brief.compile response fields must be lists, got a non-list value for: "
+            + ", ".join(wrong_type)
+        )
+
+    seniority = str(payload.get("seniority") or "any").strip().lower()
+    core_domain = str(payload.get("core_domain") or "").strip()
+    centrality_test = str(payload.get("centrality_test") or "").strip()
+
+    return CompiledBrief(
+        role_families=[str(item) for item in payload["role_families"]],
+        seniority=seniority,
+        title_positive=[str(item).strip().lower() for item in payload["title_positive"] if str(item).strip()],
+        title_negative=[str(item).strip().lower() for item in payload["title_negative"] if str(item).strip()],
+        remote_modes=[str(item).strip().lower() for item in payload["remote_modes"] if str(item).strip()],
+        include_locations=[str(item).strip() for item in payload["include_locations"] if str(item).strip()],
+        exclude_locations=[str(item).strip() for item in payload["exclude_locations"] if str(item).strip()],
+        must_have_keywords=[str(item).strip() for item in payload["must_have_keywords"] if str(item).strip()],
+        avoid_keywords=[str(item).strip() for item in payload["avoid_keywords"] if str(item).strip()],
+        hard_filters=[item for item in payload["hard_filters"] if isinstance(item, dict)],
+        scoring_emphasis=[item for item in payload["scoring_emphasis"] if isinstance(item, dict)],
+        research_questions=[item for item in payload["research_questions"] if isinstance(item, dict)],
+        core_domain=core_domain,
+        centrality_test=centrality_test,
+        unresolved_tensions=[str(item) for item in payload["unresolved_tensions"]],
+        raw=payload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hard-filter evaluation -- the deterministic slice of a compiled brief
+# ---------------------------------------------------------------------------
+
+# A hard filter's "test" (e.g. "reject roles below Staff level") is prose --
+# there is no interpreter for it. What *is* checkable deterministically from
+# the compiled criteria is exactly the list
+# docs/northstar_implementation_plan.md WP3 names: title fragments, seniority,
+# locations, remote modes, must/avoid keywords. Each check below runs one of
+# those; on a hit it looks for a hard_filters entry whose clause text plausibly
+# names the same criterion (by keyword match) and cites that verbatim, falling
+# back to a clause synthesized from the compiled field itself when no entry
+# matches closely enough. Either way the citation is real: it names the
+# specific brief-derived rule that rejected the role, never a bare "no".
+_SENIORITY_ORDER = {
+    "junior": 0,
+    "mid": 1,
+    "senior": 2,
+    "staff": 3,
+    "principal": 4,
+    "manager": 5,
+    "director": 6,
+}
+
+# Checked in this order (most senior/specific pattern first) so a title like
+# "Senior Manager, Platform" reads as management, not merely senior.
+_SENIORITY_TITLE_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("director", re.compile(r"\b(director|head of|vp|vice president)\b", re.IGNORECASE)),
+    ("manager", re.compile(r"\b(manager|mgr)\b", re.IGNORECASE)),
+    ("principal", re.compile(r"\b(principal|distinguished)\b", re.IGNORECASE)),
+    ("staff", re.compile(r"\bstaff\b", re.IGNORECASE)),
+    ("senior", re.compile(r"\b(senior|sr\.?|lead)\b", re.IGNORECASE)),
+    ("mid", re.compile(r"\bmid(-level)?\b", re.IGNORECASE)),
+    ("junior", re.compile(r"\b(junior|entry[- ]level|associate|intern)\b", re.IGNORECASE)),
+]
+
+_REMOTE_ALIASES = {"remote", "fully_remote", "fully-remote", "distributed"}
+
+
+def _infer_title_seniority(title: str) -> Optional[str]:
+    for band, pattern in _SENIORITY_TITLE_PATTERNS:
+        if pattern.search(title or ""):
+            return band
+    return None
+
+
+def _find_clause(compiled: CompiledBrief, keywords: Iterable[str], fallback: str) -> str:
+    lowered_keywords = [str(kw).lower() for kw in keywords if str(kw).strip()]
+    for entry in compiled.hard_filters:
+        clause = str(entry.get("clause") or "").strip()
+        if clause and any(kw in clause.lower() for kw in lowered_keywords):
+            return clause
+    return fallback
+
+
+def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> FilterVerdict:
+    """Check one role dict against a compiled brief's deterministic hard filters.
+
+    `role` follows the shape `ATSAPIProvider` produces (see
+    `resume_agent/services/discover_roles_service.py`): `job_title`, `company`,
+    `location`, `remote_mode`, `raw_text`. Only the fields present are
+    checked -- a missing field is treated as "no evidence either way", never as
+    a failure, since this function must never invent a rejection the brief
+    cannot support.
+
+    Checks run in this order and stop at the first failure: title_negative,
+    seniority floor, title_positive, remote mode, locations, avoid/must-have
+    keywords. Returns `FilterVerdict(accepted=True)` only if every applicable
+    check passes.
+
+    Seniority floor is deliberately checked *before* title_positive. A brief
+    that sets `level.floor: staff` compiles to both `seniority: staff` and
+    title_positive fragments like `["staff", "principal", "lead"]" -- two
+    independent signals for the same clause. A title like "Senior Backend
+    Engineer" contains none of those fragments, so if title_positive ran
+    first it would reject the role too, and the ordinal seniority-band
+    comparison below would never actually run for that role -- the ranking
+    logic would be dead code, exercised by nothing. Running seniority first
+    means a below-floor title is caught by the mechanism actually built to
+    catch it, not by a coincidental absence of a literal fragment.
+    """
+    title = str(role.get("job_title") or role.get("title") or "")
+    title_lower = title.lower()
+    body_text = str(role.get("raw_text") or role.get("description") or "")
+    haystack = f"{title} {body_text}".lower()
+
+    for fragment in compiled.title_negative:
+        if fragment and fragment in title_lower:
+            clause = _find_clause(
+                compiled, [fragment, "ladder", "management", "title"], f"title excludes '{fragment}'"
+            )
+            return FilterVerdict(False, clause, f"title '{title}' matches excluded fragment '{fragment}'")
+
+    if compiled.seniority and compiled.seniority != "any":
+        required_rank = _SENIORITY_ORDER.get(compiled.seniority)
+        inferred_band = _infer_title_seniority(title)
+        inferred_rank = _SENIORITY_ORDER.get(inferred_band) if inferred_band else None
+        if required_rank is not None and inferred_rank is not None and inferred_rank < required_rank:
+            clause = _find_clause(
+                compiled, ["seniority", "level", compiled.seniority], f"seniority floor: {compiled.seniority}"
+            )
+            return FilterVerdict(
+                False,
+                clause,
+                f"inferred seniority '{inferred_band}' from the title is below the required floor '{compiled.seniority}'",
+            )
+
+    if compiled.title_positive:
+        if not any(fragment in title_lower for fragment in compiled.title_positive):
+            clause = _find_clause(
+                compiled,
+                ["title", "level", "ladder", "seniority"],
+                f"title must contain one of {compiled.title_positive}",
+            )
+            return FilterVerdict(
+                False, clause, f"title '{title}' matches none of the required fragments {compiled.title_positive}"
+            )
+
+    remote_mode = str(role.get("remote_mode") or "").strip().lower()
+    if compiled.remote_modes and remote_mode:
+        allowed = set(compiled.remote_modes)
+        if remote_mode not in allowed:
+            clause = _find_clause(
+                compiled, ["remote", "location"], f"remote mode must be one of {sorted(allowed)}"
+            )
+            return FilterVerdict(False, clause, f"remote mode '{remote_mode}' is not in {sorted(allowed)}")
+
+    location = str(role.get("location") or "").strip().lower()
+    is_remote = remote_mode in _REMOTE_ALIASES
+    if compiled.exclude_locations and location:
+        for excluded in compiled.exclude_locations:
+            if excluded.lower() in location:
+                clause = _find_clause(
+                    compiled, ["location", "exclude", excluded.lower()], f"location excludes '{excluded}'"
+                )
+                return FilterVerdict(False, clause, f"location '{location}' matches excluded location '{excluded}'")
+    if compiled.include_locations and location and not is_remote:
+        if not any(included.lower() in location for included in compiled.include_locations):
+            clause = _find_clause(
+                compiled, ["location", "onsite", "include"], f"location must be one of {compiled.include_locations}"
+            )
+            return FilterVerdict(
+                False, clause, f"location '{location}' matches none of {compiled.include_locations}"
+            )
+
+    for keyword in compiled.avoid_keywords:
+        if keyword.lower() in haystack:
+            clause = _find_clause(compiled, [keyword.lower(), "avoid"], f"avoid keyword '{keyword}'")
+            return FilterVerdict(False, clause, f"posting contains the avoided keyword '{keyword}'")
+
+    if compiled.must_have_keywords:
+        if not any(keyword.lower() in haystack for keyword in compiled.must_have_keywords):
+            clause = _find_clause(
+                compiled, ["must", "domain", "core"], f"must include one of {compiled.must_have_keywords}"
+            )
+            return FilterVerdict(
+                False, clause, f"posting matches none of the required keywords {compiled.must_have_keywords}"
+            )
+
+    return FilterVerdict(True)
+
+
+def filter_roles(compiled: CompiledBrief, roles: Iterable[Dict[str, Any]]) -> Dict[str, List[Any]]:
+    """Partition roles into accepted / rejected, citing the clause for every rejection."""
+    accepted: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    for role in roles:
+        verdict = evaluate_hard_filters(compiled, role)
+        if verdict.accepted:
+            accepted.append(role)
+        else:
+            rejected.append({"role": role, "clause": verdict.clause, "reason": verdict.reason})
+    return {"accepted": accepted, "rejected": rejected}
+
+
+# ---------------------------------------------------------------------------
+# Dismissal grouping -- the threshold check that runs before any model call
+# ---------------------------------------------------------------------------
+
+
+def _dismissal_reason(dismissal: Dict[str, Any]) -> str:
+    # Dismissal records are produced by whichever caller collects feedback
+    # (the MCP `dismiss` tool, WP2); this module does not own that shape, so
+    # it accepts the plausible key names rather than assuming one.
+    return str(dismissal.get("reason") or dismissal.get("dismiss_reason") or dismissal.get("feedback_reason") or "").strip()
+
+
+def _format_dismissals(dismissals: Iterable[Dict[str, Any]]) -> str:
+    lines = []
+    for item in dismissals:
+        company = item.get("company") or "Unknown company"
+        title = item.get("title") or item.get("job_title") or "Unknown title"
+        reason = _dismissal_reason(item)
+        when = item.get("dismissed_at") or item.get("created_at") or ""
+        comment = str(item.get("comment") or "").strip()
+        line = f"- {company} — {title}: \"{reason}\""
+        if when:
+            line += f" ({when})"
+        if comment:
+            line += f" -- {comment}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _qualifying_reason(
+    dismissals: Iterable[Dict[str, Any]],
+) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    """The dismissal reason with >= PROPOSAL_DISMISSAL_THRESHOLD citations, if any.
+
+    Grouping is by normalized (stripped, lowercased) reason text. Returns the
+    largest qualifying group, ties broken by reason text, so this is
+    deterministic; returns None when nothing clears the threshold, which is
+    the caller's signal to make no model call at all.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for item in dismissals:
+        reason = _dismissal_reason(item)
+        key = reason.lower()
+        if not key:
+            continue
+        groups.setdefault(key, []).append(item)
+
+    qualifying = [(key, items) for key, items in groups.items() if len(items) >= PROPOSAL_DISMISSAL_THRESHOLD]
+    if not qualifying:
+        return None
+    qualifying.sort(key=lambda pair: (-len(pair[1]), pair[0]))
+    return qualifying[0]
+
+
+# ---------------------------------------------------------------------------
+# BriefService
+# ---------------------------------------------------------------------------
+
+
+class BriefService:
+    """Compile, version, and propose edits to a user's North Star Brief.
+
+    Construction mirrors `StrategyBriefService`
+    (`resume_agent/services/strategy_brief_service.py`): one `llm_service`
+    dependency, injected rather than constructed here, so tests can pass a
+    stub that never touches a provider or the network.
+    """
+
+    def __init__(self, llm_service):
+        self.llm_service = llm_service
+
+    # -- Versioning: the only paths that call user_store.save_brief ---------
+
+    def save_new_version(self, user_id: int, body_yaml: str) -> Dict[str, Any]:
+        """Create a new, unaccepted brief version from user-authored YAML.
+
+        This is "an explicit user edit" in the sense
+        docs/northstar_implementation_plan.md's WP3 acceptance criteria means:
+        a human wrote or approved this exact YAML. Validates the YAML first so
+        a typo fails loudly here rather than compiling silently into empty
+        criteria later.
+        """
+        _parse_brief_yaml(body_yaml)
+        return user_store.save_brief(user_id, body_yaml)
+
+    def accept_version(self, user_id: int, version: int) -> Dict[str, Any]:
+        return user_store.accept_brief(user_id, version)
+
+    def get_active_brief(self, user_id: int) -> Optional[Dict[str, Any]]:
+        return user_store.get_active_brief(user_id)
+
+    def get_brief_version(self, user_id: int, version: int) -> Optional[Dict[str, Any]]:
+        return user_store.get_brief_version(user_id, version)
+
+    def list_brief_versions(self, user_id: int) -> List[Dict[str, Any]]:
+        return user_store.list_brief_versions(user_id)
+
+    # -- Compilation ----------------------------------------------------
+
+    def compile_brief(self, body_yaml: str) -> CompiledBrief:
+        """Headless compile: calls `llm_service.run_task("brief.compile", ...)` directly."""
+        _parse_brief_yaml(body_yaml)
+        payload = self.llm_service.run_task(
+            "brief.compile",
+            brief_yaml=body_yaml,
+            role_families=_available_role_families(),
+        )
+        return _compiled_brief_from_payload(payload)
+
+    def prepare_compile_brief(self, body_yaml: str) -> PreparedTask:
+        """Session compile, phase 1: render the prompt for the session's own model."""
+        _parse_brief_yaml(body_yaml)
+        return self.llm_service.prepare_task(
+            "brief.compile",
+            brief_yaml=body_yaml,
+            role_families=_available_role_families(),
+        )
+
+    def record_compiled_brief(
+        self, prepare_token: str, completion: str, *, user_id: int, version: int
+    ) -> Dict[str, Any]:
+        """Session compile, phase 2: validate the session's answer and persist it.
+
+        Persists onto the *existing* unaccepted brief version named by
+        `version` (via `user_store.set_brief_criteria`, which itself refuses
+        to touch an already-accepted version) -- it does not create a new
+        version. Creating the version is `save_new_version`'s job, called
+        first with the same `body_yaml` that produced this completion.
+        """
+        payload = accept_completion(prepare_token, completion)
+        compiled = _compiled_brief_from_payload(payload)
+        updated = user_store.set_brief_criteria(user_id, version, compiled.raw)
+        return {"brief": updated, "compiled": compiled}
+
+    # -- Proposals: the only paths that call user_store.create_brief_proposal --
+
+    def propose_brief_edit(
+        self,
+        user_id: int,
+        brief_id: int,
+        body_yaml: str,
+        dismissals: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Headless dismissal-to-proposal: threshold-gated, never a direct write.
+
+        Returns None -- with no model call at all -- when no dismissal reason
+        has reached `PROPOSAL_DISMISSAL_THRESHOLD` citations. When the
+        threshold is met, calls `brief.propose_diff`; the model itself may
+        still decline (`has_proposal: false`, per that prompt's rule 2), in
+        which case this also returns None. Never calls `user_store.save_brief`
+        or any other brief-mutating function -- only
+        `user_store.create_brief_proposal`, on the qualifying dismissals.
+        """
+        match = _qualifying_reason(dismissals)
+        if match is None:
+            return None
+        _reason, matched = match
+        payload = self.llm_service.run_task(
+            "brief.propose_diff",
+            brief_yaml=body_yaml,
+            dismissals=_format_dismissals(matched),
+        )
+        return self._maybe_store_proposal(user_id, brief_id, payload)
+
+    def prepare_propose_brief_edit(
+        self, body_yaml: str, dismissals: List[Dict[str, Any]]
+    ) -> Optional[PreparedTask]:
+        """Session dismissal-to-proposal, phase 1. None below the threshold -- no prompt is even rendered."""
+        match = _qualifying_reason(dismissals)
+        if match is None:
+            return None
+        _reason, matched = match
+        return self.llm_service.prepare_task(
+            "brief.propose_diff",
+            brief_yaml=body_yaml,
+            dismissals=_format_dismissals(matched),
+        )
+
+    def record_brief_edit_proposal(
+        self, prepare_token: str, completion: str, *, user_id: int, brief_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """Session dismissal-to-proposal, phase 2. Only ever writes a proposal row, never the brief."""
+        payload = accept_completion(prepare_token, completion)
+        return self._maybe_store_proposal(user_id, brief_id, payload)
+
+    def _maybe_store_proposal(
+        self, user_id: int, brief_id: int, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(payload, dict):
+            raise BriefError(f"brief.propose_diff response must be a JSON object, got {type(payload).__name__}")
+        if not payload.get("has_proposal"):
+            return None
+        diff_yaml = payload.get("diff_yaml")
+        if not diff_yaml or not str(diff_yaml).strip():
+            raise BriefError("brief.propose_diff response has has_proposal=true but no diff_yaml")
+        return user_store.create_brief_proposal(
+            user_id=user_id,
+            brief_id=brief_id,
+            diff_yaml=str(diff_yaml),
+            rationale=str(payload.get("rationale") or ""),
+            evidence=payload.get("evidence") or [],
+        )
+
+    # -- Turning an accepted proposal into a new version ---------------------
+
+    def accept_proposal(self, user_id: int, proposal_id: int, merged_body_yaml: str) -> Dict[str, Any]:
+        """The only place a `brief_edit_proposal` turns into a new brief version.
+
+        Two steps, both explicit and both already user-approved by the time
+        this is called: mark the proposal accepted, then create version N+1
+        with the merged YAML the user reviewed. Version N is never touched --
+        `save_new_version` (via `user_store.save_brief`) only ever appends.
+        """
+        decided = user_store.decide_brief_proposal(proposal_id, "accepted")
+        new_version = self.save_new_version(user_id, merged_body_yaml)
+        return {"proposal": decided, "brief": new_version}
+
+    def reject_proposal(self, proposal_id: int) -> Dict[str, Any]:
+        return user_store.decide_brief_proposal(proposal_id, "rejected")
+
+    def list_brief_proposals(self, user_id: int, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        return user_store.list_brief_proposals(user_id, status=status)
