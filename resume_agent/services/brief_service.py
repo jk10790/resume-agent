@@ -100,13 +100,13 @@ class BriefError(ValueError):
 class CompiledBrief:
     """The machine-usable half of a compiled brief.
 
-    Holds every field `brief.compile.md`'s schema declares. Some of it maps
-    onto today's `DiscoverSearchCriteria` (`to_search_criteria_kwargs`); the
-    rest -- hard filters, research questions, scoring emphasis, the domain
-    centrality test, named tensions -- has no home there yet and is carried
-    here instead of being silently dropped. `raw` is the untouched parsed
-    payload, so nothing this dataclass does not surface explicitly is ever
-    unrecoverable.
+    Holds every field `brief.compile.md`'s schema declares. Most of it maps
+    onto today's `DiscoverSearchCriteria` (`to_search_criteria_kwargs`),
+    hard filters and research questions included (flattened to plain
+    strings); scoring emphasis, the domain centrality test and named tensions
+    have no home there and stay here instead of being silently dropped. `raw`
+    is the untouched parsed payload, so nothing this dataclass does not
+    surface explicitly is ever unrecoverable.
     """
 
     role_families: List[str]
@@ -129,17 +129,24 @@ class CompiledBrief:
     def to_search_criteria_kwargs(self) -> Dict[str, Any]:
         """The subset of compiled fields `DiscoverSearchCriteria` can hold today.
 
-        TODO(integration): `DiscoverSearchCriteria` in
-        `resume_agent/services/discover_roles_service.py` needs two new fields
-        to stop losing information here -- `hard_filters: list[str]` and
-        `research_questions: list[str]` (see
-        docs/northstar_implementation_plan.md, WP3 "Design"). This module may
-        not edit that file, so those two fields (plus `scoring_emphasis`,
-        `core_domain`, `centrality_test`, `unresolved_tensions`, and the
-        `title_positive`/`title_negative` fragments, none of which the
-        dataclass has room for either) are carried on `CompiledBrief` instead
-        and must be threaded through by whoever adds those fields, not dropped
-        on the floor.
+        `hard_filters` and `research_questions` now have a home there (see
+        docs/northstar_implementation_plan.md, WP3 "Design") and are flattened
+        to the plain strings the dataclass expects -- `clause`/`question`
+        text only, dropping each entry's `test`/`answerable_from` companion
+        field, which has nowhere to go on `DiscoverSearchCriteria` and is not
+        needed to run the deterministic checks in `evaluate_hard_filters`
+        above (that function reads `compiled.hard_filters` off this dataclass
+        directly, not off the criteria object).
+
+        `scoring_emphasis`, `core_domain`, `centrality_test`,
+        `unresolved_tensions`, and the `title_positive`/`title_negative`
+        fragments stay on `CompiledBrief` and are deliberately NOT pushed onto
+        `DiscoverSearchCriteria`: none of them is a field that dataclass has
+        room for, and none is dropped as a result -- `raw` and the typed
+        attributes above still carry them for any caller that needs them (as
+        `evaluate_hard_filters`, `filter_roles` and the triage/brief-compile
+        callers already do). This is a deliberate, load-bearing split, not an
+        oversight -- see the class docstring.
         """
         return {
             "role_families": list(self.role_families),
@@ -149,6 +156,14 @@ class CompiledBrief:
             "exclude_locations": list(self.exclude_locations),
             "must_have_keywords": list(self.must_have_keywords),
             "avoid_keywords": list(self.avoid_keywords),
+            "hard_filters": [
+                clause for entry in self.hard_filters if (clause := str(entry.get("clause") or "").strip())
+            ],
+            "research_questions": [
+                question
+                for entry in self.research_questions
+                if (question := str(entry.get("question") or "").strip())
+            ],
         }
 
     def build_search_criteria(self, **overrides: Any):

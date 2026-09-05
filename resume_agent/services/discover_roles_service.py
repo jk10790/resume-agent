@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import unescape
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Sequence
 from urllib.parse import urlparse
 import sqlite3
 
@@ -30,15 +30,19 @@ from ..storage.user_store import (
     mark_discovery_saved_search_used_for_user,
     record_discovered_role_feedback_for_user,
     record_discovery_suggestion_event_for_user,
+    record_role_sighting,
     save_discovered_role_fit_for_user,
     save_or_merge_discovered_role_for_user,
     save_discovery_saved_search_for_user,
     save_discovery_user_preferences_for_user,
+    set_role_freshness,
+    set_role_triage,
     update_discovered_role_inbox_state_for_user,
 )
 from ..utils.logger import logger
 from .discovery.ats_provider import ATSAPIProvider
 from .discovery.firecrawl_provider import FirecrawlSearchProvider
+from .discovery.freshness import compute_freshness_for_roles
 from .discovery.posting_extractor import (
     ExtractedPosting,
     extract_posting_from_html,
@@ -51,6 +55,7 @@ from .discovery.role_families import (
     matched_family_variant,
 )
 from .discovery.source_catalog import SourceCatalogError, load_source_catalog
+from ..llm.session_executor import PreparedTask, accept_completion, CompletionInvalid
 
 DISCOVERY_PROMPT_VERSION = "v1"
 # v2: extraction confidence is computed per posting instead of a flat 0.88, and
@@ -84,6 +89,17 @@ class DiscoverSearchCriteria:
     prefer_visa_sponsorship: bool = False
     page_size: int = 20
     refresh: bool = False
+    # WP3 (docs/northstar_implementation_plan.md): the two fields
+    # `CompiledBrief.to_search_criteria_kwargs` in brief_service.py has had no
+    # home for since the brief was built. `hard_filters` is prose describing a
+    # deterministic rule already enforced upstream by
+    # `brief_service.evaluate_hard_filters` (see its TODO(integration) comment);
+    # `research_questions` cannot be checked against posting text at all and is
+    # informational only here. Neither is consumed by `_rank_role` or the ATS
+    # gates below -- carrying them is what stops brief_service from losing the
+    # information, not a promise that this dataclass acts on them yet.
+    hard_filters: list[str] | None = None
+    research_questions: list[str] | None = None
 
     def normalized(self) -> dict[str, Any]:
         def norm_text(value: str) -> str:
@@ -105,6 +121,16 @@ class DiscoverSearchCriteria:
             "prefer_visa_sponsorship": bool(self.prefer_visa_sponsorship),
             "page_size": max(1, min(int(self.page_size or settings.discover_max_display_results), settings.discover_max_display_results)),
             "refresh": bool(self.refresh),
+            # Not fed through `norm_text`/`norm_list` like the keyword fields:
+            # those are lowercase substring-matched against posting text, but
+            # a hard filter or research question is prose meant for a human
+            # (or a later model call) to read, and lowercasing/deduping by
+            # normalized value would just as easily collapse two distinct
+            # clauses that happen to normalize the same. Still consistent
+            # with the other list fields in the one way that matters here:
+            # blanks are dropped, and the original strings are preserved.
+            "hard_filters": [str(item).strip() for item in (self.hard_filters or []) if str(item or "").strip()],
+            "research_questions": [str(item).strip() for item in (self.research_questions or []) if str(item or "").strip()],
         }
 
 
@@ -418,6 +444,11 @@ class DiscoverRolesService:
                 "source_quality": "public_ats",
                 "sponsorship_policy": str(stub.get("sponsorship_policy") or "unknown"),
                 "compensation": stub.get("compensation"),
+                # The ATS's own posting id (see `ats_provider._extract_req_id`),
+                # threaded through so `search_roles` can record it on the
+                # sighting it writes for this poll. None for providers/boards
+                # with no stable id -- never synthesized here either.
+                "req_id": stub.get("req_id"),
             }
             cache_key = self._structured_cache_key(canonical_url)
             self.cache.put(
@@ -440,6 +471,7 @@ class DiscoverRolesService:
         extracted["source_quality"] = "public_ats"
         extracted["sponsorship_policy"] = str(stub.get("sponsorship_policy") or "unknown")
         extracted["compensation"] = stub.get("compensation") or extracted.get("compensation")
+        extracted["req_id"] = stub.get("req_id") or extracted.get("req_id")
         if not extracted.get("source_domain"):
             extracted["source_domain"] = stub.get("source_domain") or urlparse(stub["url"]).netloc.lower()
         return extracted
@@ -852,6 +884,7 @@ class DiscoverRolesService:
         ranked = ranked[: settings.discover_max_survivors]
         enriched = self._enrich_roles(ranked)
 
+        sighting_source = getattr(self.provider, "name", None) or "unknown"
         stored_roles = []
         for role in enriched:
             role_payload = {
@@ -861,7 +894,42 @@ class DiscoverRolesService:
                 "last_scraped_at": datetime.now(timezone.utc).isoformat(),
                 "last_ranked_at": datetime.now(timezone.utc).isoformat(),
             }
-            stored_roles.append(save_or_merge_discovered_role_for_user(user_id, role_payload))
+            stored = save_or_merge_discovered_role_for_user(user_id, role_payload)
+            try:
+                # One sighting per role per poll (WP5): `req_id` and
+                # `raw_text_hash` are what let `freshness.py` tell a genuine
+                # repost or body rewrite apart from an ordinary re-fetch. A
+                # role the store just accepted is the product working; a
+                # failure recording the sighting for it must not undo that.
+                record_role_sighting(
+                    stored["id"],
+                    sighting_source,
+                    body_hash=role_payload.get("raw_text_hash"),
+                    req_id=role_payload.get("req_id"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record role sighting; search result is unaffected",
+                    role_id=stored.get("id"),
+                    error=str(exc),
+                )
+            stored_roles.append(stored)
+
+        try:
+            # Batched over everything this poll touched (not just the page
+            # returned below) so `board_duplicates` sees the widest possible
+            # comparison pool. Freshness is evidence decorating a search that
+            # already succeeded, never a reason to lose the results
+            # themselves -- see freshness.py's module docstring and WP5's
+            # acceptance criteria.
+            freshness_by_role = compute_freshness_for_roles(stored_roles)
+            for role_id, evidence in freshness_by_role.items():
+                set_role_freshness(role_id, evidence)
+        except Exception as exc:
+            logger.warning(
+                "Failed to compute/persist freshness for this sweep; results are unaffected",
+                error=str(exc),
+            )
 
         stored_roles.sort(
             key=lambda role: (
@@ -1193,6 +1261,363 @@ class DiscoverRolesService:
         updated = save_discovered_role_fit_for_user(user_id, role_id, evaluation)
         record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
         return {"role": updated, "evaluation": evaluation}
+
+    # -- Session-first fit (WP6): prepare_role_fit / record_role_fit --------
+    #
+    # `evaluate_role_fit` above is untouched and stays the headless path. These
+    # two exist beside it so the *judgement* step -- rendering `fit.evaluate`
+    # and reading its answer -- can happen in the user's own Claude session
+    # instead of a hosted provider, per WP1a's prepare/record protocol
+    # (resume_agent/llm/session_executor.py). Everything upstream of that one
+    # judgement call (loading the resume, parsing it, analysing the JD) stays
+    # exactly as it is today: WP6 is scoped to moving judgement into the
+    # session, not to sessionizing resume parsing or JD analysis, and the
+    # resumable multi-step pipeline that *would* sessionize those too
+    # (resume_agent/pipelines/resumable.py, WP1b) is a separate, already-built
+    # mechanism this service does not reach into here -- these two methods are
+    # the narrower, single-task convenience matching `evaluate_role_fit`'s own
+    # shape, for exactly the case the discovery UI has: one role, one verdict.
+
+    def _fit_understanding_context(
+        self,
+        user_id: int,
+        role: dict[str, Any],
+        role_id: int,
+        *,
+        google_services=None,
+        resume_doc_id: str | None = None,
+        preferred_resume_doc_id: str | None = None,
+        llm_service=None,
+    ):
+        """Everything `fit.evaluate` needs, short of the judgement call itself.
+
+        Runs the identical `FitRequest` / pipeline-prefix `evaluate_role_fit`
+        runs through `ResumeOrchestrator.evaluate_fit` -- `load_profile`,
+        `load_resume`, `understand_inputs` -- stopped one step short of
+        `evaluate_fit` (the step that actually renders `fit.evaluate` and asks
+        a provider). Shared by `prepare_role_fit` and `record_role_fit` so
+        `record_role_fit` can rebuild the exact `analyzed_jd` /
+        `profile_context` that `apply_target_alignment` needs without a second
+        real model call: `ResumeParserAgent.parse` and `JDAnalyzerAgent.analyze`
+        are cached at the agent level on their own inputs
+        (resume_agent/utils/agent_cache.py), so replaying this prefix a second
+        time for the same role and resume is a cache hit, not a second spend.
+        """
+        from ..pipelines.context import FitContext, FitRequest, PipelineServices
+        from ..pipelines.definitions import FIT_STEPS, build_fit_pipeline
+        from .resume_source import ResumeUnavailable, normalize_doc_ids
+
+        jd_text = (role.get("raw_text") or "").strip()
+        if not jd_text:
+            raise ResumeUnavailable(
+                "This role has no stored job description text to evaluate. Open the posting instead.",
+                code="no_jd_text",
+            )
+
+        doc_ids = normalize_doc_ids([resume_doc_id, preferred_resume_doc_id, settings.resume_doc_id])
+        request = FitRequest(
+            jd_text=jd_text,
+            company=role.get("company") or "",
+            job_title=role.get("job_title") or "",
+            job_url=role.get("apply_url") or role.get("canonical_url"),
+            resume_doc_id=doc_ids[0] if doc_ids else None,
+            local_user_id=user_id,
+            discovered_role_id=role_id,
+        )
+        services = PipelineServices(llm_service=llm_service or self.llm_service, google_services=google_services)
+        context = FitContext(request=request, services=services)
+        # FIT_STEPS is ("load_profile", "load_resume", "understand_inputs",
+        # "evaluate_fit"); everything but the last is the deterministic prefix.
+        build_fit_pipeline().run(context, usage_source=services.llm_service, only=FIT_STEPS[:-1])
+        return context
+
+    def prepare_role_fit(
+        self,
+        user_id: int,
+        role_id: int,
+        *,
+        google_services=None,
+        resume_doc_id: str | None = None,
+        preferred_resume_doc_id: str | None = None,
+        llm_service=None,
+    ) -> PreparedTask:
+        """Render `fit.evaluate` for the session's own model to answer (WP6).
+
+        Same task, same inputs `evaluate_role_fit` builds via
+        `FitEvaluatorAgent._analyze_fit` -- the local skill-overlap computation
+        and prompt variables here are byte-for-byte the same code
+        (`_case_insensitive_skill_match`/`_summarize` are imported from
+        `fit_evaluator_agent.py`, not re-implemented), so the session sees
+        exactly the prompt `run_task` would have sent. Pair with
+        `record_role_fit`, which writes the session's answer through the
+        identical persistence path `evaluate_role_fit` uses.
+
+        NOT fully session-first, and worth knowing before relying on it as
+        the keyless path: `_fit_understanding_context` runs the pipeline's
+        `understand_inputs` step, which makes two real headless model calls
+        (`resume.parse`, `jd.analyze`) via `ResumeParserAgent`/`JDAnalyzerAgent`
+        before this method ever renders `fit.evaluate` -- see this method's
+        docstring on `_fit_understanding_context` for why that scope line was
+        drawn deliberately for WP6. With no API key configured and no Ollama
+        reachable, those two calls fail and this method never gets as far as
+        preparing anything. A genuinely keyless fit evaluation -- every model
+        call, including resume parsing and JD analysis, answered by the
+        session -- goes through `resume_agent.pipelines.resumable.start_fit`
+        instead, which suspends on all three calls in turn. Closing that gap
+        for this entry point is tracked separately, not fixed here.
+        """
+        from ..agents.fit_evaluator_agent import _case_insensitive_skill_match, _summarize
+
+        role = get_discovered_role_for_user(user_id, role_id)
+        if not role:
+            raise KeyError("Role not found")
+
+        context = self._fit_understanding_context(
+            user_id,
+            role,
+            role_id,
+            google_services=google_services,
+            resume_doc_id=resume_doc_id,
+            preferred_resume_doc_id=preferred_resume_doc_id,
+            llm_service=llm_service,
+        )
+        parsed_resume = context.parsed_resume
+        analyzed_jd = context.analyzed_jd
+
+        resume_skills = set(parsed_resume.all_skills)
+        resume_skills.update(context.services.confirmed_skills)
+        matching_skills, missing_required = _case_insensitive_skill_match(
+            resume_skills, set(analyzed_jd.required_skills)
+        )
+
+        raw_text = parsed_resume.raw_text or ""
+        education = ", ".join(
+            f"{entry.get('degree', '')} in {entry.get('field', '')}"
+            for entry in (parsed_resume.education or [])[:2]
+        )
+
+        service = llm_service or self.llm_service
+        return service.prepare_task(
+            "fit.evaluate",
+            resume_excerpt=raw_text[:6000] + ("\n[resume truncated]" if len(raw_text) > 6000 else ""),
+            skills_summary=_summarize(parsed_resume.all_skills, 20),
+            skills_count=len(parsed_resume.all_skills),
+            experience_years=parsed_resume.total_years_experience or "Not explicitly stated",
+            job_titles=", ".join(parsed_resume.job_titles[:3]),
+            education=education,
+            required_skills=_summarize(analyzed_jd.required_skills, 15),
+            preferred_skills=", ".join(analyzed_jd.preferred_skills[:10]),
+            required_experience_years=analyzed_jd.required_experience_years or "Not specified",
+            matching_summary=", ".join(matching_skills[:10]) or "None",
+            missing_summary=", ".join(missing_required[:10]) or "None",
+        )
+
+    def record_role_fit(
+        self,
+        user_id: int,
+        role_id: int,
+        prepare_token: str,
+        completion: str,
+        *,
+        google_services=None,
+        resume_doc_id: str | None = None,
+        preferred_resume_doc_id: str | None = None,
+        llm_service=None,
+    ) -> dict[str, Any]:
+        """Validate the session's `fit.evaluate` answer and persist it exactly as `evaluate_role_fit` would.
+
+        `google_services` / `resume_doc_id` / `preferred_resume_doc_id` /
+        `llm_service` are accepted here too, beyond the plan's minimal
+        `(user_id, role_id, prepare_token, completion)` signature, because
+        `apply_target_alignment` needs the same `profile_context` and
+        `analyzed_jd` `prepare_role_fit` built -- and which resume was read is
+        what determines those. Their defaults match `evaluate_role_fit`'s, so
+        a caller that passes the same arguments to both calls (the normal
+        case: one call renders the prompt, the next records the answer, for
+        the same role and resume) needs neither and gets back the exact
+        result `evaluate_role_fit` would have produced.
+
+        Acceptance criterion (WP6): the row this writes is byte-identical to
+        one `evaluate_role_fit` produces for the same role, resume and model
+        answer. See `tests/test_session_triage.py`.
+        """
+        from ..models.agent_models import FitAnalysisStructured
+        from ..models.resume import FitEvaluation
+        from ..pipelines import serialize_evaluation
+        from ..services.archetype_strategy import apply_target_alignment, detect_job_archetype
+
+        # `accept_completion` enforces every top-level key `fit.evaluate.md`'s
+        # schema declares (fit_score, should_apply, confidence, recommendations,
+        # matching_areas, missing_areas) before this method ever sees the
+        # payload -- stricter than the headless path below, where
+        # `FitAnalysisStructured`'s pydantic defaults (e.g. `confidence: 0.5`)
+        # would silently fill in a key Ollama forgot. That gap is intentional
+        # (see docs/northstar_implementation_plan.md's Task 4 heads-up) and is
+        # pinned by `tests/test_session_triage.py`, not accidental leniency.
+        payload = accept_completion(prepare_token, completion)
+        structured = FitAnalysisStructured.model_validate(payload)
+
+        role = get_discovered_role_for_user(user_id, role_id)
+        if not role:
+            raise KeyError("Role not found")
+
+        context = self._fit_understanding_context(
+            user_id,
+            role,
+            role_id,
+            google_services=google_services,
+            resume_doc_id=resume_doc_id,
+            preferred_resume_doc_id=preferred_resume_doc_id,
+            llm_service=llm_service,
+        )
+
+        # Mirrors steps.evaluate_fit() exactly, down to the [:8] truncation and
+        # the reasoning suffix, so a target-alignment adjustment lands the same
+        # way on both paths.
+        evaluation = FitEvaluation(
+            score=structured.fit_score,
+            should_apply=structured.should_apply,
+            confidence=structured.confidence,
+            matching_areas=structured.matching_areas,
+            missing_areas=structured.missing_areas,
+            recommendations=structured.recommendations,
+        )
+
+        preferences = getattr(context.profile_context, "target_archetype_preferences", None)
+        if preferences:
+            evaluation, alignment = apply_target_alignment(
+                evaluation,
+                archetype=detect_job_archetype(context.analyzed_jd),
+                preferences=preferences,
+            )
+            evaluation = FitEvaluation(
+                score=evaluation.score,
+                should_apply=evaluation.should_apply,
+                confidence=evaluation.confidence,
+                matching_areas=evaluation.matching_areas,
+                missing_areas=evaluation.missing_areas,
+                recommendations=evaluation.recommendations[:8],
+                reasoning=f"{evaluation.reasoning or ''} Target alignment: {alignment}.".strip(),
+            )
+
+        evaluation_dict = serialize_evaluation(evaluation)
+        updated = save_discovered_role_fit_for_user(user_id, role_id, evaluation_dict)
+        record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
+        return {"role": updated, "evaluation": evaluation_dict}
+
+    # -- Session-first triage (WP6): prepare_triage / record_triage ---------
+
+    def prepare_triage(
+        self,
+        user_id: int,
+        role_ids: Sequence[int],
+        core_domain: str,
+        centrality_test: str,
+        *,
+        llm_service=None,
+    ) -> PreparedTask:
+        """Render `discover.triage` over a batch of the user's own roles (WP6).
+
+        `core_domain` / `centrality_test` come from the caller's compiled North
+        Star Brief (`brief.compile`'s output, WP3). Resolving *which* brief is
+        active is the MCP layer's job, not this service's -- this method only
+        renders the prompt once told what they are. A `role_id` that does not
+        belong to `user_id`, or does not exist, is silently dropped rather
+        than raising, so one bad id does not sink triage for the rest of a
+        batch; `record_triage`'s exact-id-set check is what then stops a
+        caller from quietly getting fewer verdicts back than it thinks it
+        asked for.
+        """
+        roles = [role for role_id in role_ids if (role := get_discovered_role_for_user(user_id, role_id))]
+        if not roles:
+            raise ValueError("No roles found for the given role_ids")
+
+        postings = json.dumps(
+            [
+                {
+                    "id": role["id"],
+                    "company": role.get("company") or "",
+                    "job_title": role.get("job_title") or "",
+                    "text": str(role.get("raw_text") or "")[:2000],
+                }
+                for role in roles
+            ]
+        )
+
+        service = llm_service or self.llm_service
+        return service.prepare_task(
+            "discover.triage",
+            core_domain=core_domain,
+            centrality_test=centrality_test,
+            postings=postings,
+        )
+
+    def record_triage(
+        self,
+        user_id: int,
+        role_ids: Sequence[int],
+        prepare_token: str,
+        completion: str,
+        *,
+        brief_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate a batch of triage verdicts and persist them via `set_role_triage` (WP6).
+
+        Two checks beyond `accept_completion`'s own JSON-shape validation, both
+        named explicitly in the plan's acceptance criteria: the verdict ids
+        must be *exactly* the batch `prepare_triage` was rendered for (no
+        fewer, no more, no substitutions -- `role_ids` is the batch actually
+        prepared, supplied by the caller since a prepare token alone does not
+        carry it), and every verdict other than "unclear" must carry the quote
+        `discover.triage.md` rule 3 requires. A verdict with no supporting
+        quote is an assertion, not evidence, and is refused rather than
+        stored.
+        """
+        payload = accept_completion(prepare_token, completion)
+        verdicts = payload.get("verdicts") if isinstance(payload, dict) else None
+        if not isinstance(verdicts, list) or not verdicts:
+            raise CompletionInvalid("discover.triage completion has no verdicts")
+
+        expected_ids = {int(role_id) for role_id in role_ids}
+        parsed_verdicts: list[tuple[int, str, str, str]] = []
+        seen_ids: set[int] = set()
+        for entry in verdicts:
+            if not isinstance(entry, dict):
+                raise CompletionInvalid("discover.triage verdict is not an object")
+            try:
+                verdict_id = int(entry.get("id"))
+            except (TypeError, ValueError):
+                raise CompletionInvalid(f"discover.triage verdict has a non-integer id: {entry.get('id')!r}")
+            seen_ids.add(verdict_id)
+            verdict = str(entry.get("verdict") or "").strip().lower()
+            quote = entry.get("quote")
+            quote_text = str(quote).strip() if quote not in (None, "") else ""
+            if verdict != "unclear" and not quote_text:
+                raise CompletionInvalid(
+                    f"discover.triage verdict '{verdict}' for role {verdict_id} has no supporting quote"
+                )
+            parsed_verdicts.append((verdict_id, verdict, quote_text, str(entry.get("reason") or "")))
+
+        if seen_ids != expected_ids:
+            missing = sorted(expected_ids - seen_ids)
+            extra = sorted(seen_ids - expected_ids)
+            raise CompletionInvalid(
+                "discover.triage verdicts do not match the prepared batch "
+                f"(missing: {missing}, unexpected: {extra})"
+            )
+
+        results = [
+            set_role_triage(
+                user_id,
+                verdict_id,
+                verdict,
+                reason,
+                quote=quote_text or None,
+                brief_version=brief_version,
+            )
+            for verdict_id, verdict, quote_text, reason in parsed_verdicts
+        ]
+        return {"roles": results}
 
     def _fit_summary(self, role: dict[str, Any]) -> Optional[dict[str, Any]]:
         if role.get("fit_score") is None:

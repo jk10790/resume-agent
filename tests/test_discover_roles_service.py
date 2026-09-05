@@ -121,6 +121,196 @@ def test_dismissed_roles_stay_dismissed_on_rediscovery(monkeypatch):
     assert second["roles"][0]["inbox_state"] == "dismissed"
 
 
+# ---------------------------------------------------------------------------
+# WP3: DiscoverSearchCriteria gains hard_filters / research_questions
+# ---------------------------------------------------------------------------
+
+
+def test_normalized_criteria_carries_hard_filters_and_research_questions():
+    """The two fields WP3 adds to `DiscoverSearchCriteria` -- carried through
+    `normalized()` like the other list fields (blanks dropped), and every
+    existing field left untouched so the ATS path is unaffected."""
+    criteria = DiscoverSearchCriteria(
+        search_intent="backend",
+        role_families=["software_engineering"],
+        hard_filters=["Staff or above, IC track", "  ", ""],
+        research_questions=["What does the on-call rotation look like?"],
+    )
+
+    normalized = criteria.normalized()
+
+    assert normalized["hard_filters"] == ["Staff or above, IC track"]
+    assert normalized["research_questions"] == ["What does the on-call rotation look like?"]
+    # Untouched: a plain DiscoverSearchCriteria() still normalizes to empty lists.
+    assert DiscoverSearchCriteria().normalized()["hard_filters"] == []
+    assert DiscoverSearchCriteria().normalized()["research_questions"] == []
+
+
+def test_a_compiled_briefs_hard_filters_and_research_questions_survive_the_round_trip():
+    """`CompiledBrief.build_search_criteria()` (brief_service.py) now has
+    somewhere to put `hard_filters`/`research_questions` -- confirm they
+    actually arrive on the `DiscoverSearchCriteria` it builds, flattened from
+    the `{"clause"/"question": ..., ...}` dicts `brief.compile.md`'s schema
+    declares down to the plain strings the dataclass holds, and that they
+    then survive `normalized()` too (blanks dropped, same as every other list
+    field)."""
+    from resume_agent.services.brief_service import CompiledBrief
+
+    compiled = CompiledBrief(
+        role_families=["software_engineering"],
+        seniority="staff",
+        title_positive=["staff", "principal"],
+        title_negative=["manager"],
+        remote_modes=["remote"],
+        include_locations=[],
+        exclude_locations=[],
+        must_have_keywords=[],
+        avoid_keywords=[],
+        hard_filters=[
+            {"clause": "Staff or above, IC track", "test": "title implies staff or higher, IC ladder"},
+            {"clause": "  ", "test": "blank clause must be dropped"},
+        ],
+        scoring_emphasis=[],
+        research_questions=[
+            {"question": "What does the on-call rotation look like?", "answerable_from": "the careers page"},
+        ],
+        core_domain="Backend distributed systems",
+        centrality_test="Responsibilities describe owning backend services.",
+        unresolved_tensions=[],
+        raw={},
+    )
+
+    criteria = compiled.build_search_criteria()
+
+    assert criteria.hard_filters == ["Staff or above, IC track"]
+    assert criteria.research_questions == ["What does the on-call rotation look like?"]
+
+    normalized = criteria.normalized()
+    assert normalized["hard_filters"] == ["Staff or above, IC track"]
+    assert normalized["research_questions"] == ["What does the on-call rotation look like?"]
+    # The other compiled fields (`scoring_emphasis`, `core_domain`, etc.) are
+    # deliberately not on the criteria object at all -- see
+    # `CompiledBrief.to_search_criteria_kwargs`'s docstring.
+    assert not hasattr(criteria, "scoring_emphasis")
+    assert not hasattr(criteria, "core_domain")
+
+
+# ---------------------------------------------------------------------------
+# WP5: search_roles records a sighting per poll and persists freshness
+# ---------------------------------------------------------------------------
+
+
+def _sighting_stub(**overrides) -> dict:
+    base = {
+        "title": "Senior Backend Engineer",
+        "url": "https://example.com/jobs/sighting-1",
+        "company": "Sighting Co",
+        "location": "Remote - United States",
+        "source_domain": "example.com",
+        "source_quality": "public_ats",
+        "posted_at": "2026-04-20T12:00:00Z",
+        "employment_type": "Full-time",
+        "apply_url": "https://example.com/jobs/sighting-1/apply",
+        "description_text": "Build APIs and backend systems. " * 20,
+        "remote_mode": "remote",
+        "matched_filters": ["software_engineering"],
+        "req_id": "GH-424242",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
+    """Task 1 (ats_provider) and Task 2 (search_roles) meet here: the req_id a
+    provider stub carries must actually reach `role_sightings.req_id`, not
+    merely exist somewhere on the stub."""
+    import hashlib
+
+    monkeypatch.setattr(settings, "discover_enabled", True)
+    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
+    monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
+    user = user_store.upsert_google_user(
+        google_sub="discover-sighting-user", email="sighting@example.com", name="Sighting User", picture_url=None,
+    )
+    stub = _sighting_stub()
+    service = DiscoverRolesService(provider=FakeATSProvider([stub]))
+    criteria = DiscoverSearchCriteria(search_intent="backend", role_families=["software_engineering"])
+
+    result = service.search_roles(user["id"], criteria)
+    role_id = result["roles"][0]["id"]
+
+    sightings = user_store.list_role_sightings(role_id)
+    assert len(sightings) == 1
+    assert sightings[0]["req_id"] == "GH-424242"
+    assert sightings[0]["source"] == "ats_api"
+    expected_hash = hashlib.sha256(result["roles"][0]["raw_text"].encode("utf-8")).hexdigest()
+    assert sightings[0]["body_hash"] == expected_hash
+
+    # A second poll of the same posting adds a second sighting rather than
+    # replacing the first -- the sighting history is what freshness reads.
+    service2 = DiscoverRolesService(provider=FakeATSProvider([stub]))
+    service2.search_roles(
+        user["id"],
+        DiscoverSearchCriteria(search_intent="backend", role_families=["software_engineering"], refresh=True),
+    )
+    assert len(user_store.list_role_sightings(role_id)) == 2
+
+
+def test_search_roles_persists_freshness_evidence_for_the_batch(monkeypatch):
+    monkeypatch.setattr(settings, "discover_enabled", True)
+    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
+    monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
+    user = user_store.upsert_google_user(
+        google_sub="discover-freshness-user", email="freshness@example.com", name="Freshness User", picture_url=None,
+    )
+    stub = _sighting_stub(url="https://example.com/jobs/freshness-1", apply_url="https://example.com/jobs/freshness-1/apply")
+    service = DiscoverRolesService(provider=FakeATSProvider([stub]))
+    criteria = DiscoverSearchCriteria(search_intent="backend", role_families=["software_engineering"])
+
+    result = service.search_roles(user["id"], criteria)
+    role_id = result["roles"][0]["id"]
+
+    stored = user_store.get_discovered_role_for_user(user["id"], role_id)
+    freshness = json.loads(stored["freshness_json"] or "{}")
+    assert freshness["sighting_count"] == 1
+    assert freshness["days_since_first_sighting"] == 0
+    assert "summary" in freshness
+
+
+def test_a_freshness_failure_never_costs_the_search_its_results(monkeypatch):
+    """Freshness is evidence decorating a search that already succeeded, not a
+    gate on it (plan WP5/Task 2). A raising `compute_freshness_for_roles`
+    must degrade to no freshness data, not lose the roles the search found."""
+    monkeypatch.setattr(settings, "discover_enabled", True)
+    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
+    monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("freshness backend unavailable")
+
+    monkeypatch.setattr("resume_agent.services.discover_roles_service.compute_freshness_for_roles", _boom)
+
+    user = user_store.upsert_google_user(
+        google_sub="discover-freshness-failure-user",
+        email="freshness-failure@example.com",
+        name="Freshness Failure User",
+        picture_url=None,
+    )
+    stub = _sighting_stub(url="https://example.com/jobs/freshness-2", apply_url="https://example.com/jobs/freshness-2/apply")
+    service = DiscoverRolesService(provider=FakeATSProvider([stub]))
+    criteria = DiscoverSearchCriteria(search_intent="backend", role_families=["software_engineering"])
+
+    result = service.search_roles(user["id"], criteria)
+
+    assert len(result["roles"]) == 1
+    role_id = result["roles"][0]["id"]
+    stored = user_store.get_discovered_role_for_user(user["id"], role_id)
+    assert not stored.get("freshness_json")
+    # And the sighting itself -- an independent piece of evidence recorded
+    # before freshness is ever computed -- still landed.
+    assert len(user_store.list_role_sightings(role_id)) == 1
+
+
 def _seed_role_for_fit(user_id: int, raw_text: str = "Build applied AI systems in Python."):
     return user_store.save_or_merge_discovered_role_for_user(
         user_id,
