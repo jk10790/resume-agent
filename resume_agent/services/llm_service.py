@@ -4,6 +4,7 @@ Supports multiple providers: Ollama, Groq, OpenAI, Anthropic
 """
 
 import json
+import re
 import time
 import hashlib
 from typing import Optional, Dict, Any, List
@@ -13,6 +14,47 @@ from ..utils.logger import logger
 from ..utils.exceptions import LLMError
 from .llm_providers import create_provider, LLMProvider
 from ..storage.cache_store import get_cache_store
+
+
+class JSONExtractionError(ValueError):
+    """No JSON-shaped substring could be found in an LLM response.
+
+    Kept distinct from `json.JSONDecodeError`, which means a candidate *was*
+    located -- as-is, inside a ```json fence, or as the first bare `{...}`
+    span -- but failed to parse. Callers (`invoke_structured`,
+    `resume_agent.llm.session_executor.accept_completion`) rely on being able
+    to tell "nothing JSON-shaped here" apart from "something here, and it's
+    broken".
+    """
+
+
+def extract_json_response(text: str) -> Dict[str, Any]:
+    """Locate and parse a JSON object in free-form LLM output.
+
+    The single home for the tolerance `invoke_structured` has always applied:
+    parse the text as-is, then a ```json fenced block, then the first
+    brace-delimited object anywhere in the text. Do not duplicate this logic
+    elsewhere -- both `invoke_structured` below and
+    `resume_agent.llm.session_executor.accept_completion` call this function.
+
+    A `json.JSONDecodeError` raised while parsing a *located* candidate (the
+    fenced or bare-brace cases) is intentionally not caught here; it
+    propagates so a caller can distinguish that from `JSONExtractionError`.
+    """
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    fence_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
+    if fence_match:
+        return json.loads(fence_match.group(1))
+
+    bare_match = re.search(r'\{.*\}', text, re.DOTALL)
+    if bare_match:
+        return json.loads(bare_match.group(0))
+
+    raise JSONExtractionError(f"No JSON object found in response: {text[:200]}")
 
 
 class LLMService:
@@ -384,6 +426,23 @@ class LLMService:
             return self.invoke_structured(messages, tier=task.tier, use_cache=task.cache)
         return self.invoke_with_retry(messages, use_cache=task.cache, tier=task.tier)
 
+    def prepare_task(self, task_id: str, **variables: Any):
+        """Render a registered task and stop -- for the session, not a provider, to answer.
+
+        Does exactly what `run_task` does up to `task.render(**variables)`:
+        same `get_task`, same `render`, same `TaskError` on a missing
+        variable. It never calls `self.provider` and makes no network call.
+        Returns a `resume_agent.llm.session_executor.PreparedTask` carrying
+        the rendered messages and a signed `prepare_token` that ties a later
+        completion back to this exact rendering.
+        """
+        from ..llm.tasks import get_task
+        from ..llm.session_executor import build_prepared_task
+
+        task = get_task(task_id)
+        messages = task.render(**variables)
+        return build_prepared_task(task, messages)
+
     def invoke_structured(
         self,
         messages: List[BaseMessage],
@@ -426,23 +485,8 @@ class LLMService:
                 
                 # Try to extract JSON from response
                 try:
-                    # Try parsing as-is
-                    parsed = json.loads(response_text)
-                    return parsed
-                except json.JSONDecodeError:
-                    # Try extracting JSON from markdown code blocks
-                    import re
-                    json_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', response_text, re.DOTALL)
-                    if json_match:
-                        parsed = json.loads(json_match.group(1))
-                        return parsed
-                    
-                    # Try finding JSON object in text
-                    json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
-                    if json_match:
-                        parsed = json.loads(json_match.group(0))
-                        return parsed
-                    
+                    return extract_json_response(response_text)
+                except JSONExtractionError:
                     # If we're on the last validation attempt, raise error
                     if validation_attempt >= validation_retries:
                         raise LLMError(
