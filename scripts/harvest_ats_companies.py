@@ -10,8 +10,18 @@ its index rather than scraped from anyone's site.
         --providers greenhouse ashby --out config/harvested_companies.yml
 
 Output is a catalog fragment. Review it, then merge the companies you want into
-config/discovery_sources.yml — this deliberately does not write that file, since
-sponsorship_policy and tags are hand-curated judgements.
+config/discovery_sources.yml — this deliberately does not write that file, or
+the `companies` table, since sponsorship_policy and tags are hand-curated
+judgements and a Common Crawl token is an unverified guess at a scale
+`resolve_company_boards.py`'s per-name resolution never operates at. Once you
+have picked the tokens worth tracking, resolve them properly with
+`resolve_company_boards.py --names-file` (or `company_add` in a session),
+which does write into the `companies` table.
+
+The token-verification step below (`--verify`) reuses
+`company_resolver.probe_board` — the same "does this URL resolve to a live
+board with postings" rule `resolve_company_boards.py` uses — rather than
+re-implementing the postings count here.
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 import re
 import sys
 import time
@@ -28,6 +39,10 @@ from urllib.parse import quote
 
 import requests
 import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from resume_agent.services.discovery.company_resolver import probe_board  # noqa: E402
 
 
 CDX_ENDPOINT = "https://index.commoncrawl.org/{crawl}-index"
@@ -158,24 +173,14 @@ def verify_token(provider: str, token: str, timeout: int) -> int | None:
     """Return the live posting count, or None if the board does not resolve.
 
     Worth doing: Common Crawl is a snapshot, so a meaningful share of harvested
-    tokens are boards that have since moved or closed.
+    tokens are boards that have since moved or closed. Delegates the actual GET
+    and "a hit must have postings" rule to `company_resolver.probe_board`, the
+    same function `resolve_company_boards.py` uses, so both scripts agree on
+    what counts as a live board.
     """
     api_url = PROVIDERS[provider]["api_url"].format(token=token)
-    try:
-        response = requests.get(api_url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-        if not response.ok:
-            return None
-        payload = response.json()
-    except Exception:
-        return None
-
-    if isinstance(payload, list):
-        return len(payload)
-    if isinstance(payload, dict):
-        for key in ("jobs", "content"):
-            if isinstance(payload.get(key), list):
-                return len(payload[key])
-    return None
+    attempt = probe_board(provider, api_url, timeout=timeout)
+    return attempt.postings if attempt.ok else None
 
 
 def main() -> int:

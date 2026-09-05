@@ -1,6 +1,6 @@
 # Makefile for common tasks
 
-.PHONY: help install test lint format clean setup ui api frontend dev
+.PHONY: help install test lint format clean setup ui api frontend dev export-catalog
 
 PYTHON ?= $(shell if [ -x "./.venv/bin/python" ]; then printf '%s' "./.venv/bin/python"; else command -v python; fi)
 
@@ -16,6 +16,7 @@ help:
 	@echo "  make format     - Format code"
 	@echo "  make clean      - Clean cache and build files"
 	@echo "  make setup      - Run setup script"
+	@echo "  make export-catalog - Write the companies table back to config/discovery_sources.yml"
 
 install:
 	$(PYTHON) -m pip install -r requirements.txt
@@ -91,6 +92,10 @@ clean:
 
 setup:
 	$(PYTHON) scripts/setup_env.py
+
+export-catalog:
+	@echo "Exporting the companies table back to config/discovery_sources.yml..."
+	$(PYTHON) -c "from resume_agent.services.discovery.company_resolver import export_catalog_to_yaml; export_catalog_to_yaml('config/discovery_sources.yml')"
 
 ui: ## Run FastAPI + React UI (new)
 	@echo "Starting Resume Agent (FastAPI + React)..."

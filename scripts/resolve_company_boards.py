@@ -6,99 +6,40 @@ so the clearance, sponsorship and discipline filters cannot run on them, and
 their pool skews heavily toward staffing agencies.
 
 They are useful for a different job — telling you which *companies* are hiring
-for your profile. This script takes those company names and finds the public ATS
-board for each, so they can be added to the catalog and read properly from then
-on.
+for your profile. This script takes those company names, finds the public ATS
+board for each via `resume_agent.services.discovery.company_resolver.resolve_company`
+(candidate-token probing across greenhouse / ashby / lever / smartrecruiters),
+and writes a resolved company into the `companies` table (`added_by='script'`)
+so it is picked up the next time the catalog is exported or a search runs.
 
     python scripts/resolve_company_boards.py --names "Alarm.com" "Squarespace" \
         --out config/resolved_companies.yml
 
     python scripts/resolve_company_boards.py --names-file names.txt --merge
+
+The resolution logic itself (candidate tokens, provider probes, the
+"a hit must actually have postings" rule) lives in `company_resolver.py`; this
+script is only the CLI shell around it, plus the optional YAML review file
+(`--out`) and catalog merge (`--merge`) that predate the `companies` table and
+are kept for anyone still reviewing catalog growth as a file diff.
 """
 
 from __future__ import annotations
 
 import argparse
-import re
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-import requests
-import yaml
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-USER_AGENT = "ResumeAgent-BoardResolver/1.0"
+import yaml  # noqa: E402
 
-PROBES = [
-    (
-        "greenhouse",
-        "https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true",
-        "https://job-boards.greenhouse.io/{token}",
-    ),
-    (
-        "ashby",
-        "https://api.ashbyhq.com/posting-api/job-board/{token}?includeCompensation=true",
-        "https://jobs.ashbyhq.com/{token}",
-    ),
-    (
-        "lever",
-        "https://api.lever.co/v0/postings/{token}?mode=json",
-        "https://jobs.lever.co/{token}",
-    ),
-    (
-        "smartrecruiters",
-        "https://api.smartrecruiters.com/v1/companies/{token}/postings",
-        "https://jobs.smartrecruiters.com/{token}",
-    ),
-]
-
-
-def candidate_tokens(name: str) -> list[str]:
-    """Board tokens a company plausibly uses, most likely first."""
-    cleaned = re.sub(r"\b(inc|llc|corp|corporation|ltd|limited|co|company|group|technologies|holdings)\b\.?", " ", name, flags=re.IGNORECASE)
-    words = re.findall(r"[A-Za-z0-9]+", cleaned)
-    if not words:
-        return []
-    joined = "".join(words).lower()
-    hyphenated = "-".join(word.lower() for word in words)
-    return list(dict.fromkeys([joined, hyphenated, words[0].lower()]))
-
-
-def count_postings(payload: object) -> int | None:
-    if isinstance(payload, list):
-        return len(payload)
-    if isinstance(payload, dict):
-        for key in ("jobs", "content"):
-            if isinstance(payload.get(key), list):
-                return len(payload[key])
-    return None
-
-
-def resolve(name: str, timeout: int) -> dict | None:
-    for token in candidate_tokens(name):
-        for provider, api_template, careers_template in PROBES:
-            api_url = api_template.format(token=token)
-            try:
-                response = requests.get(api_url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-                if not response.ok:
-                    continue
-                postings = count_postings(response.json())
-            except Exception:
-                continue
-            # An empty board is indistinguishable from a wrong guess, so a hit
-            # has to actually contain postings.
-            if postings:
-                return {
-                    "name": name,
-                    "enabled": True,
-                    "provider": provider,
-                    "careers_url": careers_template.format(token=token),
-                    "api_url": api_url,
-                    "tags": ["resolved"],
-                    "sponsorship_policy": "unknown",
-                    "observed_postings": postings,
-                }
-    return None
+from resume_agent.services.discovery.company_resolver import (  # noqa: E402
+    ResolutionResult,
+    resolve_company,
+)
 
 
 def main() -> int:
@@ -109,7 +50,7 @@ def main() -> int:
     parser.add_argument("--out", default="config/resolved_companies.yml")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=15)
-    parser.add_argument("--merge", action="store_true")
+    parser.add_argument("--merge", action="store_true", help="also merge resolved companies into --catalog")
     args = parser.parse_args()
 
     names = list(args.names)
@@ -121,27 +62,45 @@ def main() -> int:
     if not names:
         parser.error("give --names or --names-file")
 
-    resolved: list[dict] = []
+    resolved: list[ResolutionResult] = []
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures = {executor.submit(resolve, name, args.timeout): name for name in names}
+        futures = {
+            executor.submit(resolve_company, name, timeout=args.timeout, added_by="script"): name
+            for name in names
+        }
         for future in as_completed(futures):
             name = futures[future]
             try:
                 result = future.result()
-            except Exception:
-                result = None
-            if result:
+            except Exception as exc:
+                print(f"  {'error':16}       | {name}: {exc}", file=sys.stderr)
+                continue
+            if result.resolved and result.company:
+                provider = result.company.get("provider", "")
+                print(f"  {provider:16}       | {name}", file=sys.stderr)
                 resolved.append(result)
-                print(f"  {result['provider']:16} {result['observed_postings']:5} postings | {name}", file=sys.stderr)
             else:
-                print(f"  {'no board found':16}       | {name}", file=sys.stderr)
+                tried = ", ".join(result.providers_tried) or "no candidate tokens"
+                print(f"  {'no board found':16}       | {name} (tried: {tried})", file=sys.stderr)
 
-    print(f"\nresolved {len(resolved)} of {len(names)}", file=sys.stderr)
+    print(f"\nresolved {len(resolved)} of {len(names)} (written to the companies table, added_by='script')", file=sys.stderr)
     if not resolved:
         return 0
 
+    entries = [
+        {
+            "name": result.company["name"],
+            "enabled": True,
+            "provider": result.company["provider"],
+            "careers_url": result.company["careers_url"],
+            "api_url": result.company["api_url"],
+            "tags": list(result.company.get("tags") or ["resolved"]),
+            "sponsorship_policy": result.company.get("sponsorship_policy") or "unknown",
+        }
+        for result in resolved
+    ]
     Path(args.out).write_text(
-        yaml.safe_dump({"version": 1, "tracked_companies": resolved}, sort_keys=False, allow_unicode=True),
+        yaml.safe_dump({"version": 1, "tracked_companies": entries}, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
     print(f"wrote {args.out}", file=sys.stderr)
@@ -153,10 +112,9 @@ def main() -> int:
     raw = yaml.safe_load(catalog_path.read_text())
     known = {company.get("api_url") for company in raw["tracked_companies"]}
     added = 0
-    for company in resolved:
-        if company["api_url"] in known:
+    for entry in entries:
+        if entry["api_url"] in known:
             continue
-        entry = {key: value for key, value in company.items() if key != "observed_postings"}
         raw["tracked_companies"].append(entry)
         added += 1
     catalog_path.write_text(
