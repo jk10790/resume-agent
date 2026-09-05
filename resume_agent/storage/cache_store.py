@@ -149,6 +149,50 @@ class SQLiteCacheStore:
         finally:
             conn.close()
 
+    def sweep_expired(self, namespace: Optional[str] = None) -> int:
+        """Delete every entry past its TTL, not only ones read again.
+
+        `peek` drops an expired row when that exact key is looked up, which
+        never happens for a company dropped from the catalog or a query nobody
+        repeats. Discovery feeds are megabytes each, so those rows were the
+        bulk of the database: 425 MB across 319 rows, all of them expired.
+        """
+        now = _utcnow()
+        conn = get_db_connection()
+        try:
+            if namespace:
+                cursor = conn.execute(
+                    "DELETE FROM cache_entries WHERE expires_at IS NOT NULL AND expires_at <= ? AND namespace = ?",
+                    (now, namespace),
+                )
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM cache_entries WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                    (now,),
+                )
+            conn.commit()
+            return cursor.rowcount or 0
+        finally:
+            conn.close()
+
+    def reclaim_space(self, min_free_pages: int = 1000) -> bool:
+        """VACUUM when deletions have left enough free pages to be worth it.
+
+        SQLite keeps freed pages in the file, so sweeping megabytes of feed
+        cache does not shrink the database on its own. VACUUM rewrites it, and
+        takes a write lock while it does -- call it from maintenance, never
+        from a request.
+        """
+        conn = get_db_connection()
+        try:
+            free_pages = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            if free_pages < min_free_pages:
+                return False
+            conn.execute("VACUUM")
+            return True
+        finally:
+            conn.close()
+
     def delete_namespace(self, namespace: str) -> None:
         conn = get_db_connection()
         try:

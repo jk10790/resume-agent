@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from unittest.mock import Mock
@@ -292,3 +293,138 @@ def test_ladder_codes_are_read_from_the_title_only():
     service = DiscoverRolesService.__new__(DiscoverRolesService)
 
     assert service._infer_seniority("Backend Engineer", "You will report to an L6 and partner with IC5s") == "unknown"
+
+
+def test_enrichment_budget_describes_the_rest_instead_of_dropping_it():
+    """Survivors past the LLM call budget still come back, via the fallback."""
+    class _LLM:
+        provider_name = model_name = "fake"
+
+        def run_task(self, task, **kwargs):
+            items = json.loads(kwargs["postings"])
+            return json.dumps([
+                {"id": item["id"], "tldr": "modelled", "archetype": "unknown",
+                 "seniority": "mid", "remote_mode": "remote", "possible_blockers": []}
+                for item in items
+            ])
+
+    class _NoCache:
+        def get(self, *args, **kwargs):
+            return None
+
+        def put(self, *args, **kwargs):
+            return None
+
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    service.llm_service = _LLM()
+    service.cache = _NoCache()
+    roles = [
+        {"canonical_url": f"https://example.com/{index}", "raw_text": "Build APIs. " * 40,
+         "raw_text_hash": str(index), "job_title": "Backend Engineer", "company": "Example"}
+        for index in range(30)
+    ]
+
+    enriched = service._enrich_roles(roles)
+
+    assert len(enriched) == len(roles)
+    budget = settings.discover_enrichment_batch_size * settings.discover_max_enrichment_calls
+    assert sum(1 for role in enriched if role["tldr"] == "modelled") == budget
+    assert all(role.get("tldr") for role in enriched)
+
+
+def test_archetype_reads_the_title_before_the_body():
+    """Almost every posting mentions "software engineer" somewhere in its body."""
+    body = "You will work alongside software engineers and product engineers."
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+
+    assert service._cheap_archetype(body, None, "Staff ML Engineer") == "data_ml_ai"
+    assert service._cheap_archetype(body, None, "Senior Site Reliability Engineer") == "platform_infrastructure"
+    assert service._cheap_archetype(body, None, "Staff Software Engineer, Backend") == "software_engineering"
+
+
+def test_extraction_confidence_reflects_what_was_actually_resolved():
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    body = "Build APIs. " * 200
+
+    complete = service._ats_extraction_confidence(
+        {"locations": ["Boston, MA"], "posted_at": "2026-08-01T00:00:00Z",
+         "company": "Example", "title": "Backend Engineer"},
+        body,
+    )
+    unhydrated = service._ats_extraction_confidence(
+        {"company": "Example", "title": "Backend Engineer", "hydration_skipped": True}, "",
+    )
+
+    assert complete > unhydrated
+    assert complete >= 0.85 and unhydrated < 0.5
+
+
+def _rank(role: dict, **criteria) -> tuple[float, list[str]]:
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    normalized = DiscoverSearchCriteria(**criteria).normalized()
+    score, _matched, blockers = service._rank_role(role, normalized)
+    return score, blockers
+
+
+def test_people_management_roles_do_not_outrank_ic_roles_on_an_any_search():
+    """Seniority scoring is skipped for "any", which let managers rank top."""
+    manager = {"job_title": "Senior Manager, Data Engineering", "raw_text": "Lead a team.",
+               "archetype": "data_ml_ai", "remote_mode": "remote"}
+    individual = {"job_title": "Staff Machine Learning Engineer", "raw_text": "Build models.",
+                  "archetype": "data_ml_ai", "remote_mode": "remote"}
+
+    manager_score, manager_blockers = _rank(manager, search_intent="machine learning", role_families=["data_ml_ai"])
+    ic_score, _ = _rank(individual, search_intent="machine learning", role_families=["data_ml_ai"])
+
+    assert manager_score < ic_score
+    assert "people management role" in manager_blockers
+
+
+def test_management_is_not_penalised_when_management_is_what_was_asked_for():
+    manager = {"job_title": "Engineering Manager, Platform", "raw_text": "Lead a team.",
+               "archetype": "platform_infrastructure", "remote_mode": "remote"}
+
+    _score, blockers = _rank(manager, search_intent="platform", role_families=["platform_infrastructure"],
+                             seniority="manager")
+
+    assert "people management role" not in blockers
+
+
+def test_a_product_manager_is_not_read_as_people_management():
+    """"Manager" in a product title is the job, not a report count."""
+    product = {"job_title": "Senior Product Manager, Payments", "raw_text": "Own the roadmap.",
+               "archetype": "product_technical_product", "remote_mode": "remote"}
+
+    _score, blockers = _rank(product, search_intent="product", role_families=["product_technical_product"])
+
+    assert "people management role" not in blockers
+
+
+def test_onsite_role_is_still_penalised_on_a_remote_only_search():
+    """A wanted location softens a work-mode mismatch; it no longer cancels it."""
+    onsite_local = {"job_title": "Senior Software Engineer", "raw_text": "Build services.",
+                    "archetype": "software_engineering", "remote_mode": "onsite", "location": "Boston, MA"}
+    onsite_far = {"job_title": "Senior Software Engineer", "raw_text": "Build services.",
+                  "archetype": "software_engineering", "remote_mode": "onsite", "location": "Dublin"}
+    remote = {"job_title": "Senior Software Engineer", "raw_text": "Build services.",
+              "archetype": "software_engineering", "remote_mode": "remote", "location": "Boston, MA"}
+
+    criteria = dict(search_intent="backend", role_families=["software_engineering"],
+                    remote_modes=["remote"], include_locations=["boston"])
+    local_score, local_blockers = _rank(onsite_local, **criteria)
+    far_score, _ = _rank(onsite_far, **criteria)
+    remote_score, _ = _rank(remote, **criteria)
+
+    assert remote_score > local_score > far_score
+    assert "onsite remote mode" in local_blockers
+
+
+def test_a_country_named_in_the_body_does_not_excuse_a_work_mode_mismatch():
+    """`include_hits` also reads the posting body, which is far too loose here."""
+    onsite = {"job_title": "Senior Software Engineer", "raw_text": "Our United States offices are hiring.",
+              "archetype": "software_engineering", "remote_mode": "onsite", "location": "Dublin"}
+
+    _score, blockers = _rank(onsite, search_intent="backend", role_families=["software_engineering"],
+                             remote_modes=["remote"], include_locations=["united states"])
+
+    assert "onsite remote mode" in blockers

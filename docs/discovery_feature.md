@@ -80,6 +80,12 @@
 
   - Discover requires an authenticated local user. If unauthenticated, show sign-in CTA only.
   - V1 uses public web only. No login-gated scraping, no browser-use loops, no CAPTCHA workarounds.
+- The shipped provider is `ats_api` (curated public ATS feeds). The `firecrawl`
+  search-and-scrape provider described below is the original V1 design and is
+  kept for reference; it is not exercised by the test suite. Sections describing
+  query passes and page extraction apply to that provider only -- under
+  `ats_api`, `search_intent` selects role families for the title gate rather
+  than composing a web-search query.
   - If no discovery provider is configured, the tab renders a disabled informational state. It does not attempt a partial fallback.
   - Search runs only when the user clicks Search. No background crawling, scheduled refresh, or auto-refresh on tab load.
   - Search results are written to a persistent per-user inbox immediately.
@@ -248,9 +254,13 @@
 
   ### LLM enrichment
 
-  - LLM enrichment is allowed only for the top 12 survivors after cheap ranking.
-  - Batch size: 4 postings per LLM call
-  - Max LLM enrichment calls per search: 3
+  - LLM enrichment is off by default (`DISCOVER_LLM_ENRICHMENT_PROVIDER=none`), in which
+    case every survivor is described by the deterministic fallback.
+  - When it is on, the model describes the first `DISCOVER_ENRICHMENT_BATCH_SIZE *
+    DISCOVER_MAX_ENRICHMENT_CALLS` survivors (4 * 3 = 12 by default).
+  - Survivors past that budget are still returned, described by the same
+    deterministic fallback. They are never dropped: the budget bounds LLM spend,
+    not the size of the result set.
   - Each posting sent to the LLM is truncated to 1800 characters
   - Use a separate discovery prompt, not the strategy or fit-eval prompts
   - LLM prompt contract:
@@ -279,19 +289,44 @@
       - +60 if final archetype is one of the user-selected role families
       - +20 if matched title variant came from the selected family expansion map
       - +15 for remote mode match
-      - -40 for explicit remote mode conflict
+      - -40 for an explicit remote mode conflict, softened to -20 when the role's
+        own location field names a place the search asked for (commutable). A
+        wanted location no longer cancels the penalty outright, which had let
+        onsite roles outrank the remote ones a remote-only search asked for.
+        The softening reads the location field only -- the include-location
+        bonus below also reads the top of the posting body, which is far too
+        loose to decide a work-mode question.
       - +10 if include location matched or location filter was empty
-      - -50 if exclude location matched
+      - -50 if exclude location matched (only when *every* location the role offers is excluded)
       - +10 per must-have keyword hit, max +30
       - -20 per avoid keyword hit, max -60
-      - +15 if posted within last 7 days
-      - +8 if posted within last 30 days
-      - -10 if posted date missing
+      - posted-age curve: +15 within 7 days, +8 within 30, 0 within 90,
+        -15 within 180, -35 within 365, -60 beyond that, -10 if the date is missing.
+        Boards keep evergreen and abandoned requisitions listed for years, so age
+        keeps costing past 30 days rather than flattening out.
       - +10 if source quality is company_public
       - +8 if source quality is public_ats
       - -15 if source quality is aggregator
       - +10 if extraction confidence >= 0.85
       - -25 if extraction confidence < 0.50
+      - seniority, when a band other than `any` is requested: +18 exact match,
+        -35 if the role is below the requested band, +8 one band above
+      - visa sponsorship, when preferred: +16 for a positive signal, -24 for a negative one
+      - -30 for a people-management title, unless `manager`/`director` was the
+        requested band or `product_technical_product` is among the selected
+        families. Band scoring above only runs for an explicit band, so under
+        the default `any` a "Senior Manager, Data Engineering" ranked first on
+        an IC search. The test is people management specifically, not the word
+        "manager": a product manager manages a product.
+  - Extraction confidence is computed per posting from what was actually
+    resolved (body length, location, posted date, whether the detail page was
+    fetched). It was previously a flat 0.88 on the ATS path, which made both
+    confidence terms above dead weight.
+  - Archetype is read from the job title first, and only falls back to the body
+    when the title states no known variant. A first-match scan of the body
+    labelled 83% of the catalog `software_engineering`, because nearly every
+    engineering posting mentions the phrase somewhere -- which in turn made the
+    +60 above fire on the wrong rows.
   - Source quality buckets:
       - company_public
       - public_ats
@@ -416,7 +451,12 @@
       - DISCOVER_MAX_QUERY_VARIANTS=3
       - DISCOVER_MAX_RESULTS_PER_VARIANT=15
       - DISCOVER_MAX_FETCHES_PER_SEARCH=20
-      - DISCOVER_MAX_SURVIVORS=12
+      - DISCOVER_MAX_SURVIVORS=200 (the number ranked and stored per search; the
+        LLM budget below is separate and no longer truncates this)
+      - DISCOVER_ENRICHMENT_BATCH_SIZE=4
+      - DISCOVER_MAX_ENRICHMENT_CALLS=3
+      - DISCOVER_MAX_HYDRATION_FETCHES=400
+      - DISCOVER_BOOKKEEPING_TAGS=harvested,resolved
       - DISCOVER_MAX_DISPLAY_RESULTS=20
       - DISCOVER_MIN_EXTRACTED_TEXT_CHARS=350
       - DISCOVER_ROLE_EXPANSION_VERSION=v1

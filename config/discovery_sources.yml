@@ -54,7 +54,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/anthropic
-  api_url: https://boards-api.greenhouse.io/v1/boards/anthropic/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/anthropic/jobs
   tags:
   - ai
   - product
@@ -63,7 +63,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/vercel
-  api_url: https://boards-api.greenhouse.io/v1/boards/vercel/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/vercel/jobs
   tags:
   - developer-tools
   - product
@@ -72,7 +72,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/airtable
-  api_url: https://boards-api.greenhouse.io/v1/boards/airtable/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/airtable/jobs
   tags:
   - developer-tools
   - product
@@ -81,7 +81,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/datadog
-  api_url: https://boards-api.greenhouse.io/v1/boards/datadog/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/datadog/jobs
   tags:
   - observability
   - infrastructure
@@ -90,7 +90,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/mongodb
-  api_url: https://boards-api.greenhouse.io/v1/boards/mongodb/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/mongodb/jobs
   tags:
   - database
   - platform
@@ -99,7 +99,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/stripe
-  api_url: https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/stripe/jobs
   tags:
   - payments
   - backend
@@ -108,7 +108,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/sentinellabs
-  api_url: https://boards-api.greenhouse.io/v1/boards/sentinellabs/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/sentinellabs/jobs
   tags:
   - security
   - platform
@@ -117,7 +117,7 @@ tracked_companies:
   enabled: false
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/andurilindustries
-  api_url: https://boards-api.greenhouse.io/v1/boards/andurilindustries/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/andurilindustries/jobs
   tags:
   - defense
   - platform
@@ -126,7 +126,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/elastic
-  api_url: https://boards-api.greenhouse.io/v1/boards/elastic/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/elastic/jobs
   tags:
   - search
   - platform
@@ -144,7 +144,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/arizeai
-  api_url: https://boards-api.greenhouse.io/v1/boards/arizeai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/arizeai/jobs
   tags:
   - ai
   - observability
@@ -162,7 +162,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/gleanwork
-  api_url: https://boards-api.greenhouse.io/v1/boards/gleanwork/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/gleanwork/jobs
   tags:
   - ai
   - enterprise
@@ -171,7 +171,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/intercom
-  api_url: https://boards-api.greenhouse.io/v1/boards/intercom/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/intercom/jobs
   tags:
   - product
   - platform
@@ -180,7 +180,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/humeai
-  api_url: https://boards-api.greenhouse.io/v1/boards/humeai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/humeai/jobs
   tags:
   - ai
   - voice
@@ -189,7 +189,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/speechmatics
-  api_url: https://boards-api.greenhouse.io/v1/boards/speechmatics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/speechmatics/jobs
   tags:
   - ai
   - voice
@@ -207,7 +207,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/contentful
-  api_url: https://boards-api.greenhouse.io/v1/boards/contentful/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/contentful/jobs
   tags:
   - platform
   - saas
@@ -216,7 +216,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/wayve
-  api_url: https://boards-api.greenhouse.io/v1/boards/wayve/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/wayve/jobs
   tags:
   - ai
   - autonomy
@@ -225,7 +225,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/physicsx
-  api_url: https://boards-api.greenhouse.io/v1/boards/physicsx/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/physicsx/jobs
   tags:
   - ai
   - engineering
@@ -234,7 +234,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/stabilityai
-  api_url: https://boards-api.greenhouse.io/v1/boards/stabilityai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/stabilityai/jobs
   tags:
   - ai
   - research
@@ -243,7 +243,7 @@ tracked_companies:
   enabled: false
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/runwayml
-  api_url: https://boards-api.greenhouse.io/v1/boards/runwayml/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/runwayml/jobs
   tags:
   - ai
   - video
@@ -252,7 +252,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/hightouch
-  api_url: https://boards-api.greenhouse.io/v1/boards/hightouch/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/hightouch/jobs
   tags:
   - data
   - saas
@@ -261,7 +261,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/planetscale
-  api_url: https://boards-api.greenhouse.io/v1/boards/planetscale/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/planetscale/jobs
   tags:
   - database
   - developer-tools
@@ -459,7 +459,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/alarmcom
-  api_url: https://boards-api.greenhouse.io/v1/boards/alarmcom/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/alarmcom/jobs
   tags:
   - resolved
   sponsorship_policy: 'yes'
@@ -483,7 +483,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/squarespace
-  api_url: https://boards-api.greenhouse.io/v1/boards/squarespace/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/squarespace/jobs
   tags:
   - resolved
   sponsorship_policy: 'yes'
@@ -491,7 +491,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/sagesure
-  api_url: https://boards-api.greenhouse.io/v1/boards/sagesure/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/sagesure/jobs
   tags:
   - resolved
   sponsorship_policy: unknown
@@ -523,7 +523,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/affirm
-  api_url: https://boards-api.greenhouse.io/v1/boards/affirm/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/affirm/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -539,7 +539,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/reddit
-  api_url: https://boards-api.greenhouse.io/v1/boards/reddit/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/reddit/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -547,7 +547,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/axon
-  api_url: https://boards-api.greenhouse.io/v1/boards/axon/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/axon/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -571,7 +571,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/brex
-  api_url: https://boards-api.greenhouse.io/v1/boards/brex/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/brex/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -579,7 +579,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/robinhood
-  api_url: https://boards-api.greenhouse.io/v1/boards/robinhood/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/robinhood/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -587,7 +587,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/upstart
-  api_url: https://boards-api.greenhouse.io/v1/boards/upstart/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/upstart/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -595,7 +595,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/verkada
-  api_url: https://boards-api.greenhouse.io/v1/boards/verkada/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/verkada/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -603,7 +603,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/nebius
-  api_url: https://boards-api.greenhouse.io/v1/boards/nebius/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/nebius/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -611,7 +611,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/sonyinteractiveentertainmentglobal
-  api_url: https://boards-api.greenhouse.io/v1/boards/sonyinteractiveentertainmentglobal/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/sonyinteractiveentertainmentglobal/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -619,7 +619,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/drweng
-  api_url: https://boards-api.greenhouse.io/v1/boards/drweng/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/drweng/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -627,7 +627,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/canonical
-  api_url: https://boards-api.greenhouse.io/v1/boards/canonical/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/canonical/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -635,7 +635,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/klaviyo
-  api_url: https://boards-api.greenhouse.io/v1/boards/klaviyo/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/klaviyo/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -643,7 +643,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/lilasciences
-  api_url: https://boards-api.greenhouse.io/v1/boards/lilasciences/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/lilasciences/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -651,7 +651,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/flyzipline
-  api_url: https://boards-api.greenhouse.io/v1/boards/flyzipline/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/flyzipline/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -659,7 +659,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/gusto
-  api_url: https://boards-api.greenhouse.io/v1/boards/gusto/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/gusto/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -675,7 +675,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/airbnb
-  api_url: https://boards-api.greenhouse.io/v1/boards/airbnb/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/airbnb/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -691,7 +691,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/coupang
-  api_url: https://boards-api.greenhouse.io/v1/boards/coupang/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/coupang/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -699,7 +699,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/ripple
-  api_url: https://boards-api.greenhouse.io/v1/boards/ripple/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/ripple/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -707,7 +707,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/discord
-  api_url: https://boards-api.greenhouse.io/v1/boards/discord/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/discord/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -723,7 +723,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/ixllearning
-  api_url: https://boards-api.greenhouse.io/v1/boards/ixllearning/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/ixllearning/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -731,7 +731,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/samsara
-  api_url: https://boards-api.greenhouse.io/v1/boards/samsara/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/samsara/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -739,7 +739,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/xai
-  api_url: https://boards-api.greenhouse.io/v1/boards/xai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/xai/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -747,7 +747,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/archer56
-  api_url: https://boards-api.greenhouse.io/v1/boards/archer56/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/archer56/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -755,7 +755,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/fivetran
-  api_url: https://boards-api.greenhouse.io/v1/boards/fivetran/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/fivetran/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -779,7 +779,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/twilio
-  api_url: https://boards-api.greenhouse.io/v1/boards/twilio/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/twilio/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -803,7 +803,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/xometry
-  api_url: https://boards-api.greenhouse.io/v1/boards/xometry/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/xometry/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -835,7 +835,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/chime
-  api_url: https://boards-api.greenhouse.io/v1/boards/chime/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/chime/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -851,7 +851,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/figma
-  api_url: https://boards-api.greenhouse.io/v1/boards/figma/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/figma/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -859,7 +859,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/gitlab
-  api_url: https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/gitlab/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -875,7 +875,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/scaleai
-  api_url: https://boards-api.greenhouse.io/v1/boards/scaleai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/scaleai/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -883,7 +883,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/toast
-  api_url: https://boards-api.greenhouse.io/v1/boards/toast/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/toast/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -899,7 +899,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/fanduel
-  api_url: https://boards-api.greenhouse.io/v1/boards/fanduel/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/fanduel/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -915,7 +915,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/alphasense
-  api_url: https://boards-api.greenhouse.io/v1/boards/alphasense/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/alphasense/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -923,7 +923,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/instacart
-  api_url: https://boards-api.greenhouse.io/v1/boards/instacart/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/instacart/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -939,7 +939,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/relativity
-  api_url: https://boards-api.greenhouse.io/v1/boards/relativity/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/relativity/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -955,7 +955,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/chainguard
-  api_url: https://boards-api.greenhouse.io/v1/boards/chainguard/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/chainguard/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -963,7 +963,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/kodiak
-  api_url: https://boards-api.greenhouse.io/v1/boards/kodiak/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/kodiak/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -979,7 +979,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/addepar1
-  api_url: https://boards-api.greenhouse.io/v1/boards/addepar1/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/addepar1/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -987,7 +987,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/asana
-  api_url: https://boards-api.greenhouse.io/v1/boards/asana/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/asana/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1011,7 +1011,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/faire
-  api_url: https://boards-api.greenhouse.io/v1/boards/faire/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/faire/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1027,7 +1027,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/metropolis
-  api_url: https://boards-api.greenhouse.io/v1/boards/metropolis/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/metropolis/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1035,7 +1035,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/point72
-  api_url: https://boards-api.greenhouse.io/v1/boards/point72/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/point72/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1059,7 +1059,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/attentive
-  api_url: https://boards-api.greenhouse.io/v1/boards/attentive/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/attentive/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1067,7 +1067,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/braze
-  api_url: https://boards-api.greenhouse.io/v1/boards/braze/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/braze/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1075,7 +1075,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/launchdarkly
-  api_url: https://boards-api.greenhouse.io/v1/boards/launchdarkly/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/launchdarkly/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1083,7 +1083,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/liveviewtechnologiesinc
-  api_url: https://boards-api.greenhouse.io/v1/boards/liveviewtechnologiesinc/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/liveviewtechnologiesinc/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1099,7 +1099,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/zetaglobal
-  api_url: https://boards-api.greenhouse.io/v1/boards/zetaglobal/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/zetaglobal/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1107,7 +1107,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/dragos
-  api_url: https://boards-api.greenhouse.io/v1/boards/dragos/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/dragos/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1115,7 +1115,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/rdccareers
-  api_url: https://boards-api.greenhouse.io/v1/boards/rdccareers/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/rdccareers/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1131,7 +1131,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/togetherai
-  api_url: https://boards-api.greenhouse.io/v1/boards/togetherai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/togetherai/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1147,7 +1147,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/justworks
-  api_url: https://boards-api.greenhouse.io/v1/boards/justworks/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/justworks/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1155,7 +1155,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/oscar
-  api_url: https://boards-api.greenhouse.io/v1/boards/oscar/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/oscar/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1179,7 +1179,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/apptronik
-  api_url: https://boards-api.greenhouse.io/v1/boards/apptronik/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/apptronik/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1195,7 +1195,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/cresta
-  api_url: https://boards-api.greenhouse.io/v1/boards/cresta/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/cresta/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1203,7 +1203,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/cribl
-  api_url: https://boards-api.greenhouse.io/v1/boards/cribl/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/cribl/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1211,7 +1211,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/generalmatter
-  api_url: https://boards-api.greenhouse.io/v1/boards/generalmatter/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/generalmatter/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1219,7 +1219,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/grafanalabs
-  api_url: https://boards-api.greenhouse.io/v1/boards/grafanalabs/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/grafanalabs/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1227,7 +1227,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/natera
-  api_url: https://boards-api.greenhouse.io/v1/boards/natera/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/natera/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1235,7 +1235,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/otterai
-  api_url: https://boards-api.greenhouse.io/v1/boards/otterai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/otterai/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1243,7 +1243,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/skildai-careers
-  api_url: https://boards-api.greenhouse.io/v1/boards/skildai-careers/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/skildai-careers/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1259,7 +1259,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/tailscale
-  api_url: https://boards-api.greenhouse.io/v1/boards/tailscale/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/tailscale/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1267,7 +1267,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/clear
-  api_url: https://boards-api.greenhouse.io/v1/boards/clear/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/clear/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1275,7 +1275,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/freeformfuturecorp
-  api_url: https://boards-api.greenhouse.io/v1/boards/freeformfuturecorp/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/freeformfuturecorp/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1283,7 +1283,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/gatikaiinc
-  api_url: https://boards-api.greenhouse.io/v1/boards/gatikaiinc/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/gatikaiinc/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1299,7 +1299,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/lightningai
-  api_url: https://boards-api.greenhouse.io/v1/boards/lightningai/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/lightningai/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1307,7 +1307,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/neuralink
-  api_url: https://boards-api.greenhouse.io/v1/boards/neuralink/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/neuralink/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1347,7 +1347,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/alpaca
-  api_url: https://boards-api.greenhouse.io/v1/boards/alpaca/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/alpaca/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1403,7 +1403,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/pathrobotics
-  api_url: https://boards-api.greenhouse.io/v1/boards/pathrobotics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/pathrobotics/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1411,7 +1411,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/seatgeek
-  api_url: https://boards-api.greenhouse.io/v1/boards/seatgeek/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/seatgeek/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1419,7 +1419,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/zocdoc
-  api_url: https://boards-api.greenhouse.io/v1/boards/zocdoc/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/zocdoc/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1435,7 +1435,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/2k
-  api_url: https://boards-api.greenhouse.io/v1/boards/2k/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/2k/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1443,7 +1443,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/abnormalsecurity
-  api_url: https://boards-api.greenhouse.io/v1/boards/abnormalsecurity/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/abnormalsecurity/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1459,7 +1459,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/crunchyroll
-  api_url: https://boards-api.greenhouse.io/v1/boards/crunchyroll/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/crunchyroll/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1467,7 +1467,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/dialpad
-  api_url: https://boards-api.greenhouse.io/v1/boards/dialpad/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/dialpad/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1475,7 +1475,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/diligentcorporation
-  api_url: https://boards-api.greenhouse.io/v1/boards/diligentcorporation/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/diligentcorporation/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1499,7 +1499,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/nimblerobotics
-  api_url: https://boards-api.greenhouse.io/v1/boards/nimblerobotics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/nimblerobotics/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1507,7 +1507,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/okx
-  api_url: https://boards-api.greenhouse.io/v1/boards/okx/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/okx/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1539,7 +1539,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/tebra
-  api_url: https://boards-api.greenhouse.io/v1/boards/tebra/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/tebra/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1555,7 +1555,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/allencontrolsystems
-  api_url: https://boards-api.greenhouse.io/v1/boards/allencontrolsystems/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/allencontrolsystems/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1563,7 +1563,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/coherehealth
-  api_url: https://boards-api.greenhouse.io/v1/boards/coherehealth/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/coherehealth/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1571,7 +1571,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/datacamp
-  api_url: https://boards-api.greenhouse.io/v1/boards/datacamp/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/datacamp/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1579,7 +1579,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/everlaw
-  api_url: https://boards-api.greenhouse.io/v1/boards/everlaw/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/everlaw/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1587,7 +1587,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/geniussports
-  api_url: https://boards-api.greenhouse.io/v1/boards/geniussports/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/geniussports/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1595,7 +1595,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/gofundme
-  api_url: https://boards-api.greenhouse.io/v1/boards/gofundme/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/gofundme/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1603,7 +1603,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/hextechnologies
-  api_url: https://boards-api.greenhouse.io/v1/boards/hextechnologies/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/hextechnologies/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1627,7 +1627,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/omadahealth
-  api_url: https://boards-api.greenhouse.io/v1/boards/omadahealth/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/omadahealth/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1635,7 +1635,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/pantheon
-  api_url: https://boards-api.greenhouse.io/v1/boards/pantheon/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/pantheon/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1643,7 +1643,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/stackadapt
-  api_url: https://boards-api.greenhouse.io/v1/boards/stackadapt/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/stackadapt/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1659,7 +1659,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/tulip
-  api_url: https://boards-api.greenhouse.io/v1/boards/tulip/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/tulip/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1691,7 +1691,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/checkr
-  api_url: https://boards-api.greenhouse.io/v1/boards/checkr/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/checkr/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1707,7 +1707,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/customerio
-  api_url: https://boards-api.greenhouse.io/v1/boards/customerio/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/customerio/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1755,7 +1755,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/graphcore
-  api_url: https://boards-api.greenhouse.io/v1/boards/graphcore/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/graphcore/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1779,7 +1779,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/heygen
-  api_url: https://boards-api.greenhouse.io/v1/boards/heygen/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/heygen/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1795,7 +1795,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/kikoff
-  api_url: https://boards-api.greenhouse.io/v1/boards/kikoff/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/kikoff/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1811,7 +1811,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/maymobility
-  api_url: https://boards-api.greenhouse.io/v1/boards/maymobility/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/maymobility/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1827,7 +1827,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/onetrust
-  api_url: https://boards-api.greenhouse.io/v1/boards/onetrust/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/onetrust/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1947,7 +1947,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/babylist
-  api_url: https://boards-api.greenhouse.io/v1/boards/babylist/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/babylist/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1955,7 +1955,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/betterment
-  api_url: https://boards-api.greenhouse.io/v1/boards/betterment/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/betterment/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1963,7 +1963,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/cambridgemobiletelematics
-  api_url: https://boards-api.greenhouse.io/v1/boards/cambridgemobiletelematics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/cambridgemobiletelematics/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -1971,7 +1971,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/chaosindustries
-  api_url: https://boards-api.greenhouse.io/v1/boards/chaosindustries/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/chaosindustries/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -1987,7 +1987,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/dept
-  api_url: https://boards-api.greenhouse.io/v1/boards/dept/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/dept/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2027,7 +2027,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/huntress
-  api_url: https://boards-api.greenhouse.io/v1/boards/huntress/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/huntress/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2035,7 +2035,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/impact
-  api_url: https://boards-api.greenhouse.io/v1/boards/impact/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/impact/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2051,7 +2051,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/invisibletech
-  api_url: https://boards-api.greenhouse.io/v1/boards/invisibletech/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/invisibletech/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2067,7 +2067,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/koboldmetals
-  api_url: https://boards-api.greenhouse.io/v1/boards/koboldmetals/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/koboldmetals/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2091,7 +2091,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/mavenclinic
-  api_url: https://boards-api.greenhouse.io/v1/boards/mavenclinic/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/mavenclinic/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2099,7 +2099,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/mercury
-  api_url: https://boards-api.greenhouse.io/v1/boards/mercury/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/mercury/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2123,7 +2123,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/oura
-  api_url: https://boards-api.greenhouse.io/v1/boards/oura/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/oura/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2163,7 +2163,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/podium81
-  api_url: https://boards-api.greenhouse.io/v1/boards/podium81/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/podium81/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2179,7 +2179,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/redwoodmaterials
-  api_url: https://boards-api.greenhouse.io/v1/boards/redwoodmaterials/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/redwoodmaterials/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2195,7 +2195,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/scopely
-  api_url: https://boards-api.greenhouse.io/v1/boards/scopely/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/scopely/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2227,7 +2227,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/truebill
-  api_url: https://boards-api.greenhouse.io/v1/boards/truebill/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/truebill/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2235,7 +2235,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/valaratomics
-  api_url: https://boards-api.greenhouse.io/v1/boards/valaratomics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/valaratomics/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2259,7 +2259,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/workatbackbase
-  api_url: https://boards-api.greenhouse.io/v1/boards/workatbackbase/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/workatbackbase/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2267,7 +2267,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/workato
-  api_url: https://boards-api.greenhouse.io/v1/boards/workato/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/workato/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2275,7 +2275,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/aloyoga
-  api_url: https://boards-api.greenhouse.io/v1/boards/aloyoga/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/aloyoga/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2323,7 +2323,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/carbon
-  api_url: https://boards-api.greenhouse.io/v1/boards/carbon/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/carbon/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2331,7 +2331,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/cloverhealth
-  api_url: https://boards-api.greenhouse.io/v1/boards/cloverhealth/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/cloverhealth/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2347,7 +2347,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/datavant2
-  api_url: https://boards-api.greenhouse.io/v1/boards/datavant2/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/datavant2/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2371,7 +2371,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/eclinicalsolutions
-  api_url: https://boards-api.greenhouse.io/v1/boards/eclinicalsolutions/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/eclinicalsolutions/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2387,7 +2387,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/evolutioniq
-  api_url: https://boards-api.greenhouse.io/v1/boards/evolutioniq/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/evolutioniq/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2395,7 +2395,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/formlabs
-  api_url: https://boards-api.greenhouse.io/v1/boards/formlabs/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/formlabs/jobs
   tags:
   - harvested
   sponsorship_policy: 'yes'
@@ -2411,7 +2411,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/harnessinc
-  api_url: https://boards-api.greenhouse.io/v1/boards/harnessinc/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/harnessinc/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2443,7 +2443,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/himarley
-  api_url: https://boards-api.greenhouse.io/v1/boards/himarley/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/himarley/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2451,7 +2451,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/intrinsicrobotics
-  api_url: https://boards-api.greenhouse.io/v1/boards/intrinsicrobotics/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/intrinsicrobotics/jobs
   tags:
   - harvested
   sponsorship_policy: unknown
@@ -2475,7 +2475,7 @@ tracked_companies:
   enabled: true
   provider: greenhouse
   careers_url: https://job-boards.greenhouse.io/keepersecurity
-  api_url: https://boards-api.greenhouse.io/v1/boards/keepersecurity/jobs?content=true
+  api_url: https://boards-api.greenhouse.io/v1/boards/keepersecurity/jobs
   tags:
   - harvested
   sponsorship_policy: unknown

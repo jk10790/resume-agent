@@ -42,15 +42,18 @@ was live before:
   survives.
 - **`workplaceType`, not `isRemote`.** Ashby reports `isRemote: true` on plainly
   hybrid postings; only `workplaceType` is trustworthy.
-- **Greenhouse needs `?content=true`.** Without it the feed carries no job body
-  at all, which forces a page fetch per posting and makes body filtering
-  impossible.
+- **Greenhouse is fetched without `?content=true`.** With it, the feed carries
+  every job body on the board -- 8.4 MB for a single company, and 425 MB of
+  cached feeds across the catalog, to display twenty results. The list is
+  fetched thin and bodies come from the per-posting endpoint during hydration,
+  the same two-phase path Workday and SmartRecruiters use. A board's feed drops
+  roughly 20x. Ashby has no equivalent flag and stays inline.
 
 ## Two-Phase Providers
 
-Greenhouse, Ashby and Lever resolve everything from one list call. Workday and
-SmartRecruiters do not — their list endpoints return a title and little else, so
-they are fetched in two phases:
+Ashby and Lever resolve everything from one list call. Greenhouse, Workday and
+SmartRecruiters do not — their list endpoints return a title and little else
+(Greenhouse by choice, see above), so they are fetched in two phases:
 
 1. The title gate runs against every stub. It is cheap and discards most of the
    feed.
@@ -59,7 +62,27 @@ they are fetched in two phases:
    across companies, because one large Workday board can otherwise produce more
    survivors than the rest of the catalog combined and crowd it out.
 
-Stubs past the budget are flagged `hydration_skipped` rather than dropped.
+Stubs past the budget are flagged `hydration_skipped` rather than dropped. They
+take a ranking penalty for each thing hydration would have confirmed — location
+and body — and carry a matching "not verified" blocker, because a body that was
+never fetched could not be screened against `body_guardrails` at all. A skipped
+stub is unchecked, not cleared.
+
+## Feed Body Pruning
+
+Ashby serves every posting's description inline and offers no flag to turn it
+off, so its feeds were the cache after Greenhouse went thin: 184 MB, of which
+74% belonged to postings that fail even the widest possible title gate.
+
+Bodies are pruned before a feed is cached. The gate used is the widest one --
+the configured positives plus every role family -- so it is a superset of any
+individual search's gate, and a posting pruned here could not have passed a
+narrower one either. Stubs are kept whole; only the body is dropped. The feed
+cache key carries the catalog hash, so editing the guardrails re-fetches
+instead of reusing a feed pruned under the old rules.
+
+Measured across the catalog: 425 MB of cached feeds before, 82 MB after this
+and the Greenhouse change together.
 
 ## Hard Exclusions
 

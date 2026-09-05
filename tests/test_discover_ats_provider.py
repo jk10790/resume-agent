@@ -5,10 +5,15 @@ from pathlib import Path
 
 from resume_agent.services.discovery.ats_provider import (
     dedupe_survivors,
+    _apply_greenhouse_detail,
     _apply_workday_detail,
+    allowed_title_terms,
+    prune_unreachable_bodies,
+    title_term_families,
     fetch_smartrecruiters_jobs,
     fetch_workday_jobs,
     passes_location_gate,
+    passes_title_gate,
     prefilter_stub,
     ATSAPIProvider,
     fetch_ashby_jobs,
@@ -478,3 +483,155 @@ def test_location_gate_is_a_no_op_without_location_filters():
     criteria = _criteria(include_locations=[], exclude_locations=[])
 
     assert passes_location_gate({"locations": ["Austin, TX"]}, criteria) is True
+
+
+def test_greenhouse_list_rows_are_marked_for_hydration():
+    """The thin feed carries no body, so bodies are fetched per surviving row."""
+    company = _company(
+        "Example GH",
+        "greenhouse",
+        "https://job-boards.greenhouse.io/example",
+        "https://boards-api.greenhouse.io/v1/boards/example/jobs",
+    )
+    payload = {"jobs": [{"id": 4242, "title": "Senior Backend Engineer",
+                         "absolute_url": "https://job-boards.greenhouse.io/example/jobs/4242",
+                         "location": {"name": "Remote - United States"},
+                         "updated_at": "2026-04-20T12:00:00Z"}]}
+
+    stubs = fetch_greenhouse_jobs(payload, company)
+
+    assert stubs[0]["needs_hydration"] is True
+    assert stubs[0]["detail_url"] == "https://boards-api.greenhouse.io/v1/boards/example/jobs/4242"
+    # The location gate can still run before any detail fetch is spent.
+    assert stubs[0]["locations"] == ["Remote - United States"]
+
+
+def test_greenhouse_feed_that_still_carries_a_body_skips_hydration():
+    payload = json.loads((FIXTURES / "greenhouse_jobs.json").read_text())
+    company = _company("Example GH", "greenhouse", "https://job-boards.greenhouse.io/example",
+                       "https://boards-api.greenhouse.io/v1/boards/example/jobs")
+
+    stubs = fetch_greenhouse_jobs(payload, company)
+
+    assert not stubs[0].get("needs_hydration")
+
+
+def test_greenhouse_detail_supplies_body_and_first_published_date():
+    stub = {"provider": "greenhouse", "locations": [], "location": ""}
+
+    _apply_greenhouse_detail(stub, {
+        "content": "&lt;p&gt;Build APIs and distributed systems.&lt;/p&gt;",
+        "location": {"name": "Remote - United States"},
+        "first_published": "2026-08-01T00:00:00Z",
+        "updated_at": "2026-09-01T00:00:00Z",
+        "absolute_url": "https://job-boards.greenhouse.io/example/jobs/4242",
+    })
+
+    assert stub["description_text"] == "Build APIs and distributed systems."
+    assert stub["location"] == "Remote - United States"
+    # `updated_at` is bulk refreshed, so it must not win over first publication.
+    assert stub["posted_at"] == "2026-08-01T00:00:00Z"
+    assert stub["remote_mode"] == "remote"
+
+
+def test_a_body_that_was_never_fetched_is_flagged_not_treated_as_clean():
+    guardrails = TitleGuardrails(positive=[], negative=[], seniority_boost=[])
+    unscreened = prefilter_stub(
+        {"title": "Senior Backend Engineer", "company": "Example", "locations": ["Boston, MA"]},
+        {"role_families": ["software_engineering"]},
+        guardrails,
+    )
+    screened = prefilter_stub(
+        {"title": "Senior Backend Engineer", "company": "Example", "locations": ["Boston, MA"],
+         "description_text": "Build APIs." * 40},
+        {"role_families": ["software_engineering"]},
+        guardrails,
+    )
+
+    assert "body not verified" in unscreened["possible_blockers"]
+    assert screened["possible_blockers"] == []
+    assert unscreened["prefilter_score"] < screened["prefilter_score"]
+
+
+def test_intent_alone_narrows_the_title_gate_instead_of_admitting_everything():
+    guardrails = TitleGuardrails(positive=[], negative=[], seniority_boost=[])
+
+    assert title_term_families({"search_intent": "applied ai and llmops work"}) == ["applied_ai_llmops"]
+    terms = allowed_title_terms({"search_intent": "applied ai and llmops work"}, guardrails)
+    assert "llm engineer" in terms
+    assert "product manager" not in terms
+
+
+def test_an_intent_naming_no_family_still_searches_broadly():
+    guardrails = TitleGuardrails(positive=[], negative=[], seniority_boost=[])
+
+    terms = allowed_title_terms({"search_intent": "healthcare companies in boston"}, guardrails)
+
+    assert "product manager" in terms and "sre" in terms
+
+
+def test_explicit_role_families_outrank_whatever_the_intent_says():
+    assert title_term_families(
+        {"search_intent": "applied ai", "role_families": ["platform_infrastructure"]}
+    ) == ["platform_infrastructure"]
+
+
+def test_company_tags_narrow_the_catalog_but_bookkeeping_tags_do_not():
+    catalog = load_source_catalog()
+
+    everything = catalog.supported_companies()
+    tagged = catalog.supported_companies(tags=["ai"])
+
+    assert 0 < len(tagged) < len(everything)
+    # "harvested" sits on most of the catalog and is not a topic.
+    assert len(catalog.supported_companies(tags=["harvested"])) == len(everything)
+    # An unrecognised tag must not silently return an empty search.
+    assert len(catalog.supported_companies(tags=["nonsense"])) == len(everything)
+
+
+def test_feed_bodies_are_pruned_for_titles_no_search_can_reach():
+    """Ashby serves every body inline; most of a board is unreachable."""
+    guardrails = TitleGuardrails(positive=["software engineer"], negative=["intern"], seniority_boost=[])
+    payload = {"jobs": [
+        {"title": "Senior Software Engineer", "descriptionHtml": "<p>Build APIs.</p>"},
+        {"title": "Software Engineer Intern", "descriptionHtml": "<p>Learn things.</p>"},
+        {"title": "Office Manager", "descriptionHtml": "<p>Run the office.</p>"},
+        {"title": "Staff Machine Learning Engineer", "descriptionHtml": "<p>Train models.</p>"},
+    ]}
+
+    pruned = prune_unreachable_bodies(payload, guardrails)
+
+    bodies = {job["title"]: job["descriptionHtml"] for job in pruned["jobs"]}
+    # Reachable: the positive list, and any role family expansion.
+    assert bodies["Senior Software Engineer"]
+    assert bodies["Staff Machine Learning Engineer"]
+    # Unreachable: negative-listed, and a title matching nothing.
+    assert bodies["Software Engineer Intern"] == ""
+    assert bodies["Office Manager"] == ""
+    # The stubs themselves must survive -- only the bodies go.
+    assert len(pruned["jobs"]) == 4
+
+
+def test_pruning_never_drops_a_body_a_narrower_search_would_need():
+    """The gate used for pruning must be a superset of every search's gate."""
+    catalog = load_source_catalog()
+    payload = {"jobs": [{"title": "Staff Site Reliability Engineer", "descriptionHtml": "<p>Keep it up.</p>"}]}
+
+    pruned = prune_unreachable_bodies(payload, catalog.title_guardrails)
+
+    assert pruned["jobs"][0]["descriptionHtml"]
+    # And it is genuinely reachable through a narrow, family-specific search.
+    assert passes_title_gate(
+        {"title": "Staff Site Reliability Engineer"},
+        {"role_families": ["platform_infrastructure"]},
+        catalog.title_guardrails,
+    )
+
+
+def test_lever_feeds_are_pruned_too_despite_their_different_shape():
+    guardrails = TitleGuardrails(positive=["software engineer"], negative=[], seniority_boost=[])
+    payload = [{"text": "Recruiting Coordinator", "descriptionPlain": "Schedule interviews."}]
+
+    pruned = prune_unreachable_bodies(payload, guardrails)
+
+    assert pruned[0]["descriptionPlain"] == ""

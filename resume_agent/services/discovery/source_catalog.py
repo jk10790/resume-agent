@@ -77,6 +77,11 @@ class TrackedCompany:
     tags: list[str]
     sponsorship_policy: str
 
+    def topical_tags(self) -> set[str]:
+        """Tags describing what the company does, minus how it got catalogued."""
+        bookkeeping = set(settings.discover_bookkeeping_tags_list)
+        return {tag.lower() for tag in self.tags if tag.lower() not in bookkeeping}
+
 
 @dataclass(frozen=True)
 class SourceCatalog:
@@ -90,8 +95,26 @@ class SourceCatalog:
     def enabled_companies(self) -> list[TrackedCompany]:
         return [company for company in self.tracked_companies if company.enabled]
 
-    def supported_companies(self) -> list[TrackedCompany]:
-        return [company for company in self.enabled_companies() if company.provider in SUPPORTED_ATS_PROVIDERS]
+    def supported_companies(self, tags: list[str] | None = None) -> list[TrackedCompany]:
+        """Enabled companies on an ATS this app can read, optionally by tag.
+
+        Tags let a search address a slice of the catalog instead of fanning out
+        to every board on it, which is the difference between a few dozen feed
+        fetches and three hundred. Bookkeeping tags are ignored on both sides of
+        the match: `harvested` sits on 250 of the entries and selects nothing
+        meaningful.
+        """
+        companies = [
+            company for company in self.enabled_companies() if company.provider in SUPPORTED_ATS_PROVIDERS
+        ]
+        wanted = {
+            tag.strip().lower()
+            for tag in (tags or [])
+            if tag.strip() and tag.strip().lower() not in settings.discover_bookkeeping_tags_list
+        }
+        if not wanted:
+            return companies
+        return [company for company in companies if wanted & company.topical_tags()] or companies
 
 
 def _ensure_string_list(value: object, field_name: str) -> list[str]:
@@ -126,10 +149,23 @@ def _load_company(raw: object, index: int) -> TrackedCompany:
     return company
 
 
+# Parsed catalogs keyed by path and file stamp. A DiscoverRolesService is built
+# per request, and each one re-read, parsed and SHA-256'd this 2,500-line file
+# -- for `/status` and `/roles` as much as for a search. Keyed on mtime and
+# size so an edited catalog is still picked up without a restart.
+_CATALOG_CACHE: dict[tuple[str, int, int], SourceCatalog] = {}
+
+
 def load_source_catalog(path: str | None = None) -> SourceCatalog:
     catalog_path = Path(path or settings.resolved_discover_source_config_path)
     if not catalog_path.exists():
         raise SourceCatalogError(f"Discovery source config not found: {catalog_path}")
+
+    stat = catalog_path.stat()
+    cache_key = (str(catalog_path), stat.st_mtime_ns, stat.st_size)
+    cached = _CATALOG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     raw_text = catalog_path.read_text(encoding="utf-8")
     try:
@@ -176,4 +212,6 @@ def load_source_catalog(path: str | None = None) -> SourceCatalog:
     )
     if not catalog.supported_companies():
         raise SourceCatalogError("Discovery source config has no enabled supported ATS companies.")
+    _CATALOG_CACHE.clear()
+    _CATALOG_CACHE[cache_key] = catalog
     return catalog

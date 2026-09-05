@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from .auth import get_local_user
@@ -43,6 +44,7 @@ class DiscoverSearchRequest(BaseModel):
     exclude_locations: list[str] = Field(default_factory=list)
     must_have_keywords: list[str] = Field(default_factory=list)
     avoid_keywords: list[str] = Field(default_factory=list)
+    company_tags: list[str] = Field(default_factory=list)
     prefer_visa_sponsorship: bool = False
     page_size: int = 20
     refresh: bool = False
@@ -161,9 +163,16 @@ async def act_on_discover_suggestion(suggestion_key: str, payload: DiscoverySugg
 
 @router.post("/search")
 async def discover_search(payload: DiscoverSearchRequest, request: Request):
+    """Run a discovery search off the event loop.
+
+    A search is entirely synchronous work -- hundreds of ATS feed fetches, then
+    parsing and ranking -- so awaiting it inline stalled every other request on
+    the server for its full duration.
+    """
     local_user = get_local_user(request)
     try:
-        return _service().search_roles(
+        return await run_in_threadpool(
+            _service().search_roles,
             local_user["id"],
             DiscoverSearchCriteria(**payload.model_dump()),
         )
@@ -246,13 +255,18 @@ def _preferred_resume_doc_id(local_user: dict) -> Optional[str]:
 async def evaluate_discovered_role_fit(role_id: int, payload: DiscoverEvaluateFitRequest, request: Request):
     """Score a discovered role against the user's resume without leaving the inbox."""
     local_user = get_local_user(request)
+    google_services = get_google_services_from_request(request)
+    preferred_resume_doc_id = _preferred_resume_doc_id(local_user)
     try:
-        return _service().evaluate_role_fit(
-            local_user["id"],
-            role_id,
-            google_services=get_google_services_from_request(request),
-            resume_doc_id=payload.resume_doc_id,
-            preferred_resume_doc_id=_preferred_resume_doc_id(local_user),
+        # Blocking too: a resume read plus an LLM evaluation.
+        return await run_in_threadpool(
+            lambda: _service().evaluate_role_fit(
+                local_user["id"],
+                role_id,
+                google_services=google_services,
+                resume_doc_id=payload.resume_doc_id,
+                preferred_resume_doc_id=preferred_resume_doc_id,
+            )
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Discovered role not found")

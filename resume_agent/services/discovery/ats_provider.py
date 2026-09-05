@@ -12,7 +12,7 @@ import requests
 from ...config import settings
 from ...storage.cache_store import SQLiteCacheStore, get_cache_store
 from ...utils.logger import logger
-from .role_families import ROLE_FAMILY_EXPANSIONS
+from .role_families import ROLE_FAMILY_EXPANSIONS, families_matching_intent
 from .source_catalog import (
     SUPPORTED_ATS_PROVIDERS,
     BodyGuardrails,
@@ -41,7 +41,7 @@ class ATSAPIProvider:
         # query cache re-ranks the same stale feeds, so the button appears to
         # do nothing until the feed TTL lapses.
         self._refresh = bool(criteria.get("refresh"))
-        companies = self.catalog.supported_companies()
+        companies = self.catalog.supported_companies(tags=criteria.get("company_tags"))
         stubs: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=min(8, max(1, len(companies)))) as executor:
             futures = {
@@ -203,8 +203,11 @@ class ATSAPIProvider:
         the most promising titles go first and companies are interleaved.
         """
         boost = [term.lower() for term in self.catalog.title_guardrails.seniority_boost]
-        families = criteria.get("role_families") or []
-        wanted = [variant for family in families for variant in ROLE_FAMILY_EXPANSIONS.get(family) or []]
+        wanted = [
+            variant
+            for family in title_term_families(criteria)
+            for variant in ROLE_FAMILY_EXPANSIONS.get(family) or []
+        ]
 
         def title_priority(stub: dict[str, Any]) -> float:
             title = str(stub.get("title") or "").lower()
@@ -283,14 +286,20 @@ class ATSAPIProvider:
                 expires_at=self._feed_expiry(),
             )
 
-        if stub.get("provider") == "workday":
+        provider = stub.get("provider")
+        if provider == "workday":
             _apply_workday_detail(stub, payload)
+        elif provider == "greenhouse":
+            _apply_greenhouse_detail(stub, payload)
         else:
             _apply_smartrecruiters_detail(stub, payload)
         stub["needs_hydration"] = False
 
     def _fetch_feed_payload(self, company: TrackedCompany, api_url: str, provider: str) -> Any:
-        cache_key = api_url
+        # Bodies are pruned against the catalog's title guardrails before being
+        # cached, so a guardrail edit must not reuse a feed pruned under the old
+        # rules.
+        cache_key = f"{api_url}|{self.catalog_hash}"
         cached = None if self._refresh else self.cache.get("discover_ats_feed", cache_key)
         if cached and "payload" in cached:
             return cached["payload"]
@@ -309,10 +318,62 @@ class ATSAPIProvider:
         else:
             response = requests.get(api_url, headers={"User-Agent": _USER_AGENT}, timeout=20)
         response.raise_for_status()
-        payload = response.json()
+        payload = prune_unreachable_bodies(response.json(), self.catalog.title_guardrails)
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=settings.discover_ats_feed_ttl_minutes)).isoformat()
         self.cache.put("discover_ats_feed", cache_key, {"payload": payload}, expires_at=expires_at)
         return payload
+
+
+# Body fields a provider may carry inline, and the title fields to judge them by.
+_FEED_BODY_FIELDS = ("descriptionHtml", "descriptionPlain", "descriptionText", "description", "content")
+_FEED_TITLE_FIELDS = ("title", "text", "name")
+
+
+def _feed_job_dicts(payload: Any) -> list[dict[str, Any]]:
+    """Every posting dict in a feed, whatever shape the provider returned."""
+    if isinstance(payload, list):  # lever
+        return [job for job in payload if isinstance(job, dict)]
+    if not isinstance(payload, dict):
+        return []
+    jobs = payload.get("jobs")
+    if not jobs:  # ashby's GraphQL board
+        jobs = (payload.get("data") or {}).get("jobBoardWithTeams", {}).get("jobPostings") or []
+    return [job for job in jobs or [] if isinstance(job, dict)]
+
+
+def prune_unreachable_bodies(payload: Any, title_guardrails: TitleGuardrails) -> Any:
+    """Strip job bodies no search will ever be allowed to read.
+
+    Ashby serves every posting's description inline with no way to opt out, and
+    most of a board is roles this app can never surface: 74% of the catalog's
+    Ashby postings fail even the widest possible title gate, and their bodies
+    were 137 MB of the cache.
+
+    The gate applied here is the widest one -- the configured positives plus
+    every role family -- so it is a superset of any individual search's gate. A
+    posting pruned here could not have passed a narrower gate either. The stub
+    itself is kept; only the body goes, and the feed cache key carries the
+    catalog hash so editing the guardrails re-fetches rather than reusing a feed
+    pruned under the old rules.
+    """
+    allowed = allowed_title_terms({}, title_guardrails)
+    negative = [term.lower() for term in title_guardrails.negative]
+
+    for job in _feed_job_dicts(payload):
+        title = ""
+        for field in _FEED_TITLE_FIELDS:
+            title = str(job.get(field) or "").strip().lower()
+            if title:
+                break
+        reachable = bool(title) and (not allowed or any(term in title for term in allowed))
+        if reachable and any(term in title for term in negative):
+            reachable = False
+        if reachable:
+            continue
+        for field in _FEED_BODY_FIELDS:
+            if job.get(field):
+                job[field] = ""
+    return payload
 
 
 def detect_api(company: TrackedCompany) -> Optional[dict[str, str]]:
@@ -479,9 +540,61 @@ def normalize_stub(job: dict[str, Any], company: TrackedCompany, provider: str) 
     }
 
 
+def _greenhouse_detail_url(company: TrackedCompany, job_id: str) -> str:
+    """Per-posting endpoint on the same board the list feed came from."""
+    base = (company.api_url or "").split("?", 1)[0].rstrip("/")
+    return f"{base}/{job_id}"
+
+
 def fetch_greenhouse_jobs(payload: Any, company: TrackedCompany) -> list[dict[str, Any]]:
+    """Greenhouse list rows, hydrated per posting when the feed carries no body.
+
+    The board API serves bodies inline under `?content=true`, and doing that was
+    costing an entire board's job descriptions to keep a handful of titles --
+    425 MB of cached feeds for a catalog whose searches display twenty results.
+    Off that flag the list is small, and the two-phase path already built for
+    Workday and SmartRecruiters fetches bodies only for postings that survive
+    the title and location gates.
+    """
     jobs = payload.get("jobs") if isinstance(payload, dict) else []
-    return [normalize_stub(job, company, "greenhouse") for job in jobs or [] if isinstance(job, dict)]
+    stubs: list[dict[str, Any]] = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        stub = normalize_stub(job, company, "greenhouse")
+        job_id = str(job.get("id") or "").strip()
+        if not stub.get("description_text") and job_id:
+            stub["detail_url"] = _greenhouse_detail_url(company, job_id)
+            stub["needs_hydration"] = True
+        stubs.append(stub)
+    return stubs
+
+
+def _apply_greenhouse_detail(stub: dict[str, Any], payload: Any) -> None:
+    """Body, offices and the real first-publication date from a job page.
+
+    `first_published` only rides along with the detail payload once the list
+    feed is thin, and it is the field ranking depends on: `updated_at` is bulk
+    refreshed, so falling back to it scores two-year-old postings as fresh.
+    """
+    payload = payload or {}
+    content = payload.get("content")
+    description = _clean_text(unescape(str(content or "")))
+    if description:
+        stub["description_html"] = content
+        stub["description_text"] = description
+
+    locations = _collect_locations(payload)
+    if locations:
+        stub["locations"] = list(dict.fromkeys([*(stub.get("locations") or []), *locations]))
+        stub["location"] = "; ".join(stub["locations"])
+
+    first_published = str(payload.get("first_published") or "").strip()
+    if first_published:
+        stub["posted_at"] = first_published
+    if payload.get("absolute_url"):
+        stub["apply_url"] = str(payload["absolute_url"])
+    stub["remote_mode"] = _infer_remote_mode(stub)
 
 
 def fetch_ashby_jobs(payload: Any, company: TrackedCompany) -> list[dict[str, Any]]:
@@ -632,6 +745,22 @@ def _infer_remote_mode(stub: dict[str, Any]) -> str:
     return "unknown"
 
 
+def title_term_families(criteria: dict[str, Any]) -> list[str]:
+    """Families the title gate should admit, and where they came from.
+
+    Explicit role families win. Failing that the free-text intent is read for
+    families it names: an intent-only search used to expand to all six, which
+    admitted nearly the whole catalog and reduced "search intent" to a small
+    token-overlap bonus on results it had not actually narrowed. An intent that
+    names no family still expands to everything -- returning nothing for
+    "healthcare companies in boston" would be worse than returning a wide list.
+    """
+    families = [family for family in (criteria.get("role_families") or []) if family in ROLE_FAMILY_EXPANSIONS]
+    if families:
+        return families
+    return families_matching_intent(criteria.get("search_intent") or "") or list(ROLE_FAMILY_EXPANSIONS)
+
+
 def allowed_title_terms(criteria: dict[str, Any], title_guardrails: TitleGuardrails) -> list[str]:
     """Title whitelist for the requested role families.
 
@@ -642,7 +771,7 @@ def allowed_title_terms(criteria: dict[str, Any], title_guardrails: TitleGuardra
     than only adjust the score of whatever already survived.
     """
     terms = [term.lower() for term in title_guardrails.positive]
-    for family in criteria.get("role_families") or list(ROLE_FAMILY_EXPANSIONS):
+    for family in title_term_families(criteria):
         terms.extend(ROLE_FAMILY_EXPANSIONS.get(family) or [])
     return list(dict.fromkeys(terms))
 
@@ -898,11 +1027,22 @@ def prefilter_stub(
         # Past the detail-fetch budget: kept, but ranked below anything whose
         # location was actually confirmed, and labelled so the reason is visible.
         score -= 25
+    # A stub with no body could not be run through `body_guardrails`, so its
+    # hard exclusions are unchecked rather than passed. It ranks below anything
+    # that was actually screened, and says why.
+    body_unknown = not (stub.get("description_text") or stub.get("description_html"))
+    if body_unknown:
+        score -= 15
+    blockers = [
+        label
+        for label, unknown in (("location not verified", location_unknown), ("body not verified", body_unknown))
+        if unknown
+    ]
     return {
         **stub,
         "remote_mode": remote_mode,
         "locations": locations,
-        "possible_blockers": (["location not verified"] if location_unknown else []),
+        "possible_blockers": blockers,
         "matched_filters": list(dict.fromkeys(matched_filters)),
         "prefilter_score": score,
     }

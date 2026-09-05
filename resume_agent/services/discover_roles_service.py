@@ -45,11 +45,18 @@ from .discovery.posting_extractor import (
     normalize_url,
     relative_posted_label,
 )
-from .discovery.role_families import ROLE_FAMILY_EXPANSIONS
+from .discovery.role_families import (
+    ROLE_FAMILY_EXPANSIONS,
+    classify_archetype,
+    matched_family_variant,
+)
 from .discovery.source_catalog import SourceCatalogError, load_source_catalog
 
 DISCOVERY_PROMPT_VERSION = "v1"
-EXTRACTOR_VERSION = "v1"
+# v2: extraction confidence is computed per posting instead of a flat 0.88, and
+# matched_title_variant is populated on the ATS path. Structured postings cached
+# under v1 carry the old flat value, so they must not be reused.
+EXTRACTOR_VERSION = "v2"
 DISCOVER_STATUS_REASONS = {
     "disabled": "Discover is disabled on this instance.",
     "provider_missing": "Discover search is not configured on this instance.",
@@ -71,6 +78,9 @@ class DiscoverSearchCriteria:
     exclude_locations: list[str] | None = None
     must_have_keywords: list[str] | None = None
     avoid_keywords: list[str] | None = None
+    # Narrows the fan-out to catalog entries carrying these tags. Empty means
+    # the whole catalog, which is what every search did before.
+    company_tags: list[str] | None = None
     prefer_visa_sponsorship: bool = False
     page_size: int = 20
     refresh: bool = False
@@ -91,6 +101,7 @@ class DiscoverSearchCriteria:
             "exclude_locations": norm_list(self.exclude_locations),
             "must_have_keywords": norm_list(self.must_have_keywords),
             "avoid_keywords": norm_list(self.avoid_keywords),
+            "company_tags": norm_list(self.company_tags),
             "prefer_visa_sponsorship": bool(self.prefer_visa_sponsorship),
             "page_size": max(1, min(int(self.page_size or settings.discover_max_display_results), settings.discover_max_display_results)),
             "refresh": bool(self.refresh),
@@ -147,6 +158,7 @@ class DiscoverRolesService:
             exclude_locations=defaults.get("exclude_locations") or [],
             must_have_keywords=defaults.get("must_have_keywords") or [],
             avoid_keywords=defaults.get("avoid_keywords") or [],
+            company_tags=defaults.get("company_tags") or [],
             prefer_visa_sponsorship=bool(defaults.get("prefer_visa_sponsorship")),
             page_size=defaults.get("page_size", settings.discover_max_display_results),
             refresh=False,
@@ -167,6 +179,7 @@ class DiscoverRolesService:
             exclude_locations=criteria.get("exclude_locations") or [],
             must_have_keywords=criteria.get("must_have_keywords") or [],
             avoid_keywords=criteria.get("avoid_keywords") or [],
+            company_tags=criteria.get("company_tags") or [],
             prefer_visa_sponsorship=bool(criteria.get("prefer_visa_sponsorship")),
             page_size=criteria.get("page_size", settings.discover_max_display_results),
             refresh=False,
@@ -335,8 +348,42 @@ class DiscoverRolesService:
         text = unescape(text)
         return re.sub(r"\s+", " ", text).strip()
 
-    def _structured_from_ats_stub(self, stub: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def _ats_extraction_confidence(self, stub: dict[str, Any], description_text: str) -> float:
+        """How complete this stub actually is, per field the ranker depends on.
+
+        A flat constant here made the two confidence terms in the ranking
+        formula dead weight: every ATS row scored the same 0.88, so the +10
+        and the -25 could never separate two candidates. An unhydrated stub
+        with no confirmed location is genuinely less trustworthy than a fully
+        resolved one, and now scores like it.
+        """
+        score = 0.45
+        if description_text:
+            score += 0.15
+            if len(description_text) >= 1200:
+                score += 0.10
+        if stub.get("locations") or stub.get("location"):
+            score += 0.10
+        if stub.get("posted_at"):
+            score += 0.10
+        if stub.get("company") and stub.get("title"):
+            score += 0.05
+        if stub.get("hydration_skipped"):
+            score -= 0.20
+        return round(max(0.0, min(1.0, score)), 2)
+
+    def _structured_from_ats_stub(
+        self,
+        stub: dict[str, Any],
+        criteria: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
         description_text = self._clean_text(stub.get("description_text") or stub.get("description_html") or "")
+        # The variant the title actually states, so the ranking bonus for
+        # "matched the family expansion" can fire on this path at all -- it was
+        # hardcoded to None, leaving that term unreachable for every ATS row.
+        families = (criteria or {}).get("role_families") or None
+        matched = matched_family_variant(str(stub.get("title") or ""), families)
+        matched_variant = matched[1] if matched else None
         if len(description_text) >= settings.discover_min_extracted_text_chars:
             canonical_url = normalize_url(stub["url"])
             raw_text_hash = sha256(description_text.encode("utf-8")).hexdigest()
@@ -356,7 +403,7 @@ class DiscoverRolesService:
                 "source_domain": stub.get("source_domain") or urlparse(stub["url"]).netloc.lower(),
                 "company": stub.get("company") or "",
                 "job_title": stub.get("title") or "",
-                "matched_title_variant": None,
+                "matched_title_variant": matched_variant,
                 "location": stub.get("location") or "",
                 "remote_mode": remote_mode,
                 "employment_type": stub.get("employment_type") or "unknown",
@@ -364,8 +411,8 @@ class DiscoverRolesService:
                 "posted_at": stub.get("posted_at"),
                 "posted_label": relative_posted_label(stub.get("posted_at")) or "Date unavailable",
                 "date_confidence": "provider",
-                "archetype": self._cheap_archetype(description_text, None),
-                "extraction_confidence": 0.88,
+                "archetype": self._cheap_archetype(description_text, matched_variant, stub.get("title") or ""),
+                "extraction_confidence": self._ats_extraction_confidence(stub, description_text),
                 "raw_text": description_text,
                 "raw_text_hash": raw_text_hash,
                 "source_quality": "public_ats",
@@ -381,7 +428,7 @@ class DiscoverRolesService:
                 expires_at=self._expiry(settings.discover_posting_recent_ttl_hours),
             )
             return payload
-        extracted = self._structured_from_hit({"url": stub["url"]}, None)
+        extracted = self._structured_from_hit({"url": stub["url"]}, matched_variant)
         if not extracted:
             return None
         extracted["company"] = stub.get("company") or extracted.get("company")
@@ -397,12 +444,13 @@ class DiscoverRolesService:
             extracted["source_domain"] = stub.get("source_domain") or urlparse(stub["url"]).netloc.lower()
         return extracted
 
-    def _cheap_archetype(self, text: str, matched_title_variant: str | None) -> str:
-        haystack = f"{matched_title_variant or ''} {text}".lower()
-        for family, variants in ROLE_FAMILY_EXPANSIONS.items():
-            if any(variant in haystack for variant in variants):
-                return family
-        return "unknown"
+    def _cheap_archetype(self, text: str, matched_title_variant: str | None, title: str = "") -> str:
+        """Role family for a posting, deciding on the title before the body.
+
+        A matched title variant is already a title statement, so it is treated
+        as one. See `classify_archetype` for why the body cannot lead.
+        """
+        return classify_archetype(f"{matched_title_variant or ''} {title or ''}".strip(), text)
 
     def _keyword_hits(self, text: str, values: list[str]) -> list[str]:
         haystack = text.lower()
@@ -443,6 +491,20 @@ class DiscoverRolesService:
         ("mid", [r"\b[le]4\b", r"\bic3\b", r"\blevel 4\b", r"\b(?:sde|swe|se)\s*(?:ii|2)\b"]),
         ("junior", [r"\b[le][23]\b", r"\bic[12]\b", r"\blevel [23]\b", r"\b(?:sde|swe|se)\s*(?:i|1)\b"]),
     ]
+
+    # People management, as distinct from the word "manager". A product manager
+    # manages a product, and on a `product_technical_product` search is exactly
+    # what was asked for, so a bare \bmanager\b cannot be the test.
+    _PEOPLE_MANAGEMENT_TITLE = re.compile(
+        r"\b(?:engineering|software|development|technical|data|platform|infrastructure|ml|ai|security|qa)\s+manager\b"
+        r"|\bmanager,?\s+(?:engineering|software|development|data|platform|infrastructure|ml|ai)\b"
+        r"|\b(?:senior|group|general)\s+manager\b"
+        r"|\bdirector\b|\bhead of\b|\bvp\b|\bvice president\b",
+        re.IGNORECASE,
+    )
+
+    def _is_people_management_title(self, title: str) -> bool:
+        return bool(self._PEOPLE_MANAGEMENT_TITLE.search(str(title or "")))
 
     def _infer_seniority(self, title: str, text: str) -> str:
         haystack = f"{title} {text}".lower()
@@ -533,6 +595,14 @@ class DiscoverRolesService:
             filter(None, [" ".join(surviving_locations or candidate_locations), str(role.get("raw_text") or "")[:600]])
         ).lower()
         include_hits = self._keyword_hits(location_blob, normalized["include_locations"])
+        # Hits from the location field alone. `include_hits` also reads the top of
+        # the posting body, which is fine for a recall bonus but far too loose to
+        # decide that an onsite role satisfies a remote-only search: almost any US
+        # posting mentions the country somewhere in its first 600 characters.
+        location_include_hits = self._keyword_hits(
+            " ".join(surviving_locations or candidate_locations).lower(),
+            normalized["include_locations"],
+        )
         # Only an outright block counts: every location the role offers is excluded.
         exclude_hits = (
             []
@@ -543,8 +613,12 @@ class DiscoverRolesService:
             if actual_remote in requested_remote:
                 score += 15
                 matched_filters.append(actual_remote)
-            elif actual_remote != "unknown" and not include_hits:
-                score -= 40
+            elif actual_remote != "unknown":
+                # A work-mode mismatch is always a mismatch. Being in a city the
+                # search wants makes it commutable, so it costs less -- but it no
+                # longer costs nothing, which let onsite roles outrank the remote
+                # ones a remote-only search actually asked for.
+                score -= 20 if location_include_hits else 40
                 blockers.append(f"{actual_remote} remote mode")
         if normalized["include_locations"]:
             if include_hits:
@@ -580,6 +654,17 @@ class DiscoverRolesService:
             score -= 25
 
         requested_seniority = normalized.get("seniority") or "any"
+        # Management leaks into IC searches: seniority scoring below only runs for
+        # an explicit band, so with "any" a "Senior Manager, Data Engineering"
+        # ranked top on an IC search. Skipped when management is what was asked
+        # for, and when the product family (where "manager" is an IC title) is.
+        if (
+            requested_seniority not in {"manager", "director"}
+            and "product_technical_product" not in normalized["role_families"]
+            and self._is_people_management_title(role.get("job_title") or "")
+        ):
+            score -= 30
+            blockers.append("people management role")
         inferred_seniority = self._infer_seniority(
             str(role.get("job_title") or ""),
             str(role.get("raw_text") or "")[:1200],
@@ -622,12 +707,11 @@ class DiscoverRolesService:
         short = summary_source[:240].rsplit(" ", 1)[0].strip() if summary_source else ""
         if short and not short.endswith("."):
             short += "."
-        seniority = "unknown"
         seniority = self._infer_seniority(str(role.get("job_title") or ""), text)
         return {
             "id": role["canonical_url"],
             "tldr": short or f"{role.get('job_title', 'Role')} at {role.get('company', 'Unknown company')}.",
-            "archetype": self._cheap_archetype(text, role.get("matched_title_variant")),
+            "archetype": self._cheap_archetype(text, role.get("matched_title_variant"), str(role.get("job_title") or "")),
             "seniority": seniority,
             "remote_mode": role.get("remote_mode") or "unknown",
             "possible_blockers": list(role.get("possible_blockers") or [])[:4],
@@ -653,10 +737,15 @@ class DiscoverRolesService:
         if not self.llm_service:
             return enriched + [{**role, **self._fallback_enrichment(role)} for role in pending]
 
-        for index in range(0, min(len(pending), settings.discover_max_survivors), 4):
-            batch = pending[index:index + 4]
-            if index // 4 >= 3:
-                break
+        # The model describes only what the call budget covers. Everything past
+        # it is still returned, described by the deterministic fallback --
+        # dropping the remainder silently shrank a 200-role result set to 12.
+        batch_size = max(1, settings.discover_enrichment_batch_size)
+        budget = batch_size * max(0, settings.discover_max_enrichment_calls)
+        modelled, remainder = pending[:budget], pending[budget:]
+
+        for index in range(0, len(modelled), batch_size):
+            batch = modelled[index:index + batch_size]
             items = [
                 {
                     "id": role["canonical_url"],
@@ -688,10 +777,15 @@ class DiscoverRolesService:
                         prompt_version=DISCOVERY_PROMPT_VERSION,
                     )
                 enriched.append({**role, **payload})
+
+        enriched.extend({**role, **self._fallback_enrichment(role)} for role in remainder)
         return enriched
 
     def search_roles(self, user_id: int, criteria: DiscoverSearchCriteria) -> dict[str, Any]:
         self.ensure_available()
+        # Cheap (indexed on expires_at) and the only thing that reclaims feed
+        # rows for companies no later search happens to look up again.
+        self.cache.sweep_expired()
         normalized = criteria.normalized()
         if not normalized["search_intent"] and not normalized["role_families"]:
             raise ValueError("Add search intent or at least one role family.")
@@ -762,7 +856,7 @@ class DiscoverRolesService:
         for role in enriched:
             role_payload = {
                 **role,
-                "archetype": role.get("archetype") or self._cheap_archetype(role.get("raw_text") or "", role.get("matched_title_variant")),
+                "archetype": role.get("archetype") or self._cheap_archetype(role.get("raw_text") or "", role.get("matched_title_variant"), str(role.get("job_title") or "")),
                 "short_tldr": str(role.get("tldr") or role.get("short_tldr") or "").strip(),
                 "last_scraped_at": datetime.now(timezone.utc).isoformat(),
                 "last_ranked_at": datetime.now(timezone.utc).isoformat(),
@@ -816,7 +910,7 @@ class DiscoverRolesService:
             posting = self._structured_from_hit(hit, hit.get("matched_title_variant"))
             if not posting:
                 continue
-            posting["archetype"] = self._cheap_archetype(posting["raw_text"], posting.get("matched_title_variant"))
+            posting["archetype"] = self._cheap_archetype(posting["raw_text"], posting.get("matched_title_variant"), posting.get("job_title") or "")
             structured.append(posting)
             if len(structured) >= settings.discover_max_fetches_per_search:
                 break
@@ -836,11 +930,11 @@ class DiscoverRolesService:
             if normalized_url in seen_urls:
                 continue
             seen_urls.add(normalized_url)
-            posting = self._structured_from_ats_stub(stub)
+            posting = self._structured_from_ats_stub(stub, normalized)
             if not posting:
                 continue
             posting["matched_filters"] = list(dict.fromkeys([*(stub.get("matched_filters") or []), *(posting.get("matched_filters") or [])]))
-            posting["archetype"] = posting.get("archetype") or self._cheap_archetype(posting["raw_text"], posting.get("matched_title_variant"))
+            posting["archetype"] = posting.get("archetype") or self._cheap_archetype(posting["raw_text"], posting.get("matched_title_variant"), posting.get("job_title") or "")
             structured.append(posting)
             if len(structured) >= settings.discover_max_survivors:
                 break
