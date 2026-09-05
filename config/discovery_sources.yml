@@ -767,14 +767,6 @@ tracked_companies:
   tags:
   - harvested
   sponsorship_policy: 'yes'
-- name: wayve
-  enabled: true
-  provider: ashby
-  careers_url: https://jobs.ashbyhq.com/wayve
-  api_url: https://api.ashbyhq.com/posting-api/job-board/wayve?includeCompensation=true
-  tags:
-  - harvested
-  sponsorship_policy: 'yes'
 - name: twilio
   enabled: true
   provider: greenhouse
