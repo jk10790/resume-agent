@@ -1061,3 +1061,717 @@ def test_discover_status_reports_brief_version_and_catalog_size(monkeypatch):
     assert "304 companies" in result
     assert "300 enabled" in result or "304 enabled" in result
     assert "12 roles saved" in result
+
+
+# ---------------------------------------------------------------------------
+# WP7 handoff: open_in_app, tailor_start, tailor_status, tailor_dry_run
+# ---------------------------------------------------------------------------
+
+
+def _run_row(run_id: str, user_id: int, *, pipeline: str = "tailor_resume", **overrides) -> dict:
+    base = {
+        "run_id": run_id,
+        "user_id": user_id,
+        "pipeline": pipeline,
+        "status": "awaiting_completion",
+        "context": {"request": {}},
+        "completed_steps": [],
+        "tape": [],
+        "pending_task": {"task_id": "resume.tailor"},
+        "error": None,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    base.update(overrides)
+    return base
+
+
+# -- open_in_app --------------------------------------------------------
+
+
+def test_open_in_app_role_view_returns_a_deep_link_for_an_owned_role(monkeypatch):
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com/")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: _role(r)))
+
+    result = mcp_discovery.open_in_app(role_id=7, view="role")
+
+    assert result == "https://app.example.com/discover/role/7"
+
+
+def test_open_in_app_role_view_refuses_an_unknown_or_unowned_role(monkeypatch):
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: None))
+
+    result = mcp_discovery.open_in_app(role_id=999, view="role")
+
+    assert "No role 999" in result
+    assert "app.example.com" not in result  # no link handed back for a role that isn't found/owned
+
+
+def test_open_in_app_tailor_view_returns_a_deep_link_for_an_owned_run(monkeypatch):
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: _run_row(run_id, 4242))
+
+    result = mcp_discovery.open_in_app(run_id="run-1", view="tailor")
+
+    assert result == "https://app.example.com/tailor/run/run-1"
+
+
+def test_open_in_app_tailor_view_refuses_a_run_owned_by_someone_else(monkeypatch):
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: _run_row(run_id, 99999))
+
+    result = mcp_discovery.open_in_app(run_id="run-1", view="tailor")
+
+    assert "No tailor run" in result
+    assert "app.example.com" not in result
+
+
+def test_open_in_app_tailor_view_refuses_an_unknown_run(monkeypatch):
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: None)
+
+    result = mcp_discovery.open_in_app(run_id="run-does-not-exist", view="tailor")
+
+    assert "No tailor run" in result
+
+
+def test_open_in_app_rejects_an_unknown_view():
+    result = mcp_discovery.open_in_app(role_id=1, view="bogus")
+    assert "Unknown view" in result
+
+
+def test_open_in_app_role_view_needs_a_role_id():
+    result = mcp_discovery.open_in_app(view="role")
+    assert "needs role_id" in result
+
+
+def test_open_in_app_tailor_view_needs_a_run_id():
+    result = mcp_discovery.open_in_app(view="tailor")
+    assert "needs run_id" in result
+
+
+# -- tailor_start ---------------------------------------------------------
+
+
+def test_tailor_start_reports_no_role(monkeypatch):
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: None))
+
+    result = mcp_discovery.tailor_start(999)
+
+    assert result == "No role 999."
+
+
+def test_tailor_start_refuses_a_dismissed_role(monkeypatch):
+    role = _role(7, inbox_state="dismissed")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    result = mcp_discovery.tailor_start(7)
+
+    assert "Restore this role" in result
+
+
+def test_tailor_start_refuses_a_role_with_no_jd_text(monkeypatch):
+    role = _role(7, raw_text="")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    result = mcp_discovery.tailor_start(7)
+
+    assert "no stored job description" in result
+
+
+def test_tailor_start_builds_the_tailor_request_from_the_role(monkeypatch):
+    role = _role(
+        7,
+        company="Acme",
+        job_title="Staff Eng",
+        raw_text="Build the event pipeline.",
+        apply_url="https://acme.example.com/apply",
+    )
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+    monkeypatch.setattr(mcp_discovery, "mark_discovered_role_opened_in_tailor_for_user", lambda u, r: None)
+
+    captured = {}
+
+    def _start_tailor(request, services, user_id=None):
+        captured["request"] = request
+        captured["user_id"] = user_id
+        return resumable.Suspended(run_id="run-1", prepared_task=_prepared(50, task_id="resume.parse"))
+
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor", _start_tailor)
+
+    mcp_discovery.tailor_start(7)
+
+    request = captured["request"]
+    assert request.jd_text == "Build the event pipeline."
+    assert request.company == "Acme"
+    assert request.job_title == "Staff Eng"
+    assert request.job_url == "https://acme.example.com/apply"
+    assert request.discovered_role_id == 7
+    assert request.local_user_id == 4242
+    assert captured["user_id"] == 4242
+
+
+def test_tailor_start_returns_run_id_url_and_the_first_question(monkeypatch):
+    role = _role(7, raw_text="Build our event pipeline.")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    prepared = _prepared(120, task_id="resume.parse")
+    suspended = resumable.Suspended(run_id="run-xyz", prepared_task=prepared)
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor", lambda request, services, user_id=None: suspended)
+
+    marked = []
+    monkeypatch.setattr(
+        mcp_discovery, "mark_discovered_role_opened_in_tailor_for_user", lambda u, r: marked.append((u, r))
+    )
+
+    result = mcp_discovery.tailor_start(7)
+
+    assert "resume.parse" in result
+    assert "run_id: run-xyz" in result
+    assert "url: https://app.example.com/tailor/run/run-xyz" in result
+    assert "tailor_record(run_id='run-xyz'" in result
+    assert marked == [(4242, 7)]
+
+
+def test_tailor_start_persists_directly_on_the_rare_no_suspend_finish(monkeypatch):
+    role = _role(7)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+    finished = resumable.Finished(run_id="run-done", context=object())
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor", lambda request, services, user_id=None: finished)
+    monkeypatch.setattr(mcp_discovery, "mark_discovered_role_opened_in_tailor_for_user", lambda u, r: None)
+
+    result = mcp_discovery.tailor_start(7)
+
+    assert "tailor run run-done finished immediately" in result
+    assert "https://app.example.com/tailor/run/run-done" in result
+
+
+def test_tailor_start_surfaces_resume_unavailable(monkeypatch):
+    role = _role(7)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    def _raise(*a, **k):
+        raise mcp_discovery.ResumeUnavailable("no resume configured", code="no_resume_configured")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor", _raise)
+
+    result = mcp_discovery.tailor_start(7)
+
+    assert "Cannot start" in result
+    assert "no resume configured" in result
+
+
+
+
+# ---------------------------------------------------------------------------
+# tailor_status -- pure read-only poll, never advances a run
+# ---------------------------------------------------------------------------
+
+
+def test_tailor_status_pure_poll_reports_current_step_and_awaiting(monkeypatch):
+    row = _run_row(
+        "run-1",
+        4242,
+        completed_steps=["load_profile", "load_resume"],
+        status="awaiting_completion",
+    )
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    result = mcp_discovery.tailor_status("run-1")
+
+    assert "status: awaiting_completion" in result
+    assert "awaiting_completion: True" in result
+    assert "current_step: understand_inputs" in result
+    assert "url: https://app.example.com/tailor/run/run-1" in result
+
+
+def test_tailor_status_omits_a_url_for_a_preview_run(monkeypatch):
+    row = _run_row("run-2", 4242, pipeline="tailor_preview", completed_steps=["load_profile", "load_resume"])
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    result = mcp_discovery.tailor_status("run-2")
+
+    assert "pipeline: tailor_preview" in result
+    assert "url:" not in result
+
+
+def test_tailor_status_never_calls_resume(monkeypatch):
+    # Mechanism check: a status poll must never advance the run -- if it did,
+    # this raises and fails the test.
+    row = _run_row("run-1", 4242)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    def _must_not_resume(*a, **k):
+        raise AssertionError("tailor_status must never call resumable.resume")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", _must_not_resume)
+
+    mcp_discovery.tailor_status("run-1")
+
+
+def test_tailor_status_reports_an_unknown_run():
+    result = mcp_discovery.tailor_status("run-does-not-exist-anywhere")
+    assert "No tailor run" in result
+
+
+def test_tailor_status_refuses_a_run_owned_by_someone_else(monkeypatch):
+    row = _run_row("run-1", 99999)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    result = mcp_discovery.tailor_status("run-1")
+
+    assert "No tailor run" in result
+
+
+# ---------------------------------------------------------------------------
+# tailor_record -- the fit_record equivalent for tailor_start/tailor_dry_run
+# ---------------------------------------------------------------------------
+
+
+def test_tailor_record_advances_the_run_when_given_token_and_completion(monkeypatch):
+    row = _run_row("run-1", 4242)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    next_prepared = _prepared(80, task_id="jd.analyze")
+    still_suspended = resumable.Suspended(run_id="run-1", prepared_task=next_prepared)
+
+    captured = {}
+
+    def _resume(run_id, token, completion, services):
+        captured["args"] = (run_id, token, completion)
+        return still_suspended
+
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", _resume)
+
+    result = mcp_discovery.tailor_record("run-1", "tok-1", json.dumps({"skills": {}}))
+
+    assert captured["args"] == ("run-1", "tok-1", json.dumps({"skills": {}}))
+    assert "jd.analyze" in result
+    assert "run_id: run-1" in result
+    assert "tailor_record(run_id=" in result
+
+
+def test_tailor_record_reports_a_review_url_when_a_real_tailor_run_finishes(monkeypatch):
+    row = _run_row("run-1", 4242, pipeline="tailor_resume")
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    finished = resumable.Finished(run_id="run-1", context=object())
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", lambda *a, **k: finished)
+
+    result = mcp_discovery.tailor_record("run-1", "tok", "{}")
+
+    assert "finished" in result
+    assert "https://app.example.com/tailor/run/run-1" in result
+    assert "publish" in result
+
+
+def test_tailor_record_renders_a_diff_when_a_preview_run_finishes(monkeypatch):
+    row = _run_row("run-2", 4242, pipeline="tailor_preview", context={"request": {"discovered_role_id": 7}})
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    class _FakeContext:
+        original_resume_text = "line one\nline two\n"
+        resume_text = "line one\nline two\n"
+        tailored_resume = "line one\nline TWO, improved\n"
+
+    finished = resumable.Finished(run_id="run-2", context=_FakeContext())
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", lambda *a, **k: finished)
+
+    result = mcp_discovery.tailor_record("run-2", "tok", "{}")
+
+    assert "Proposed changes for role 7" in result
+    assert "-line two" in result
+    assert "+line TWO, improved" in result
+    assert "nothing was written or published" in result
+    assert "/tailor/run/" not in result  # no browser page for a preview run
+
+
+def test_tailor_record_surfaces_a_run_id_mismatch(monkeypatch):
+    row = _run_row("run-1", 4242)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    def _resume(*a, **k):
+        raise resumable.WrongRun("prepare_token does not match the pending completion for run 'run-1'")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", _resume)
+
+    result = mcp_discovery.tailor_record("run-1", "tok", "{}")
+
+    assert "Not recorded" in result
+    assert "does not match" in result
+
+
+def test_tailor_record_surfaces_completion_invalid(monkeypatch):
+    row = _run_row("run-1", 4242)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    def _resume(*a, **k):
+        raise CompletionInvalid("missing key 'fit_score'")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", _resume)
+
+    result = mcp_discovery.tailor_record("run-1", "tok", "{}")
+
+    assert "Not recorded" in result
+    assert "missing key" in result
+
+
+def test_tailor_record_refuses_a_run_owned_by_someone_else(monkeypatch):
+    # Mechanism check: ownership is checked BEFORE resumable.resume is ever
+    # reached -- if it weren't, this raises and fails the test.
+    row = _run_row("run-1", 99999)
+    monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
+
+    def _must_not_resume(*a, **k):
+        raise AssertionError("resumable.resume must never be called for a run this user does not own")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "resume", _must_not_resume)
+
+    result = mcp_discovery.tailor_record("run-1", "tok", "{}")
+
+    assert "No tailor run" in result
+
+
+# ---------------------------------------------------------------------------
+# tailor_dry_run -- multi-turn preview, a real rewrite, writes nothing
+# ---------------------------------------------------------------------------
+
+
+def test_tailor_dry_run_reports_no_role(monkeypatch):
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: None))
+
+    result = mcp_discovery.tailor_dry_run(999)
+
+    assert result == "No role 999."
+
+
+def test_tailor_dry_run_refuses_a_dismissed_role(monkeypatch):
+    role = _role(7, inbox_state="dismissed")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    result = mcp_discovery.tailor_dry_run(7)
+
+    assert "Restore this role" in result
+
+
+def test_tailor_dry_run_refuses_a_role_with_no_jd_text(monkeypatch):
+    role = _role(7, raw_text="")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    result = mcp_discovery.tailor_dry_run(7)
+
+    assert "no stored job description" in result
+
+
+def test_tailor_dry_run_returns_run_id_and_the_first_question_with_no_url(monkeypatch):
+    role = _role(7, raw_text="Build our event pipeline.")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+    monkeypatch.setattr(mcp_discovery.settings, "frontend_url", "https://app.example.com")
+
+    prepared = _prepared(120, task_id="resume.parse")
+    suspended = resumable.Suspended(run_id="run-preview-1", prepared_task=prepared)
+    monkeypatch.setattr(
+        mcp_discovery.resumable, "start_tailor_preview", lambda request, services, user_id=None: suspended
+    )
+
+    result = mcp_discovery.tailor_dry_run(7)
+
+    assert "resume.parse" in result
+    assert "run_id: run-preview-1" in result
+    assert "tailor_record(run_id='run-preview-1'" in result
+    assert "url:" not in result  # no browser page for a preview run
+    assert "dry-run preview" in result
+
+
+def test_tailor_dry_run_builds_the_tailor_request_from_the_role(monkeypatch):
+    role = _role(
+        7,
+        company="Acme",
+        job_title="Staff Eng",
+        raw_text="Build the event pipeline.",
+        apply_url="https://acme.example.com/apply",
+    )
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    captured = {}
+
+    def _start_preview(request, services, user_id=None):
+        captured["request"] = request
+        captured["user_id"] = user_id
+        return resumable.Suspended(run_id="run-1", prepared_task=_prepared(50, task_id="resume.parse"))
+
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor_preview", _start_preview)
+
+    mcp_discovery.tailor_dry_run(7)
+
+    request = captured["request"]
+    assert request.jd_text == "Build the event pipeline."
+    assert request.company == "Acme"
+    assert request.job_title == "Staff Eng"
+    assert request.job_url == "https://acme.example.com/apply"
+    assert request.discovered_role_id == 7
+    assert request.local_user_id == 4242
+    assert captured["user_id"] == 4242
+
+
+def test_tailor_dry_run_never_marks_the_role_opened_in_tailor(monkeypatch):
+    # Mechanism check: unlike tailor_start, a preview must not touch the
+    # "opened in tailor" bookkeeping -- if it did, this raises.
+    role = _role(7, raw_text="Build our event pipeline.")
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+    suspended = resumable.Suspended(run_id="run-1", prepared_task=_prepared(50, task_id="resume.parse"))
+    monkeypatch.setattr(
+        mcp_discovery.resumable, "start_tailor_preview", lambda request, services, user_id=None: suspended
+    )
+
+    def _must_not_mark(*a, **k):
+        raise AssertionError("tailor_dry_run must never call mark_discovered_role_opened_in_tailor_for_user")
+
+    monkeypatch.setattr(mcp_discovery, "mark_discovered_role_opened_in_tailor_for_user", _must_not_mark)
+
+    mcp_discovery.tailor_dry_run(7)
+
+
+def test_tailor_dry_run_renders_the_diff_directly_on_the_rare_no_suspend_finish(monkeypatch):
+    role = _role(7)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    class _FakeContext:
+        original_resume_text = "same\n"
+        resume_text = "same\n"
+        tailored_resume = "same\n"
+
+    finished = resumable.Finished(run_id="run-done", context=_FakeContext())
+    monkeypatch.setattr(
+        mcp_discovery.resumable, "start_tailor_preview", lambda request, services, user_id=None: finished
+    )
+
+    result = mcp_discovery.tailor_dry_run(7)
+
+    assert "Proposed changes for role 7" in result
+    assert "No differences" in result
+
+
+def test_tailor_dry_run_surfaces_resume_unavailable(monkeypatch):
+    role = _role(7)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    def _raise(*a, **k):
+        raise mcp_discovery.ResumeUnavailable("no resume configured", code="no_resume_configured")
+
+    monkeypatch.setattr(mcp_discovery.resumable, "start_tailor_preview", _raise)
+
+    result = mcp_discovery.tailor_dry_run(7)
+
+    assert "Cannot start" in result
+    assert "no resume configured" in result
+
+
+# ---------------------------------------------------------------------------
+# tailor_dry_run -- real end-to-end preview via suspend/resume, writes nothing
+#
+# Unlike the unit tests above (which stub `resumable.start_tailor_preview`
+# entirely), this drives the REAL resumable machinery -- the real
+# `TAILOR_PREVIEW_STEPS` pipeline, the real agents underneath it -- with only
+# the model completions faked, the same discipline
+# `tests/test_resumable_pipeline.py` uses for the full tailor pipeline. Only
+# this test can prove the coordinator's fix actually holds: that a genuine
+# tailoring pass runs end to end and STILL never reaches `build_strategy` or
+# anything past it.
+# ---------------------------------------------------------------------------
+
+from resume_agent.services.llm_service import LLMService  # noqa: E402
+from resume_agent.storage.cache_store import get_cache_store  # noqa: E402
+
+_PREVIEW_RESUME_TEXT = (
+    "Jane Doe\n"
+    "Senior Backend Engineer\n\n"
+    "Experience:\n"
+    "- Staff Engineer, Example Corp (2019-2024): built event-driven services "
+    "in Python on Kafka and AWS.\n\n"
+    "Skills: Python, Kafka, AWS, Kubernetes, PostgreSQL\n"
+)
+
+_PREVIEW_JD_TEXT = (
+    "We are hiring a Senior Backend Engineer to build distributed systems in "
+    "Python. Required: Python, distributed systems, AWS. Preferred: Kafka, "
+    "Kubernetes.\n"
+)
+
+_PREVIEW_RESUME_PARSE_JSON = {
+    "skills": {
+        "programming_languages": ["Python"],
+        "frameworks": [],
+        "tools": [],
+        "databases": ["PostgreSQL"],
+        "cloud_platforms": ["AWS"],
+        "testing_tools": [],
+        "other_technologies": ["Kafka", "Kubernetes"],
+        "methodologies": [],
+    },
+    "experience": {
+        "total_years": 5,
+        "years_mentioned": ["2019-2024"],
+        "job_titles": ["Staff Engineer"],
+        "companies": ["Example Corp"],
+        "summary": "Staff engineer building event-driven backend services.",
+    },
+    "education": [],
+}
+
+_PREVIEW_JD_ANALYZE_JSON = {
+    "requirements": {
+        "required_skills": ["Python", "distributed systems", "AWS"],
+        "preferred_skills": ["Kafka", "Kubernetes"],
+        "required_experience_years": 4,
+        "required_education": [],
+    },
+    "responsibilities": ["Build distributed backend services"],
+    "technologies": {"technologies": ["Python"], "tools": [], "frameworks": []},
+    "role_info": {
+        "job_title": "Senior Backend Engineer",
+        "company": "Acme Corp",
+        "role_type": "Full-time",
+        "location": "Remote",
+        "industry": "Software",
+        "team_size": "8",
+        "summary": "Own backend services end to end.",
+    },
+}
+
+_PREVIEW_FIT_EVALUATE_JSON = {
+    "fit_score": 8,
+    "should_apply": True,
+    "confidence": 0.85,
+    "recommendations": ["Emphasise Kafka experience"],
+    "matching_areas": ["Python: 5 years building backend services"],
+    "missing_areas": ["No explicit distributed-systems keyword"],
+}
+
+_PREVIEW_TAILORED_RESUME_TEXT = (
+    "# Jane Doe\n"
+    "Senior Backend Engineer\n\n"
+    "# Professional Experience\n"
+    "**Staff Engineer**, Example Corp (2019-2024)\n"
+    "- Built event-driven backend services in Python on Kafka and AWS, "
+    "leading distributed pipeline work.\n\n"
+    "# Skills\n"
+    "Python, Kafka, AWS, Kubernetes, PostgreSQL\n"
+)
+
+_PREVIEW_CANNED = {
+    "resume.parse": _PREVIEW_RESUME_PARSE_JSON,
+    "jd.analyze": _PREVIEW_JD_ANALYZE_JSON,
+    "fit.evaluate": _PREVIEW_FIT_EVALUATE_JSON,
+}
+
+
+def _preview_text_for(task_id: str) -> str:
+    if task_id in _PREVIEW_CANNED:
+        return json.dumps(_PREVIEW_CANNED[task_id])
+    if task_id.startswith("tailor."):
+        return _PREVIEW_TAILORED_RESUME_TEXT
+    raise AssertionError(f"no canned answer for task_id {task_id!r} in this test")
+
+
+def _drive_tailor_tool(first_result: str, *, requested: list | None = None) -> str:
+    """Answer every suspended tailor_start/tailor_dry_run exchange via tailor_record, to a final result."""
+    result = first_result
+    while result.startswith("task:"):
+        task_id = re.match(r"task: (\S+)", result).group(1)
+        token = re.search(r"prepare_token: (\S+)", result).group(1)
+        run_id = re.search(r"run_id: (\S+)", result).group(1)
+        if requested is not None:
+            requested.append(task_id)
+        result = mcp_discovery.tailor_record(run_id, token, _preview_text_for(task_id))
+    return result
+
+
+def _real_llm_service_for_prepare_only() -> LLMService:
+    """A network-free `LLMService` -- used only for `prepare_task`, never `.invoke()`."""
+    return LLMService(provider_type="openai", model_name="dummy", api_key="x")
+
+
+def test_tailor_dry_run_runs_a_real_preview_via_suspend_resume_and_writes_nothing(monkeypatch):
+    """The coordinator's fix, proven end to end: `tailor_dry_run` drives a REAL
+    tailoring pass (resume.parse -> jd.analyze -> fit.evaluate -> tailor.medium)
+    through genuine suspend/resume, and still never reaches any persistence
+    path a full tailor run would hit -- proven by patching every such path to
+    raise and driving the run to completion anyway, not by the absence of an
+    exception with nothing actually exercised.
+    """
+    get_cache_store().clear_all()
+    monkeypatch.setattr(
+        "resume_agent.services.resume_source.load_resume_text", lambda *a, **k: _PREVIEW_RESUME_TEXT
+    )
+    monkeypatch.setattr(
+        "resume_agent.services.resume_source.resume_source_cache_key", lambda *a, **k: "preview-test-cache-key"
+    )
+    monkeypatch.setattr("resume_agent.services.profile_context_service.load_profile_context", lambda user_id: None)
+    monkeypatch.setattr(mcp_discovery, "get_llm_service", _real_llm_service_for_prepare_only)
+
+    role = _role(
+        7,
+        company="Acme Corp",
+        job_title="Senior Backend Engineer",
+        raw_text=_PREVIEW_JD_TEXT,
+        apply_url="https://acme.example.com/apply",
+    )
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(get_role_detail=lambda u, r: role))
+
+    def _must_not_call(name):
+        def _raise(*args, **kwargs):
+            raise AssertionError(f"tailor_dry_run must never reach {name}")
+
+        return _raise
+
+    # Nothing on the discovered role or the strategy brief tables.
+    monkeypatch.setattr(
+        mcp_discovery,
+        "mark_discovered_role_opened_in_tailor_for_user",
+        _must_not_call("mark_discovered_role_opened_in_tailor_for_user"),
+    )
+    monkeypatch.setattr(
+        mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_call("save_or_merge_discovered_role_for_user")
+    )
+    monkeypatch.setattr(
+        "resume_agent.services.strategy_brief_service.StrategyBriefService.persist_brief",
+        _must_not_call("StrategyBriefService.persist_brief"),
+    )
+    monkeypatch.setattr(
+        "resume_agent.storage.user_store.link_discovered_role_strategy_brief_for_user",
+        _must_not_call("link_discovered_role_strategy_brief_for_user"),
+    )
+    monkeypatch.setattr(
+        "resume_agent.storage.user_store.add_job_strategy_event_for_user",
+        _must_not_call("add_job_strategy_event_for_user"),
+    )
+    # And, explicitly, the Google client itself -- both ways a doc gets written.
+    monkeypatch.setattr(
+        "resume_agent.storage.google_docs.write_to_google_doc", _must_not_call("google_docs.write_to_google_doc")
+    )
+    monkeypatch.setattr(
+        "resume_agent.storage.google_docs.create_google_doc_in_folder",
+        _must_not_call("google_docs.create_google_doc_in_folder"),
+    )
+
+    requested: list = []
+    first = mcp_discovery.tailor_dry_run(7)
+    result = _drive_tailor_tool(first, requested=requested)
+
+    # Mechanism check: a real tailoring rewrite was actually asked for, and
+    # nothing past it -- no strategy brief, no humanize, no ATS score.
+    assert requested == ["resume.parse", "jd.analyze", "fit.evaluate", "tailor.medium"]
+
+    assert "Proposed changes for role 7" in result
+    assert "nothing was written or published" in result
+    # The diff reflects the REAL fed-back tailoring completion, not a
+    # placeholder or an invented one.
+    assert "leading distributed pipeline work" in result

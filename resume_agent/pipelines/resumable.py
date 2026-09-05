@@ -66,6 +66,8 @@ __all__ = [
     "Finished",
     "start_fit",
     "start_tailor",
+    "start_tailor_preview",
+    "TAILOR_PREVIEW_STEPS",
     "resume",
     "get_run",
 ]
@@ -214,25 +216,78 @@ class _TapeLLMService:
         return snapshot() if callable(snapshot) else {}
 
 
+# WP7 (resume_agent/agent/mcp_discovery.py's `tailor_dry_run`): the steps a
+# preview run actually executes, in `build_tailor_pipeline()`'s own declared
+# order. This is exactly `tailor_resume`'s own `requires=("parsed_resume",
+# "analyzed_jd", "evaluation")`, worked backwards to the steps that produce
+# them, plus `tailor_resume` itself -- nothing more.
+#
+# Deliberately excludes `build_strategy`, even though it sits between
+# `evaluate_fit` and `tailor_resume` in the full pipeline: it is not one of
+# `tailor_resume`'s declared dependencies (a fresh `TailorContext.strategy_brief`
+# is `None`, and `ResumeTailorAgent.tailor` already treats `strategy_brief=None`
+# as "no brief" -- that is exactly what tailoring did before a strategy step
+# existed), and unlike every other step here it is NOT read-only: it
+# unconditionally calls `StrategyBriefService.persist_brief` plus
+# `link_discovered_role_strategy_brief_for_user`/`add_job_strategy_event_for_user`
+# the moment a run reaches it. A dry run that writes a strategy brief is not a
+# dry run, so this list is the only thing standing between "a preview" and
+# "tailor_start with extra steps" -- keep it exactly this set.
+#
+# Also excludes `humanize`/`score_ats`/`validate`/`enforce_grounding`/
+# `build_review`: nothing about "is this worth tailoring" needs a scored,
+# humanized, re-validated draft, and each one is another completion the
+# session would have to answer for a result that gets thrown away.
+TAILOR_PREVIEW_STEPS: Tuple[str, ...] = (
+    "load_profile",
+    "load_resume",
+    "understand_inputs",
+    "evaluate_fit",
+    "tailor_resume",
+)
+
+
+def _build_tailor_preview_pipeline() -> Pipeline:
+    """`build_tailor_pipeline()`, restricted to `TAILOR_PREVIEW_STEPS`.
+
+    Reuses the exact `Step` objects `build_tailor_pipeline()` declares -- same
+    functions, same `requires`/`produces`, same relative order -- so the steps
+    this keeps can never drift from what the real tailor pipeline does for
+    them; this only ever removes steps the kept ones do not actually depend
+    on (see `TAILOR_PREVIEW_STEPS`'s own comment for why each exclusion is
+    safe). Named `"tailor_preview"` -- distinct from `"tailor_resume"` -- so
+    `pipeline_runs.pipeline` records which shape of run a row is, the exact
+    same way `"evaluate_fit"` and `"tailor_resume"` already do.
+    """
+    full = build_tailor_pipeline()
+    wanted = set(TAILOR_PREVIEW_STEPS)
+    pipeline = Pipeline("tailor_preview", [step for step in full.steps if step.name in wanted])
+    pipeline.seeds = full.seeds
+    return pipeline
+
+
 _PIPELINE_BUILDERS: Dict[str, Callable[[], Pipeline]] = {
     "evaluate_fit": build_fit_pipeline,
     "tailor_resume": build_tailor_pipeline,
+    "tailor_preview": _build_tailor_preview_pipeline,
 }
 
 _CONTEXT_TO_DICT: Dict[str, Callable[[Any], Dict[str, Any]]] = {
     "evaluate_fit": fit_context_to_dict,
     "tailor_resume": tailor_context_to_dict,
+    "tailor_preview": tailor_context_to_dict,
 }
 _CONTEXT_FROM_DICT: Dict[str, Callable[..., Any]] = {
     "evaluate_fit": fit_context_from_dict,
     "tailor_resume": tailor_context_from_dict,
+    "tailor_preview": tailor_context_from_dict,
 }
 
 
 def _new_context(pipeline_name: str, request: Any, services: PipelineServices) -> Any:
     if pipeline_name == "evaluate_fit":
         return FitContext(request=request, services=services)
-    if pipeline_name == "tailor_resume":
+    if pipeline_name in ("tailor_resume", "tailor_preview"):
         return TailorContext(request=request, services=services)
     raise ValueError(f"Unknown resumable pipeline: {pipeline_name!r}")
 
@@ -372,6 +427,29 @@ def start_fit(request: FitRequest, services: PipelineServices, *, user_id: Optio
 def start_tailor(request: TailorRequest, services: PipelineServices, *, user_id: Optional[int] = None) -> RunResult:
     """Begin a resumable tailor-resume run (the full pipeline, including the fit steps it shares with `evaluate_fit`)."""
     return _start("tailor_resume", request, services, user_id=user_id)
+
+
+def start_tailor_preview(request: TailorRequest, services: PipelineServices, *, user_id: Optional[int] = None) -> RunResult:
+    """Begin a resumable run restricted to `TAILOR_PREVIEW_STEPS` -- a real rewrite, with no strategy brief and no writes.
+
+    For `tailor_dry_run` (`resume_agent/agent/mcp_discovery.py`, WP7): the
+    caller wants to know what tailoring would actually change without
+    persisting anything. `start_tailor` cannot answer that -- `build_strategy`
+    sits, unskippable, between `evaluate_fit` and `tailor_resume` in the full
+    pipeline and writes a strategy brief the moment it runs (see
+    `TAILOR_PREVIEW_STEPS`'s own comment). This instead drives
+    `_build_tailor_preview_pipeline()`'s reduced step list through the
+    identical suspend/resume machinery `start_tailor` uses -- same tape, same
+    `NeedsCompletion` suspension, same `pipeline_runs` bookkeeping row (that
+    row is this module's own progress-tracking, not a domain write the caller
+    can observe, exactly as it is for `start_fit`/`start_tailor`). The
+    eventual `Finished.context.tailored_resume` is a genuine
+    `ResumeTailorAgent.tailor()` result, built from the same session-supplied
+    `resume.parse`/`jd.analyze`/`fit.evaluate`/`tailor.<intensity>` completions
+    `start_tailor` would ask for -- just with `context.strategy_brief` left
+    `None` and nothing run after `tailor_resume`.
+    """
+    return _start("tailor_preview", request, services, user_id=user_id)
 
 
 def resume(run_id: str, prepare_token: str, completion_text: str, services: PipelineServices) -> RunResult:

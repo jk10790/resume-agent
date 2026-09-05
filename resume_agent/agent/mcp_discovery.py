@@ -35,7 +35,18 @@ needs judgement instead follows the two-phase protocol WP1a ships
 
 `fit_prepare`/`fit_record` and `triage_prepare`/`triage_record` are this
 shape. `plan_search` is a deliberate, documented exception -- see its own
-docstring for why it has no `_record` counterpart.
+docstring for why it has no `_record` counterpart. `tailor_start`/
+`tailor_record` are the identical shape, just started two different ways:
+`tailor_start` begins a real, persisted tailoring run and `tailor_dry_run`
+begins a write-free preview run (`resumable.start_tailor` vs
+`resumable.start_tailor_preview`) -- both then answer through the SAME
+`tailor_record`, since a completion is a completion regardless of which
+pipeline is waiting on it. `tailor_status` is a separate, pure read-only poll
+(never advances a run, never costs a completion) -- kept apart from
+`tailor_record` rather than folded in behind an optional argument, so the
+tool surface reads the same shape everywhere: a "read this" tool, a
+"prepare/start" tool, and a "record" tool, never one tool secretly doing two
+jobs.
 
 Register it with:
 
@@ -47,13 +58,14 @@ local database holds exactly one user.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import re
 from dataclasses import asdict
 from html import unescape
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -64,6 +76,8 @@ from pydantic import BaseModel
 from ..config import settings
 from ..llm.session_executor import CompletionInvalid, PreparedTask
 from ..pipelines import resumable
+from ..pipelines.context import PipelineServices, TailorRequest
+from ..pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
 from ..services.brief_service import BriefError, BriefService
 from ..services.discover_roles_service import (
     DiscoverConfigError,
@@ -79,11 +93,12 @@ from ..services.discovery.posting_extractor import normalize_url, relative_poste
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
 from ..services.llm_service import get_llm_service
-from ..services.resume_source import ResumeUnavailable
+from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
 from ..storage.user_store import (
     create_brief_proposal,
     get_db_connection,
     list_companies,
+    mark_discovered_role_opened_in_tailor_for_user,
     record_role_sighting,
     save_or_merge_discovered_role_for_user,
 )
@@ -496,12 +511,14 @@ def discover_dismiss(role_id: int, reasons: Optional[list[str]] = None, comment:
 
 @mcp.tool()
 def discover_open_in_tailor(role_id: int) -> str:
-    """Hand a role to the tailoring flow, returning its seed payload.
+    """Hand a role to the LEGACY tailoring flow, returning its seed payload.
 
-    This is currently the only tailoring handoff this server exposes --
-    `tailor_start`/`tailor_status`/`tailor_dry_run`/`open_in_app` are a later
-    work package (WP7) and are not built yet. Until then, read the seed this
-    returns and continue the existing tailoring flow with it directly.
+    Prefer `tailor_start` (WP7) instead: it drives the actual tailor pipeline
+    through the resumable spine and hands back a reviewable draft, whereas
+    this tool only marks the role opened and returns raw fields (company,
+    title, JD text, ...) for a caller building its own request by hand. Kept
+    for callers that still want that seed payload directly rather than a
+    pipeline run.
     """
     try:
         user_id = resolve_user_id()
@@ -1337,6 +1354,510 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
         return rendered
     note = "\n\n(some fetched pages were dropped to stay under the token cap)" if has_more else ""
     return rendered + note
+
+
+# ---------------------------------------------------------------------------
+# Handoff: open_in_app, tailor_start, tailor_record, tailor_status, tailor_dry_run (WP7)
+# ---------------------------------------------------------------------------
+#
+# Session starts the work; the browser reviews and approves it
+# (docs/northstar_agentic_discovery.md section 10). `open_in_app` and
+# `tailor_status`'s fields mirror `GET /api/discover/tailor-runs/{run_id}` in
+# api/routers/discover.py -- same ownership convention (`_owns_pipeline_run`
+# there, `_owns_run` here: an unowned or unknown run both look like "not
+# found", never a permission error, so neither surface can be used to tell
+# the two apart), same fields. `tailor_start`/`tailor_record` are
+# `fit_prepare`/`fit_record`'s shape exactly, just driving
+# `resume_agent.pipelines.resumable.start_tailor`/`resume` directly instead of
+# through a `DiscoverRolesService` wrapper (there isn't one for tailoring;
+# `TailorRequest` is built the same way `start_role_fit` builds a
+# `FitRequest`). `tailor_dry_run` drives the SAME resumable machinery, over a
+# deliberately smaller step list (`resumable.TAILOR_PREVIEW_STEPS`) -- see its
+# own docstring for why, and `resumable.py`'s comment on that constant for
+# exactly which steps and why each is safe to skip.
+#
+# None of these ever calls `build_publish_pipeline` -- publishing stays
+# entirely in the app, after a human approves a draft in the browser. That is
+# true "for free" for the two pipelines this module runs
+# (`build_tailor_pipeline` and its `TAILOR_PREVIEW_STEPS` subset): neither has
+# a `save_to_google` step at all -- that step exists only in
+# `build_publish_pipeline()`, a different pipeline neither `tailor_start` nor
+# `tailor_dry_run` ever builds or runs -- so there is no Google Docs call to
+# accidentally trigger here, not merely one this code chooses not to make.
+
+
+_PIPELINE_STEP_BUILDERS = {
+    "evaluate_fit": build_fit_pipeline,
+    "tailor_resume": build_tailor_pipeline,
+}
+
+
+def _pipeline_step_names(pipeline_name: str) -> list[str]:
+    """All step names for a resumable pipeline, in order -- for computing "current step".
+
+    `"tailor_preview"` (`tailor_dry_run`'s pipeline) is not a real pipeline
+    builder -- it is `resumable.TAILOR_PREVIEW_STEPS`, the fixed subset
+    `resumable._build_tailor_preview_pipeline` runs -- so it is handled
+    directly rather than through `_PIPELINE_STEP_BUILDERS`, which otherwise
+    mirrors `api/routers/discover.py`'s identically-named helper (same
+    builder map for the two real pipelines, same fallback to an empty list
+    for an unrecognised name) so the MCP and HTTP views of a `pipeline_runs`
+    row agree on what "current step" means.
+    """
+    if pipeline_name == "tailor_preview":
+        return list(resumable.TAILOR_PREVIEW_STEPS)
+    builder = _PIPELINE_STEP_BUILDERS.get(pipeline_name)
+    if builder is None:
+        return []
+    return [step.name for step in builder().steps]
+
+
+def _owns_run(row: dict, user_id: int) -> bool:
+    """Whether `user_id` owns this `pipeline_runs` row -- the MCP-side `_owns_pipeline_run`.
+
+    Identical rule to `api/routers/discover.py::_owns_pipeline_run`: a run
+    with no `user_id` on it belongs to nobody and is therefore never
+    resolvable here, exactly like a run owned by someone else -- both read as
+    "not found", never as a permission error, so this can't be used to
+    distinguish "not yours" from "does not exist" any more than the HTTP
+    endpoint can.
+    """
+    owner = row.get("user_id")
+    if owner is None:
+        return False
+    try:
+        return int(owner) == int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def _deep_link(path: str) -> str:
+    """A URL into the web app, built from the configured frontend base URL.
+
+    `settings.frontend_url` (`FRONTEND_URL` env var, `resume_agent/config.py`)
+    is the same setting the rest of the backend already treats as the app's
+    origin -- WP7 introduces no new config for this. Pasting the result opens
+    `path` signed in, exactly as any other link into the already-authenticated
+    web app does; this function's only job is not hand-rolling string
+    concatenation at several call sites with several different chances of a
+    double slash.
+    """
+    return f"{str(settings.frontend_url or '').rstrip('/')}{path}"
+
+
+def _render_tailor_suspended(pipeline_name: str, suspended: resumable.Suspended) -> str:
+    """A `resumable.Suspended` tailor(-preview) run, rendered like `_render_fit_suspended` but for `tailor_record`.
+
+    Shared by `tailor_start`, `tailor_dry_run` and `tailor_record` -- all
+    three can hand back a further question, and all three must say the same
+    thing when they do: which task_id it is, the `run_id` every subsequent
+    call must repeat back unchanged, and how to continue. `pipeline_name`
+    (`"tailor_resume"` or `"tailor_preview"`) decides two things: whether a
+    live deep link is worth mentioning at all (a preview run has no browser
+    page anyone should open -- there is nothing durable there to look at
+    until it finishes, at which point `tailor_record` renders the diff
+    directly), and the wording of what happens once the run finishes.
+    """
+    rendered = _capped_prepared_response(
+        suspended.prepared_task, 1, "This should not happen for one role; report it. Retry with"
+    )
+    if rendered.startswith("Refusing to return this:"):
+        return rendered
+
+    is_preview = pipeline_name == "tailor_preview"
+    tail = [f"\n\nrun_id: {suspended.run_id}"]
+    if not is_preview:
+        tail.append(f"url: {_deep_link(f'/tailor/run/{suspended.run_id}')}")
+    tail.append(
+        f"Answer the JSON shape above yourself, then call tailor_record(run_id={suspended.run_id!r}, "
+        f"token=<prepare_token above>, completion=<your JSON answer>) to continue -- this may hand back "
+        "ANOTHER question (a different task_id) before the run is done; keep answering and calling "
+        "tailor_record with the same run_id until it reports finished."
+    )
+    if is_preview:
+        tail.append(
+            "This is a dry-run preview: it writes nothing, and once finished tailor_record renders the "
+            "proposed diff as text directly -- there is no browser page for a preview run."
+        )
+    else:
+        tail.append(
+            "The url above is already live -- share it with the user any time, even before the draft is "
+            "ready, so they can watch progress without waiting on you."
+        )
+    return rendered + "\n".join(tail)
+
+
+def _render_tailor_preview_diff(role_id: Optional[int], context: Any) -> str:
+    """The Finished result of a `tailor_dry_run` run: a unified diff of the proposed rewrite, capped and paginated.
+
+    Built with `difflib.unified_diff` -- the exact mechanism
+    `resume_agent/utils/diff.py::generate_diff_markdown` uses for the real,
+    approved-draft diff -- but that function also writes the result to
+    `change_logs/` on disk, which a dry run that "writes nothing" cannot do.
+    So this reimplements only the diff-computation call, not the file write,
+    rather than reusing that function directly.
+
+    ASSUMPTION, per the plan's rule 6: `tailor_record`/`tailor_status` take no
+    `offset` parameter (mirroring `fit_record`'s own signature exactly was
+    the point of splitting them out), so an oversized diff has no pagination
+    continuation to offer here the way `compare_roles`/`discover_list` do.
+    Rather than silently truncate, this caps the diff at the token budget and
+    says so plainly, pointing at `tailor_start` for the full draft -- honest
+    about the limit even without a retry knob, which is strictly better than
+    truncating without saying so.
+    """
+    original = context.original_resume_text or context.resume_text or ""
+    tailored = context.tailored_resume or ""
+    diff_lines = list(
+        difflib.unified_diff(
+            original.splitlines(),
+            tailored.splitlines(),
+            fromfile="original resume",
+            tofile="proposed tailored resume",
+            lineterm="",
+        )
+    )
+
+    label = f"role {role_id}" if role_id is not None else "this run"
+    header = (
+        f"Proposed changes for {label} -- a real tailoring pass, but nothing was written or published. "
+        "Call tailor_start for a reviewable, persisted draft if this looks worth pursuing."
+    )
+    if not diff_lines:
+        return header + "\n\nNo differences -- tailoring produced a draft identical to the original resume."
+
+    body, next_offset, has_more = paginate_text_blocks(
+        diff_lines, max_tokens=max(1, TOKEN_CAP - 300), sep="\n"
+    )
+    rendered = f"{header}\n\n{body}"
+    if has_more:
+        rendered += (
+            f"\n\n... diff truncated at the ~{TOKEN_CAP}-token cap ({len(diff_lines) - next_offset} more diff "
+            "lines not shown) -- this preview has no further pages; call tailor_start for the full draft."
+        )
+    return rendered
+
+
+def _role_id_from_run_row(row: dict) -> Optional[int]:
+    """Best-effort `discovered_role_id` out of a stored run's request, for display only.
+
+    `context.request.discovered_role_id` round-trips through
+    `context_serialization.request_to_dict` (`dataclasses.asdict`) like any
+    other plain field, so it is sitting right there in the stored row -- this
+    just reaches for it defensively (a malformed or pre-WP7 row should never
+    crash a status/record call over a label).
+    """
+    try:
+        return ((row.get("context") or {}).get("request") or {}).get("discovered_role_id")
+    except AttributeError:
+        return None
+
+
+@mcp.tool()
+def open_in_app(role_id: Optional[int] = None, run_id: Optional[str] = None, view: str = "role") -> str:
+    """Build a deep link into the web app -- the ONLY place a role or a tailor draft gets approved or published.
+
+    Two views, chosen by `view`: "role" (the default) needs `role_id` and
+    returns `/discover/role/{id}` -- the same posting `discover_role` renders
+    as text, but as the page the browser already knows how to open, signed
+    in. "tailor" needs `run_id` (from `tailor_start`/`tailor_record`) and
+    returns `/tailor/run/{run_id}` -- the review surface where a draft gets
+    its diff read, approved, and published; this server itself never
+    publishes anything (see `tailor_start`'s docstring for why). There is no
+    link for a `tailor_dry_run` preview run -- it has no browser page; read
+    its diff from `tailor_record`'s own response instead.
+
+    Both are checked against the CURRENT user before a link is handed back --
+    a `role_id` that does not exist, or belongs to someone else, refuses
+    rather than returning a link that would either 404 or leak another
+    account's data; a link to a role or a run genuinely is worse than an
+    error when it points at the wrong thing. `run_id` is checked the exact
+    way `GET /api/discover/tailor-runs/{run_id}` checks it: unowned or
+    unknown both come back as "no such run", never a permission error, so
+    this cannot be used to tell the two apart.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    normalized_view = (view or "role").strip().lower()
+
+    if normalized_view == "role":
+        if role_id is None:
+            return "open_in_app(view='role') needs role_id."
+        role = _service().get_role_detail(user_id, role_id)
+        if not role:
+            return f"No role {role_id} -- refusing to build a link to a role that does not exist or is not yours."
+        return _deep_link(f"/discover/role/{role_id}")
+
+    if normalized_view == "tailor":
+        if not run_id:
+            return "open_in_app(view='tailor') needs run_id."
+        row = resumable.get_run(run_id)
+        if not row or not _owns_run(row, user_id):
+            return f"No tailor run {run_id!r} -- refusing to build a link to a run that does not exist or is not yours."
+        return _deep_link(f"/tailor/run/{run_id}")
+
+    return f"Unknown view {view!r} -- use 'role' or 'tailor'."
+
+
+@mcp.tool()
+def tailor_start(role_id: int) -> str:
+    """Begin tailoring a discovered role -- a MULTI-TURN exchange, same shape as fit_prepare/fit_record.
+
+    Prefer `tailor_dry_run` first when you only want to know whether tailoring
+    is worth it: that one also runs a real tailoring pass and is also
+    multi-turn, but writes nothing (no strategy brief, no persisted draft) and
+    shows the change as a diff instead of a reviewable page. Call THIS once
+    you want an actual reviewable, persisted draft.
+
+    Drives the tailor pipeline (`resume_agent.pipelines.resumable.start_tailor`)
+    through the identical resumable spine `fit_prepare`/`fit_record` use, so
+    with no API key configured on this backend, EVERY model call in that
+    pipeline -- resume.parse, jd.analyze, fit.evaluate, the strategy brief,
+    and the tailoring rewrite itself -- gets answered by you, not a provider.
+    This first call returns three things together: `run_id`, a live deep link
+    (`url`, `/tailor/run/{run_id}` -- identical to what
+    `open_in_app(run_id=..., view='tailor')` would build once the run exists),
+    and the FIRST question, rendered exactly like `fit_prepare` renders one.
+    Read the "task:" line to see which task_id it actually is (usually
+    `resume.parse` or `jd.analyze` first, not the tailoring task itself),
+    answer it yourself, then call `tailor_record(run_id=<above>,
+    token=<prepare_token above>, completion=<your JSON answer>)` to continue.
+    Expect to be asked more than once before the run reports finished; use
+    `tailor_status(run_id)` any time in between for a read-only progress
+    check that does not consume a completion.
+
+    This DOES write, unlike `tailor_dry_run`: the pipeline's own
+    (unmodified) `build_strategy` step persists a strategy brief row once the
+    run reaches it. It never calls Google Docs -- `build_tailor_pipeline`
+    (the pipeline this drives) has no publish step at all; publishing only
+    ever happens through `build_publish_pipeline`, from the app, after a
+    human reviews and approves the draft this produces.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    role = _service().get_role_detail(user_id, role_id)
+    if not role:
+        return f"No role {role_id}."
+    if role.get("inbox_state") == "dismissed":
+        return "Restore this role before tailoring for it."
+
+    jd_text = (role.get("raw_text") or "").strip()
+    if not jd_text:
+        return "This role has no stored job description text to tailor against. Open the posting instead."
+
+    doc_ids = normalize_doc_ids([settings.resume_doc_id])
+    request = TailorRequest(
+        jd_text=jd_text,
+        company=role.get("company") or "",
+        job_title=role.get("job_title") or "",
+        job_url=role.get("apply_url") or role.get("canonical_url"),
+        resume_doc_id=doc_ids[0] if doc_ids else None,
+        local_user_id=user_id,
+        discovered_role_id=role_id,
+    )
+    services = PipelineServices(llm_service=get_llm_service())
+    try:
+        result = resumable.start_tailor(request, services, user_id=user_id)
+    except ResumeUnavailable as exc:
+        return f"Cannot start: {exc}"
+
+    try:
+        mark_discovered_role_opened_in_tailor_for_user(user_id, role_id)
+    except Exception:
+        pass  # a run that already started is the product working; a bookkeeping miss must not undo that
+
+    if isinstance(result, resumable.Suspended):
+        return _render_tailor_suspended("tailor_resume", result)
+    # The rare short-circuit (see fit_prepare's identical case): every model
+    # call this run needed was already answered on an empty tape's own cache,
+    # so it finished without ever asking a question. Nothing further to
+    # persist here -- build_tailor_pipeline's only write (build_strategy) has
+    # already happened inside resumable.start_tailor by the time we get here.
+    url = _deep_link(f"/tailor/run/{result.run_id}")
+    return f"tailor run {result.run_id} finished immediately (cached agent output) -- open {url} to review the draft."
+
+
+@mcp.tool()
+def tailor_record(run_id: str, token: str, completion: str) -> str:
+    """Persist your answer to ONE question of a `tailor_start`/`tailor_dry_run` multi-turn exchange.
+
+    The `tailor_start`/`tailor_dry_run` equivalent of `fit_record` -- same
+    shape, same contract: `run_id` must be the one the last response for this
+    run returned, `token` must match the specific question you are answering
+    right now (whatever task_id that response's "task:" line named), and a
+    mismatch of either is rejected rather than guessed at. If the run is not
+    finished yet, this returns ANOTHER question in the exact same shape
+    `tailor_start`/`tailor_dry_run` use (same `run_id`) -- keep answering and
+    calling this again until the response instead reports the run finished.
+
+    What "finished" means depends on which tool started the run: a
+    `tailor_start` run reports a deep link to review, approve and publish the
+    draft in the app; a `tailor_dry_run` run instead renders the proposed
+    diff as text right here, since a preview has nothing to review in the
+    browser and nothing to publish.
+
+    A run belonging to another user is treated exactly like an unknown
+    run_id (not found, never a permission error) -- the same convention
+    `_owns_pipeline_run` establishes for `GET /api/discover/tailor-runs/
+    {run_id}` in api/routers/discover.py; this is checked BEFORE the
+    completion is ever applied, so a mismatched user can never advance
+    someone else's run even with a stolen token.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    row = resumable.get_run(run_id)
+    if not row or not _owns_run(row, user_id):
+        return f"No tailor run {run_id!r}."
+
+    pipeline_name = row.get("pipeline") or ""
+    services = PipelineServices(llm_service=get_llm_service())
+    try:
+        result = resumable.resume(run_id, token, completion, services)
+    except (resumable.RunNotFound, resumable.WrongRun, ValueError) as exc:
+        return f"Not recorded: {exc}"
+    except CompletionInvalid as exc:
+        return f"Not recorded: {exc}"
+
+    if isinstance(result, resumable.Suspended):
+        return _render_tailor_suspended(pipeline_name, result)
+
+    if pipeline_name == "tailor_preview":
+        return _render_tailor_preview_diff(_role_id_from_run_row(row), result.context)
+
+    url = _deep_link(f"/tailor/run/{run_id}")
+    return f"tailor run {run_id} finished -- open {url} to review the draft, approve it, and publish."
+
+
+@mcp.tool()
+def tailor_status(run_id: str) -> str:
+    """Read-only progress check on a `tailor_start`/`tailor_dry_run` run. Never advances it and never costs a completion.
+
+    Reports the pipeline (`tailor_resume` for a real draft, `tailor_preview`
+    for a `tailor_dry_run` preview), status, which step is currently in
+    flight (the first one not yet completed -- the same computation
+    `GET /api/discover/tailor-runs/{run_id}` uses for the web app's view of
+    this row), and whether a completion is awaited. It never returns the
+    stored resume/JD text or a prompt, and it never calls `resumable.resume`
+    -- to actually answer a pending question, use `tailor_record` instead.
+
+    A run belonging to another user is treated exactly like an unknown
+    run_id (not found, never a permission error) -- the same convention
+    `_owns_pipeline_run` establishes for `GET /api/discover/tailor-runs/
+    {run_id}` in api/routers/discover.py.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    row = resumable.get_run(run_id)
+    if not row or not _owns_run(row, user_id):
+        return f"No tailor run {run_id!r}."
+
+    completed_steps = list(row.get("completed_steps") or [])
+    pipeline_name = row.get("pipeline") or ""
+    step_names = _pipeline_step_names(pipeline_name)
+    current_step = next((name for name in step_names if name not in completed_steps), None)
+    pending_task = row.get("pending_task") or {}
+    lines = [
+        f"run_id: {run_id}",
+        f"pipeline: {pipeline_name}",
+        f"status: {row.get('status')}",
+        f"awaiting_completion: {row.get('status') == 'awaiting_completion'}",
+        f"current_step: {current_step or '(none -- finished or failed)'}",
+    ]
+    if pending_task.get("task_id"):
+        lines.append(f"pending_task_id: {pending_task.get('task_id')}")
+    if row.get("error"):
+        lines.append(f"error: {row.get('error')}")
+    if pipeline_name != "tailor_preview":
+        lines.append(f"url: {_deep_link(f'/tailor/run/{run_id}')}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def tailor_dry_run(role_id: int) -> str:
+    """Preview what tailoring would change, as a diff -- a real rewrite, but writes nothing. Check before tailor_start.
+
+    MULTI-TURN, same shape as `tailor_start`/`fit_prepare`/`fit_record` -- NOT
+    free. Drives the same resumable spine, restricted to
+    `resumable.TAILOR_PREVIEW_STEPS` (load the resume, parse it, analyze the
+    JD, judge fit, then actually rewrite the resume) -- so with no API key
+    configured on this backend, you will be asked for `resume.parse`,
+    `jd.analyze`, `fit.evaluate`, and the tailoring rewrite itself, same as
+    `tailor_start`. Answer each with `tailor_record(run_id=<above>,
+    token=<prepare_token above>, completion=<your JSON answer>)`; once
+    finished, `tailor_record` renders the proposed change as a unified diff
+    against the original resume, capped and paginated, right there in its
+    response -- there is no browser page for a preview run, and no `url` in
+    this tool's own response either.
+
+    ASSUMPTION, written down per the plan's rule 6
+    (docs/northstar_implementation_plan.md, "Rules of engagement" #6):
+    `resumable.TAILOR_PREVIEW_STEPS` deliberately excludes `build_strategy`
+    -- a REQUIRED, non-optional step of the full tailor pipeline that
+    unconditionally persists a strategy brief the moment a run reaches it,
+    and not one of `tailor_resume`'s own declared dependencies -- and also
+    excludes `humanize`/`score_ats`/`validate`/`enforce_grounding`/
+    `build_review`, since nothing about "is this worth tailoring" needs a
+    scored, humanized, re-validated draft. See `resumable.py`'s comment on
+    `TAILOR_PREVIEW_STEPS` for the full reasoning. What is left still makes a
+    real `ResumeTailorAgent.tailor()` call -- this is not free, and it is not
+    a summary of a previously recorded verdict; it is a genuine tailoring
+    pass whose result is shown and then discarded.
+
+    Call `tailor_start` for an actual reviewable, persisted draft once this
+    preview says it's worth it; that one additionally writes a strategy
+    brief and returns a browser link for approval and publishing.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    role = _service().get_role_detail(user_id, role_id)
+    if not role:
+        return f"No role {role_id}."
+    if role.get("inbox_state") == "dismissed":
+        return "Restore this role before previewing a tailor for it."
+
+    jd_text = (role.get("raw_text") or "").strip()
+    if not jd_text:
+        return "This role has no stored job description text to tailor against. Open the posting instead."
+
+    doc_ids = normalize_doc_ids([settings.resume_doc_id])
+    request = TailorRequest(
+        jd_text=jd_text,
+        company=role.get("company") or "",
+        job_title=role.get("job_title") or "",
+        job_url=role.get("apply_url") or role.get("canonical_url"),
+        resume_doc_id=doc_ids[0] if doc_ids else None,
+        local_user_id=user_id,
+        discovered_role_id=role_id,
+    )
+    services = PipelineServices(llm_service=get_llm_service())
+    try:
+        result = resumable.start_tailor_preview(request, services, user_id=user_id)
+    except ResumeUnavailable as exc:
+        return f"Cannot start: {exc}"
+
+    if isinstance(result, resumable.Suspended):
+        return _render_tailor_suspended("tailor_preview", result)
+    # Rare short-circuit, as with fit_prepare/tailor_start: every call this
+    # run needed was already on an empty tape's own cache. Nothing was
+    # written along the way -- TAILOR_PREVIEW_STEPS has no persisting step --
+    # so rendering the diff directly here is exactly as safe as doing it from
+    # tailor_record.
+    return _render_tailor_preview_diff(role_id, result.context)
 
 
 def main() -> None:
