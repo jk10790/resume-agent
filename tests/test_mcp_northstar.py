@@ -24,9 +24,12 @@ import pytest
 
 from resume_agent.agent import mcp_discovery, tool_rendering
 from resume_agent.llm.session_executor import CompletionInvalid, PreparedTask
+from resume_agent.pipelines import resumable
+from resume_agent.services.brief_service import BriefService
 from resume_agent.services.discovery.company_resolver import ResolutionAttempt, ResolutionResult
 from resume_agent.services.discovery.job_api_provider import PostingFetchBlocked
 from resume_agent.services.discovery.source_catalog import BodyGuardrails
+from resume_agent.storage import user_store as user_store_module
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +110,16 @@ def _next_offset(rendered: str, marker: str = "offset=") -> int:
     match = re.search(re.escape(marker) + r"(\d+)", rendered)
     assert match, f"no {marker}<digits> found in: {rendered[-200:]!r}"
     return int(match.group(1))
+
+
+def _extract_int(rendered: str, pattern: str) -> int:
+    match = re.search(pattern, rendered)
+    assert match, f"pattern {pattern!r} not found in: {rendered!r}"
+    return int(match.group(1))
+
+
+def _brief_user(sub: str) -> dict:
+    return user_store_module.upsert_google_user(google_sub=sub, email=f"{sub}@example.com", name="Brief Loop User", picture_url=None)
 
 
 def _role(role_id: int, **overrides) -> dict:
@@ -234,19 +247,79 @@ def test_role_line_surfaces_fit_and_triage_without_the_job_description():
 # ---------------------------------------------------------------------------
 
 
-def test_discover_list_pagination_offset_reaches_new_roles(monkeypatch):
-    roles = [_role(i, possible_blockers=["x" * 2000]) for i in range(100)]
+def test_discover_list_pagination_offset_reaches_rows_past_the_first_page(monkeypatch):
+    # Fix 3: `list_discovered_roles_for_user` gained a real SQL OFFSET, so
+    # `discover_list` must actually thread its own `offset` argument through
+    # to the store rather than merely re-slicing an already-fetched top-100
+    # window. This stub honours `offset`/`limit` like the real store does
+    # (unlike the old stub, which ignored both and returned the same 100
+    # rows regardless) -- a fake universe of 250 roles, of which only a real
+    # offset can ever reach role 150.
+    universe = [_role(i) for i in range(250)]
+    calls: list[tuple[int, int]] = []
+
+    def _list_roles(user_id, inbox_state, search, limit, offset=0):
+        calls.append((limit, offset))
+        return universe[offset : offset + limit]
+
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(list_roles=_list_roles))
+
+    page1 = mcp_discovery.discover_list(limit=100, offset=0)
+    page2 = mcp_discovery.discover_list(limit=100, offset=150)
+
+    # Mechanism check: the store really was asked with offset=150, not just
+    # re-rendered from a cached page-1 fetch.
+    assert (100, 0) in calls
+    assert (100, 150) in calls
+
+    assert "[99]" in page1
+    assert "[150]" not in page1  # page 1 genuinely stopped at row 99
+    assert "[150]" in page2
+    assert "[99]" not in page2  # page 2 genuinely starts at row 150, not row 0 again
+
+
+def test_discover_list_full_page_suggests_the_next_offset(monkeypatch):
+    # A page that comes back exactly `limit`-sized might not be the last one
+    # -- discover_list should say so and name the offset that would check,
+    # without asserting more roles definitely exist.
+    roles = [_role(i) for i in range(40)]
     monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(list_roles=lambda *a, **k: roles))
 
-    page1 = mcp_discovery.discover_list(limit=100)
-    assert "call again with offset=" in page1
-    offset = _next_offset(page1)
+    rendered = mcp_discovery.discover_list(limit=40, offset=0)
 
-    page2 = mcp_discovery.discover_list(limit=100, offset=offset)
-    ids1 = {f"[{i}]" for i in range(100) if f"[{i}]" in page1}
-    ids2 = {f"[{i}]" for i in range(100) if f"[{i}]" in page2}
-    assert ids1.isdisjoint(ids2)
-    assert ids2, "second page was empty -- pagination did not actually advance"
+    assert "there may be more" in rendered
+    assert "offset=40" in rendered
+
+
+def test_discover_list_short_page_has_no_more_pages_note(monkeypatch):
+    # Fewer roles than `limit` came back -- this is genuinely the end of the
+    # inbox, so no "there may be more" note should appear.
+    roles = [_role(i) for i in range(5)]
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(list_roles=lambda *a, **k: roles))
+
+    rendered = mcp_discovery.discover_list(limit=40, offset=0)
+
+    assert "there may be more" not in rendered
+
+
+def test_discover_list_rebases_the_render_pagination_note_by_the_db_offset(monkeypatch):
+    # When the fetched page ITSELF is too big to render in one response,
+    # render_role_list's own "call again with offset=" note is local to that
+    # page -- discover_list must rebase it by the DB-level offset it already
+    # applied, or a caller following the note verbatim would jump to the
+    # wrong row (or backwards) instead of genuinely continuing forward.
+    roles = [_role(150 + i, possible_blockers=["x" * 2000]) for i in range(100)]
+    monkeypatch.setattr(
+        mcp_discovery,
+        "_service",
+        lambda: _StubService(list_roles=lambda *a, offset=0, **k: roles),
+    )
+
+    rendered = mcp_discovery.discover_list(limit=100, offset=150)
+
+    assert "call again with offset=" in rendered
+    next_offset = _next_offset(rendered)
+    assert next_offset > 150, "the note must be rebased forward by the DB offset, not left as a local index"
 
 
 # ---------------------------------------------------------------------------
@@ -426,22 +499,218 @@ def test_triage_record_surfaces_completion_invalid(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# North Star Brief -- Fix 1: the propose/adopt/accept loop actually closes.
+#
+# These are real integration tests against the test sqlite DB (a fresh,
+# unique user per test, via the session-scoped fixture in conftest.py) --
+# `_brief_service` here is a genuine BriefService, not a stub, because the
+# whole point of Fix 1 is that a version really gets created and a proposal
+# row's status really changes; a mocked BriefService would only prove the
+# tool called the right method name, not that the loop actually closes.
+# `llm_service=None` is safe because none of `save_new_version`,
+# `accept_proposal`, `list_brief_proposals` or `get_active_brief` ever touch
+# it -- only `compile_brief`/`propose_brief_edit` (not exercised here) do.
+# ---------------------------------------------------------------------------
+
+
+def _real_brief_service(monkeypatch):
+    monkeypatch.setattr(mcp_discovery, "_brief_service", lambda: BriefService(llm_service=None))
+
+
+def test_brief_propose_edit_refuses_with_no_active_brief_and_creates_no_version(monkeypatch):
+    user = _brief_user("brief-loop-no-active")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    result = mcp_discovery.brief_propose_edit(diff="domain:\n  core: platform infrastructure\n", rationale="test")
+
+    assert "No active brief" in result
+    assert "brief_author" in result
+    assert user_store_module.list_brief_versions(user["id"]) == []
+
+
+def test_brief_author_saves_a_draft_but_never_activates_it(monkeypatch):
+    user = _brief_user("brief-loop-author")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    result = mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n", note="initial brief")
+
+    assert "saved as v1 (not active)" in result
+    assert "brief_accept(version=1)" in result
+    versions = user_store_module.list_brief_versions(user["id"])
+    assert len(versions) == 1
+    assert versions[0]["accepted_at"] is None
+    assert user_store_module.get_active_brief(user["id"]) is None
+
+
+def test_brief_propose_edit_never_creates_a_version_even_with_an_active_brief(monkeypatch):
+    user = _brief_user("brief-loop-propose-no-version")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    original_yaml = "level:\n  floor: staff\n"
+    mcp_discovery.brief_author(body_yaml=original_yaml)
+    mcp_discovery.brief_accept(version=1)
+
+    result = mcp_discovery.brief_propose_edit(diff="level:\n  floor: principal\n", rationale="pattern noticed")
+
+    assert "proposal [" in result
+    assert "does not change the active brief by itself" in result
+    versions = user_store_module.list_brief_versions(user["id"])
+    assert len(versions) == 1, "brief_propose_edit must never create a version"
+    assert versions[0]["body_yaml"] == original_yaml, "the active brief's body must be untouched"
+
+
+def test_brief_propose_adopt_accept_closes_the_loop_end_to_end(monkeypatch):
+    """The full loop Fix 1 exists to close, proven at the mechanism level:
+    the version count actually increases, the prior version is
+    byte-unchanged, and the proposal row's status actually flips to
+    'accepted' -- not merely that each tool call returned a success string.
+    """
+    user = _brief_user("brief-loop-full")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    original_yaml = "level:\n  floor: staff\ndomain:\n  core: distributed systems\n"
+    author_result = mcp_discovery.brief_author(body_yaml=original_yaml)
+    v1 = _extract_int(author_result, r"saved as v(\d+)")
+    accept_v1 = mcp_discovery.brief_accept(version=v1)
+    assert f"brief v{v1} is now active" in accept_v1
+
+    active = user_store_module.get_active_brief(user["id"])
+    assert active["version"] == v1
+    assert active["body_yaml"] == original_yaml
+    assert len(user_store_module.list_brief_versions(user["id"])) == 1
+
+    diff_text = "domain:\n  core: platform infrastructure\n"
+    propose_result = mcp_discovery.brief_propose_edit(diff=diff_text, rationale="user asked to pivot domains")
+    proposal_id = _extract_int(propose_result, r"proposal \[(\d+)\]")
+
+    proposals = user_store_module.list_brief_proposals(user["id"])
+    assert len(proposals) == 1
+    assert proposals[0]["id"] == proposal_id
+    assert proposals[0]["status"] == "proposed"
+    assert proposals[0]["decided_at"] is None
+
+    # brief_propose_edit created a proposal row, but -- the whole point of
+    # Fix 1 -- no new brief version, even though an active brief exists now.
+    versions_after_propose = user_store_module.list_brief_versions(user["id"])
+    assert len(versions_after_propose) == 1
+    assert versions_after_propose[0]["body_yaml"] == original_yaml
+
+    merged_yaml = "level:\n  floor: staff\ndomain:\n  core: platform infrastructure\n"
+    adopt_result = mcp_discovery.brief_adopt_proposal(proposal_id=proposal_id, merged_yaml=merged_yaml)
+    v2 = _extract_int(adopt_result, r"new draft v(\d+)")
+    assert v2 != v1
+
+    # Mechanism check 1: the version count actually increased, v1 is
+    # byte-unchanged and still the active one, v2 exists but is not active.
+    versions_after_adopt = user_store_module.list_brief_versions(user["id"])
+    assert len(versions_after_adopt) == 2
+    by_version = {row["version"]: row for row in versions_after_adopt}
+    assert by_version[v1]["body_yaml"] == original_yaml
+    assert by_version[v1]["accepted_at"] is not None
+    assert by_version[v2]["body_yaml"] == merged_yaml
+    assert by_version[v2]["accepted_at"] is None
+
+    # Mechanism check 2: the proposal row's status actually flipped.
+    proposals_after_adopt = user_store_module.list_brief_proposals(user["id"])
+    assert proposals_after_adopt[0]["id"] == proposal_id
+    assert proposals_after_adopt[0]["status"] == "accepted"
+    assert proposals_after_adopt[0]["decided_at"] is not None
+
+    # Adopting does not activate it -- the active brief is still v1 until an
+    # explicit brief_accept.
+    assert user_store_module.get_active_brief(user["id"])["version"] == v1
+
+    final_accept = mcp_discovery.brief_accept(version=v2)
+    assert f"brief v{v2} is now active" in final_accept
+    final_active = user_store_module.get_active_brief(user["id"])
+    assert final_active["version"] == v2
+    assert final_active["body_yaml"] == merged_yaml
+
+
+def test_brief_adopt_proposal_reports_an_unknown_id(monkeypatch):
+    user = _brief_user("brief-loop-unknown-proposal")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    result = mcp_discovery.brief_adopt_proposal(proposal_id=999999, merged_yaml="level:\n  floor: staff\n")
+
+    assert "Not adopted" in result
+    assert user_store_module.list_brief_versions(user["id"]) == []
+
+
+def test_brief_list_proposals_filters_by_status(monkeypatch):
+    user = _brief_user("brief-loop-list-proposals")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
+    mcp_discovery.brief_accept(version=1)
+    propose_result = mcp_discovery.brief_propose_edit(diff="level:\n  floor: principal\n", rationale="r1")
+    proposal_id = _extract_int(propose_result, r"proposal \[(\d+)\]")
+
+    all_proposals = mcp_discovery.brief_list_proposals()
+    assert f"[{proposal_id}]" in all_proposals
+    assert "status=proposed" in all_proposals
+
+    accepted_only = mcp_discovery.brief_list_proposals(status="accepted")
+    assert "No proposals" in accepted_only
+
+    mcp_discovery.brief_adopt_proposal(proposal_id=proposal_id, merged_yaml="level:\n  floor: principal\n")
+
+    accepted_after = mcp_discovery.brief_list_proposals(status="accepted")
+    assert f"[{proposal_id}]" in accepted_after
+    assert "status=accepted" in accepted_after
+
+
+# ---------------------------------------------------------------------------
 # fit_prepare / fit_record
 # ---------------------------------------------------------------------------
 
 
-def test_fit_prepare_returns_the_rendered_prompt(monkeypatch):
-    prepared = _prepared(200, task_id="fit.evaluate")
-    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(prepare_role_fit=lambda *a, **k: prepared))
+def test_fit_prepare_returns_the_first_prepared_task_and_a_run_id(monkeypatch):
+    # Fix 2: fit_prepare now routes through DiscoverRolesService.start_role_fit
+    # (the resumable spine), not prepare_role_fit -- and the FIRST question
+    # back may be resume.parse, not fit.evaluate, since that is whatever the
+    # (empty, for a fresh run) tape suspends on first.
+    prepared = _prepared(200, task_id="resume.parse")
+    suspended = resumable.Suspended(run_id="run-abc-123", prepared_task=prepared)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(start_role_fit=lambda *a, **k: suspended))
 
     result = mcp_discovery.fit_prepare(7)
 
-    assert "fit.evaluate" in result
+    assert "resume.parse" in result
+    assert "run_id: run-abc-123" in result
     assert "fit_record(role_id=7" in result
+    assert "run_id='run-abc-123'" in result
 
 
-def test_fit_record_reports_the_persisted_score(monkeypatch):
-    def _record(user_id, role_id, token, completion):
+def test_fit_prepare_persists_directly_on_the_rare_no_suspend_finish(monkeypatch):
+    # start_role_fit's own contract: a Finished result must never travel
+    # back unpersisted, since there is no later fit_record call to catch it.
+    # DiscoverRolesService.start_role_fit already persists this itself
+    # (test_discover_roles_service-level concern) -- this pins that the MCP
+    # tool renders whatever dict it gets back as a normal recorded score,
+    # not as if it were still waiting on a question.
+    finished_result = {
+        "role": {"id": 7},
+        "evaluation": {"score": 6, "should_apply": False, "matching_areas": [], "missing_areas": ["AWS"]},
+    }
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(start_role_fit=lambda *a, **k: finished_result))
+
+    result = mcp_discovery.fit_prepare(7)
+
+    assert result.startswith("fit recorded for [7]")
+    assert "6/10" in result
+    assert "should_apply=False" in result
+
+
+def test_fit_record_reports_the_persisted_score_once_the_run_finishes(monkeypatch):
+    def _continue(user_id, role_id, run_id, token, completion):
+        assert run_id == "run-abc-123"
         return {
             "evaluation": {
                 "score": 9,
@@ -451,13 +720,42 @@ def test_fit_record_reports_the_persisted_score(monkeypatch):
             }
         }
 
-    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(record_role_fit=_record))
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(continue_role_fit=_continue))
 
-    result = mcp_discovery.fit_record(7, "tok", "{}")
+    result = mcp_discovery.fit_record(7, "run-abc-123", "tok", "{}")
 
     assert "9/10" in result
     assert "should_apply=True" in result
     assert "Kafka" in result
+
+
+def test_fit_record_returns_the_next_question_when_the_run_is_not_finished(monkeypatch):
+    # The heart of Fix 2: fit_record must be able to hand back ANOTHER
+    # question (a different task_id) instead of always finishing -- this is
+    # what makes the exchange genuinely multi-turn.
+    next_prepared = _prepared(150, task_id="jd.analyze")
+    still_suspended = resumable.Suspended(run_id="run-abc-123", prepared_task=next_prepared)
+    monkeypatch.setattr(
+        mcp_discovery, "_service", lambda: _StubService(continue_role_fit=lambda *a, **k: still_suspended)
+    )
+
+    result = mcp_discovery.fit_record(7, "run-abc-123", "tok-for-resume-parse", json.dumps({"skills": {}}))
+
+    assert "jd.analyze" in result
+    assert "run_id: run-abc-123" in result
+    assert "fit recorded for" not in result
+
+
+def test_fit_record_surfaces_a_run_id_mismatch(monkeypatch):
+    def _continue(user_id, role_id, run_id, token, completion):
+        raise resumable.WrongRun(f"prepare_token does not match the pending completion for run {run_id!r}")
+
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(continue_role_fit=_continue))
+
+    result = mcp_discovery.fit_record(7, "run-wrong", "tok", "{}")
+
+    assert "Not recorded" in result
+    assert "does not match" in result
 
 
 # ---------------------------------------------------------------------------

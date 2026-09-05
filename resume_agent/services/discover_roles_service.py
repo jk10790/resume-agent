@@ -1016,6 +1016,7 @@ class DiscoverRolesService:
         limit: int = 50,
         sort: str = "default",
         evaluated_only: bool = False,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         return list_discovered_roles_for_user(
             user_id,
@@ -1024,6 +1025,7 @@ class DiscoverRolesService:
             limit=limit,
             sort=sort,
             evaluated_only=evaluated_only,
+            offset=offset,
         )
 
     def get_role_detail(self, user_id: int, role_id: int) -> Optional[dict[str, Any]]:
@@ -1504,6 +1506,157 @@ class DiscoverRolesService:
         updated = save_discovered_role_fit_for_user(user_id, role_id, evaluation_dict)
         record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
         return {"role": updated, "evaluation": evaluation_dict}
+
+    # -- Genuinely keyless fit (WP2 fix #2): start_role_fit / continue_role_fit --
+    #
+    # `prepare_role_fit`/`record_role_fit` above are left exactly as they
+    # were: `test_prepare_role_fit_cannot_complete_keyless`
+    # (tests/test_northstar_e2e.py) pins that `prepare_role_fit` still fails
+    # with no API key and no Ollama, because `_fit_understanding_context`
+    # makes two REAL headless `run_task` calls (resume.parse, jd.analyze)
+    # before `fit.evaluate` is ever rendered for the session. These two
+    # methods are the actually-keyless replacement the MCP `fit_prepare`/
+    # `fit_record` tools use instead: they drive the SAME `build_fit_pipeline()`
+    # (`resume_agent/pipelines/definitions.py`) through the resumable spine
+    # (`resume_agent/pipelines/resumable.py`, WP1b), which suspends on EVERY
+    # model call in turn -- resume.parse and jd.analyze included, not just
+    # fit.evaluate. That is why this is a multi-turn exchange: a single
+    # `fit_prepare` call may not reach `fit.evaluate` at all; it may instead
+    # hand back a `resume.parse` or `jd.analyze` question first, tied
+    # together across calls by the `run_id` `resumable.start_fit` mints.
+    #
+    # `evaluate_role_fit` is untouched. Both paths run the identical pipeline
+    # (`ResumeOrchestrator.evaluate_fit` calls the same `build_fit_pipeline()`
+    # -- see `pipelines/orchestrator.py`), so the same sequence of model
+    # answers produces the same `FitEvaluation`; on completion this persists
+    # through the identical `save_discovered_role_fit_for_user` +
+    # `record_discovered_role_feedback_for_user` calls `record_role_fit`
+    # uses above, which is what makes a fit recorded this way byte-identical
+    # to one from `evaluate_role_fit`/`record_role_fit` for the same answers
+    # (see tests/test_session_triage.py::test_record_role_fit_is_byte_identical_to_evaluate_role_fit,
+    # which this does not touch, and the mirroring proof in
+    # tests/test_northstar_e2e.py for the resumable spine itself).
+
+    def start_role_fit(
+        self,
+        user_id: int,
+        role_id: int,
+        *,
+        google_services=None,
+        resume_doc_id: str | None = None,
+        preferred_resume_doc_id: str | None = None,
+        llm_service=None,
+    ):
+        """Begin a resumable, genuinely keyless fit run for one discovered role.
+
+        Builds the same `FitRequest` `_fit_understanding_context` builds, then
+        hands it to `resumable.start_fit` instead of running any pipeline
+        step directly -- `start_fit` suspends on the FIRST model call it
+        cannot answer from an (empty, for a brand-new run) tape, which is
+        `resume.parse` or `jd.analyze`, not `fit.evaluate`. Returns
+        `resumable.Suspended` (carrying the first `PreparedTask` and a
+        `run_id`) in the normal case. In the unusual case that every step
+        short-circuits on cached agent output and the run finishes without
+        ever suspending, this persists it immediately (via
+        `_persist_role_fit_result`, the same helper `continue_role_fit` uses)
+        and returns the persisted `{"role": ..., "evaluation": ...}` dict
+        instead -- a `Finished` result must never travel back to a caller
+        unpersisted, since there would be no later `continue_role_fit` call
+        to catch it.
+        """
+        from ..pipelines import resumable
+        from ..pipelines.context import FitRequest, PipelineServices
+        from .resume_source import ResumeUnavailable, normalize_doc_ids
+
+        role = get_discovered_role_for_user(user_id, role_id)
+        if not role:
+            raise KeyError("Role not found")
+
+        jd_text = (role.get("raw_text") or "").strip()
+        if not jd_text:
+            raise ResumeUnavailable(
+                "This role has no stored job description text to evaluate. Open the posting instead.",
+                code="no_jd_text",
+            )
+
+        doc_ids = normalize_doc_ids([resume_doc_id, preferred_resume_doc_id, settings.resume_doc_id])
+        request = FitRequest(
+            jd_text=jd_text,
+            company=role.get("company") or "",
+            job_title=role.get("job_title") or "",
+            job_url=role.get("apply_url") or role.get("canonical_url"),
+            resume_doc_id=doc_ids[0] if doc_ids else None,
+            local_user_id=user_id,
+            discovered_role_id=role_id,
+        )
+        services = PipelineServices(llm_service=llm_service or self.llm_service, google_services=google_services)
+        result = resumable.start_fit(request, services, user_id=user_id)
+        if isinstance(result, resumable.Finished):
+            # Rare but real: the resume/JD parse agents cache their own
+            # output by input (resume_agent/utils/agent_cache.py), so a run
+            # over a resume/JD pair already parsed this process can reach
+            # `evaluate_fit` -- and even finish it, if `fit.evaluate` was
+            # ALSO already answered on this exact tape, which cannot happen
+            # for a brand-new run's empty tape -- without ever suspending.
+            # `evaluate_fit` itself always calls `run_task("fit.evaluate")`
+            # fresh, so a first attempt reaching Finished here is only
+            # possible if that call's own answer was already on the (empty)
+            # tape, which never happens -- documented anyway, since a
+            # `Finished` here would otherwise persist nothing, silently.
+            return self._persist_role_fit_result(user_id, role_id, result)
+        return result
+
+    def _persist_role_fit_result(self, user_id: int, role_id: int, result) -> dict[str, Any]:
+        """Write a `resumable.Finished` fit run through the same calls `record_role_fit` uses."""
+        from ..pipelines import serialize_evaluation
+
+        evaluation_dict = serialize_evaluation(result.context.evaluation)
+        updated = save_discovered_role_fit_for_user(user_id, role_id, evaluation_dict)
+        record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
+        return {"role": updated, "evaluation": evaluation_dict}
+
+    def continue_role_fit(
+        self,
+        user_id: int,
+        role_id: int,
+        run_id: str,
+        prepare_token: str,
+        completion: str,
+        *,
+        google_services=None,
+        llm_service=None,
+    ):
+        """Answer one pending completion of a `start_role_fit` run; persist only once it finishes.
+
+        Verifies `run_id` actually belongs to this user and this role before
+        touching it (a run started for someone else's role must never be
+        advanceable by a mismatched call), then delegates to
+        `resumable.resume`. Returns `resumable.Suspended` again if the run
+        needs another completion (the caller should render that exactly as
+        `start_role_fit`'s own `Suspended` and keep going), or the persisted
+        `{"role": ..., "evaluation": ...}` dict -- the same shape
+        `record_role_fit` returns -- once `resumable.resume` reaches
+        `resumable.Finished`.
+        """
+        from ..pipelines import resumable
+        from ..pipelines.context import PipelineServices
+
+        row = resumable.get_run(run_id)
+        if row is None:
+            raise resumable.RunNotFound(f"No pipeline run {run_id!r}")
+        if row.get("pipeline") != "evaluate_fit":
+            raise ValueError(f"Pipeline run {run_id!r} is not a fit run (pipeline={row.get('pipeline')!r})")
+        if row.get("user_id") is not None and int(row["user_id"]) != int(user_id):
+            raise PermissionError(f"Pipeline run {run_id!r} does not belong to this user")
+        run_role_id = ((row.get("context") or {}).get("request") or {}).get("discovered_role_id")
+        if run_role_id is not None and int(run_role_id) != int(role_id):
+            raise ValueError(f"Pipeline run {run_id!r} was started for role {run_role_id}, not role {role_id}")
+
+        services = PipelineServices(llm_service=llm_service or self.llm_service, google_services=google_services)
+        result = resumable.resume(run_id, prepare_token, completion, services)
+        if isinstance(result, resumable.Suspended):
+            return result
+        return self._persist_role_fit_result(user_id, role_id, result)
 
     # -- Session-first triage (WP6): prepare_triage / record_triage ---------
 

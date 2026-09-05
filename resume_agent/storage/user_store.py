@@ -1122,8 +1122,21 @@ def list_discovered_roles_for_user(
     limit: int = 50,
     sort: str = "default",
     evaluated_only: bool = False,
+    offset: int = 0,
 ) -> List[Dict[str, Any]]:
+    """List a user's discovered roles, newest/highest-ranked first within `inbox_state`.
+
+    `offset` (default 0, so every pre-existing caller that never passed it is
+    unaffected) skips this many matching rows before `limit` is applied, via a
+    real SQL `OFFSET` -- this is what lets a caller reach the 101st+ row of a
+    large inbox; previously this function had no way to express that at all
+    (a bare `LIMIT` with no offset), so `discover_list` could never page past
+    the top 100 rows no matter what it passed for `offset` upstream. See
+    `resume_agent.agent.mcp_discovery.discover_list` for the caller that
+    threads a session's `offset` argument through to this parameter.
+    """
     limit = max(1, min(int(limit or 50), 100))
+    offset = max(0, int(offset or 0))
     normalized_state = (inbox_state or "active").strip().lower()
     normalized_sort = (sort or "default").strip().lower()
     if normalized_sort not in DISCOVERED_ROLE_SORTS:
@@ -1177,9 +1190,9 @@ def list_discovered_roles_for_user(
             FROM discovered_roles
             WHERE {' AND '.join(clauses)}
             ORDER BY {order_by}
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
-            (*params, limit),
+            (*params, limit, offset),
         ).fetchall()
         return [_normalize_discovered_role_row(row) for row in rows]
     finally:

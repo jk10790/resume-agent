@@ -429,6 +429,45 @@ def test_discovered_role_list_omits_raw_text_but_detail_keeps_it():
     assert detail["raw_text"] == "A" * 500
 
 
+def test_list_discovered_roles_offset_reaches_rows_the_first_page_omitted():
+    """Fix 3: `list_discovered_roles_for_user` had a bare `LIMIT` with no
+    `OFFSET`, so nothing could ever page past the top `limit` rows -- a
+    non-zero `offset` used to be silently ignored (there was no parameter to
+    even pass it to). Seeds 5 roles with distinct, known rank scores (the
+    default "active" ordering is `rank_score DESC`) and proves a page fetched
+    with `offset=2` contains rows the `offset=0` page never returned, in the
+    exact rank order expected -- not merely a same-sized, differently
+    shuffled result.
+    """
+    user = user_store.upsert_google_user(
+        google_sub="test-google-sub-discover-offset",
+        email="discover-offset@example.com",
+        name="Discover Offset User",
+        picture_url=None,
+    )
+    saved = [
+        _seed_discovered_role(user["id"], f"https://jobs.example.com/role/offset-{i}", rank=100.0 - i)
+        for i in range(5)
+    ]
+
+    first_page = user_store.list_discovered_roles_for_user(user["id"], inbox_state="active", limit=2, offset=0)
+    second_page = user_store.list_discovered_roles_for_user(user["id"], inbox_state="active", limit=2, offset=2)
+    third_page = user_store.list_discovered_roles_for_user(user["id"], inbox_state="active", limit=2, offset=4)
+
+    assert [role["id"] for role in first_page] == [saved[0]["id"], saved[1]["id"]]
+    assert [role["id"] for role in second_page] == [saved[2]["id"], saved[3]["id"]]
+    assert [role["id"] for role in third_page] == [saved[4]["id"]]
+
+    first_ids = {role["id"] for role in first_page}
+    second_ids = {role["id"] for role in second_page}
+    assert first_ids.isdisjoint(second_ids), "offset=2 must not repeat rows offset=0 already returned"
+
+    # A default (unspecified) offset is untouched -- every existing caller
+    # that never passed one keeps seeing the same top-of-list behaviour.
+    default_page = user_store.list_discovered_roles_for_user(user["id"], inbox_state="active", limit=2)
+    assert [role["id"] for role in default_page] == [role["id"] for role in first_page]
+
+
 def test_discovered_role_fit_is_persisted_and_sortable():
     user = user_store.upsert_google_user(
         google_sub="test-google-sub-discover-fit",

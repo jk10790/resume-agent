@@ -63,6 +63,7 @@ from pydantic import BaseModel
 
 from ..config import settings
 from ..llm.session_executor import CompletionInvalid, PreparedTask
+from ..pipelines import resumable
 from ..services.brief_service import BriefError, BriefService
 from ..services.discover_roles_service import (
     DiscoverConfigError,
@@ -363,6 +364,26 @@ def discover_search(
     return rendered
 
 
+_OFFSET_NOTE_RE = re.compile(r"call again with offset=(\d+)")
+
+
+def _shift_offset_note(rendered: str, base_offset: int) -> str:
+    """Rebase a `render_role_list`/`paginate_text_blocks` "call again with offset=N" note.
+
+    `render_role_list` speaks in offsets local to whatever `roles` list it was
+    handed; `discover_list` below hands it one already-paged window fetched
+    at `base_offset` (see `list_discovered_roles_for_user`'s new `offset`
+    param). Left un-rebased, a caller that dutifully followed a page-2 note
+    from a page-3 response would jump BACKWARDS to a within-page index
+    instead of the actual next row in the inbox -- this adds `base_offset`
+    back in so the number in the note is always a valid `discover_list(offset=...)`
+    argument, not a local one that only made sense before this page was sliced.
+    """
+    if base_offset <= 0:
+        return rendered
+    return _OFFSET_NOTE_RE.sub(lambda m: f"call again with offset={base_offset + int(m.group(1))}", rendered)
+
+
 @mcp.tool()
 def discover_list(inbox_state: str = "active", search: str = "", limit: int = 40, offset: int = 0) -> str:
     """List saved roles from the inbox -- the default way to see what a sweep already found.
@@ -372,28 +393,39 @@ def discover_list(inbox_state: str = "active", search: str = "", limit: int = 40
     `discover_search` when you want the feeds re-polled. inbox_state: active
     (discovered + shortlisted), shortlisted, dismissed, or all.
 
-    HONEST LIMIT: `limit` is capped at 100 by the underlying store, and that
-    store has no further-page cursor today -- `offset` only pages through
-    the up-to-100 rows already fetched by this one call, it cannot reach a
-    101st saved role. If a user's inbox regularly holds more than 100 active
-    roles, narrow with `search` or dismiss/shortlist to shrink it; there is
-    no way to page past row 100 yet (this is a gap in
-    `list_discovered_roles_for_user`, not something this tool works around).
+    `limit` is capped at 100 per call, but `offset` is a real pagination
+    cursor into the store (`list_discovered_roles_for_user`'s `OFFSET`) -- it
+    reaches every saved role, not just the top 100. When a page comes back
+    completely full (exactly `limit` roles), there may be more behind it;
+    this appends a note suggesting `offset + limit` for the next call rather
+    than asserting more roles definitely exist (the store is not asked for a
+    total count, so this is a heuristic, not a guarantee, and is only ever
+    "there may be more", never a promise of exactly how many).
     """
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
+    capped_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, int(offset))
     try:
         roles = _service().list_roles(
             user_id,
             inbox_state=inbox_state,
             search=search or None,
-            limit=max(1, min(int(limit), 100)),
+            limit=capped_limit,
+            offset=safe_offset,
         )
     except ValueError as exc:
         return f"Bad request: {exc}"
-    return render_role_list(roles, f"{inbox_state} roles", offset=max(0, int(offset)))
+
+    rendered = _shift_offset_note(render_role_list(roles, f"{inbox_state} roles"), safe_offset)
+    if len(roles) == capped_limit and "call again with offset=" not in rendered:
+        rendered += (
+            f"\n\nThis page is full ({capped_limit} roles) -- there may be more; call discover_list "
+            f"again with offset={safe_offset + capped_limit} to check."
+        )
+    return rendered
 
 
 @mcp.tool()
@@ -530,29 +562,62 @@ def brief_get() -> str:
         "location, immigration and interview preferences -- see docs/northstar_agentic_discovery.md "
         "section 5 for the shape (level.floor, domain.core, location.remote_first, immigration.h1b_transfer, "
         "interview.want/avoid, and a `rationale` for each). Then call "
-        "brief_propose_edit(diff=<the full YAML>, rationale='initial brief') to save it as a draft, "
+        "brief_author(body_yaml=<the full YAML>, note='initial brief') to save it as a draft, "
         "then brief_accept(version=1) once the user has read it back and approved."
     )
 
 
 @mcp.tool()
+def brief_author(body_yaml: str, note: str = "") -> str:
+    """Save a COMPLETE, user-authored brief as a new draft version. Never activates it.
+
+    Use this for the very first brief (there is nothing yet to propose an
+    edit against -- `brief_propose_edit` refuses without one) and for any
+    wholesale rewrite the user dictated or fully approved themselves, where
+    routing through `brief_propose_edit` + `brief_adopt_proposal` would only
+    be ceremony around YAML nobody needs to review a second time.
+    `body_yaml` must be the WHOLE brief, not a diff -- see `brief_propose_edit`
+    for the diff-against-an-existing-brief path.
+
+    Never makes the version active by itself -- read the saved YAML back to
+    the user, then call `brief_accept(version=<the version this returns>)`
+    once they explicitly approve it.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    try:
+        saved = _brief_service().save_new_version(user_id, body_yaml)
+    except BriefError as exc:
+        return f"Not saved: {exc}"
+    note_suffix = f" ({note})" if note else ""
+    return (
+        f"saved as v{saved['version']} (not active){note_suffix}. Read it back to the user, then call "
+        f"brief_accept(version={saved['version']}) once they approve."
+    )
+
+
+@mcp.tool()
 def brief_propose_edit(diff: str, rationale: str) -> str:
-    """Propose a change to the user's brief. Never writes the active brief directly.
+    """Record a reviewable proposal against the ACTIVE brief. Never writes a version, ever.
 
-    Two behaviours depending on whether an accepted brief already exists:
+    One behaviour, always: stores `diff` + `rationale` as a citeable
+    `brief_edit_proposal` row against the active brief -- nothing about
+    matching changes, nothing merged, the active brief is completely
+    untouched. This mirrors the rule in docs/discovery_feature.md: no hidden
+    personalization, ever -- every change is visible, diffable YAML the user
+    explicitly promoted.
 
-    - No active brief yet: `diff` is treated as the FULL YAML for the next
-      draft version (there is no brief to diff against yet) and saved as a
-      new, unaccepted version. Follow with `brief_accept(version=...)` once
-      the user approves.
-    - An active brief exists: this records a reviewable `brief_edit_proposal`
-      (diff + rationale, citeable, never applied automatically) against it.
-      Nothing about matching changes yet -- to actually adopt it, merge the
-      diff into the brief's YAML yourself and call `brief_propose_edit` again
-      with the FULL merged YAML, then `brief_accept` that new version. This
-      mirrors the rule in docs/discovery_feature.md: no hidden
-      personalization, ever -- every change is visible, diffable YAML the
-      user explicitly promoted.
+    Requires an active (accepted) brief to propose against -- if there is
+    none yet, this refuses and points you at `brief_author` instead; there is
+    nothing yet to diff.
+
+    To actually adopt what this recorded: merge `diff` into the active
+    brief's YAML yourself, then call `brief_adopt_proposal(proposal_id=<the
+    id in this response>, merged_yaml=<the FULL merged YAML>)`, then
+    `brief_accept(version=<the new draft's version>)`. Use
+    `brief_list_proposals` if you need to find a proposal's id again later.
 
     Use this after noticing a real pattern (repeated dismissals citing the
     same reason, an explicit "yes, drop X" from the user) -- not for a
@@ -563,24 +628,12 @@ def brief_propose_edit(diff: str, rationale: str) -> str:
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
 
-    service = _brief_service()
-    active = service.get_active_brief(user_id)
+    active = _brief_service().get_active_brief(user_id)
     if active is None:
-        # ASSUMPTION (plan rule 6, "document ambiguity and continue"):
-        # BriefService's formal proposal mechanism (create_brief_proposal)
-        # always attaches to an existing brief_id, and the WP2 tool table
-        # lists no separate "author the first brief" tool. Until there is an
-        # active brief to diff against, `diff` is the full proposed body for
-        # the next version, written straight to a new unaccepted version --
-        # still reviewable, since brief_accept is a separate, explicit step.
-        try:
-            saved = service.save_new_version(user_id, diff)
-        except BriefError as exc:
-            return f"Not saved: {exc}"
         return (
-            f"No active brief yet, so this is treated as the initial draft: saved as v{saved['version']} "
-            f"(not active). {rationale}\nRead it back to the user, then call "
-            f"brief_accept(version={saved['version']}) once they approve."
+            "No active brief to propose a change against -- there is nothing yet to diff. Use "
+            "brief_author(body_yaml=<the full YAML>) to write the first draft, then "
+            "brief_accept(version=...) once the user approves it."
         )
 
     try:
@@ -591,8 +644,72 @@ def brief_propose_edit(diff: str, rationale: str) -> str:
         f"proposal [{proposal['id']}] against active brief v{active['version']}: {rationale}\n\n"
         f"diff:\n{diff}\n\n"
         "This does not change the active brief by itself. To adopt it: merge this diff into the "
-        "current YAML yourself, call brief_propose_edit again with the FULL merged YAML as `diff`, "
-        "then brief_accept(version=<the new draft's version>)."
+        f"current YAML yourself, then call brief_adopt_proposal(proposal_id={proposal['id']}, "
+        "merged_yaml=<the FULL merged YAML>), then brief_accept(version=<the new draft's version>)."
+    )
+
+
+@mcp.tool()
+def brief_list_proposals(status: str = "") -> str:
+    """List recorded brief-edit proposals -- how you find a `proposal_id` for `brief_adopt_proposal`.
+
+    `status`: "proposed" (the default review queue -- nothing decided yet),
+    "accepted", "rejected", or "" for every status. Needed whenever the
+    proposal you want to adopt did not come from a `brief_propose_edit` call
+    earlier in THIS conversation -- e.g. one the automatic
+    dismissal-pattern path recorded, or one from an earlier session.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    normalized_status = status.strip().lower() or None
+    proposals = _brief_service().list_brief_proposals(user_id, status=normalized_status)
+    if not proposals:
+        return f"No proposals{f' with status {status!r}' if normalized_status else ''}."
+
+    lines = [f"{len(proposals)} proposal(s){f' with status {status!r}' if normalized_status else ''}:"]
+    for proposal in proposals:
+        lines.append(
+            f"  [{proposal['id']}] status={proposal['status']} against brief_id={proposal['brief_id']} "
+            f"(created {proposal.get('created_at')}): {proposal.get('rationale') or '(no rationale given)'}"
+        )
+        diff_text = str(proposal.get("diff_yaml") or "").strip()
+        if diff_text:
+            lines.append("      diff:")
+            lines.extend(f"      {line}" for line in diff_text.splitlines())
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def brief_adopt_proposal(proposal_id: int, merged_yaml: str) -> str:
+    """Turn a recorded proposal into a new draft brief version. The ONLY tool that does this.
+
+    This is the step `brief_propose_edit` describes but cannot itself
+    perform: `merged_yaml` must be the FULL brief YAML with the proposal's
+    diff already merged in and reviewed. Marks the proposal `accepted` and
+    creates a new, unaccepted draft version from `merged_yaml` in one atomic
+    step (`BriefService.accept_proposal`) -- the prior version is never
+    touched. Still does NOT make the new version active by itself: call
+    `brief_accept(version=<the version this returns>)` once the user has
+    read the new draft back and approved it. If you do not already have
+    `proposal_id` in hand, call `brief_list_proposals` first.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    try:
+        result = _brief_service().accept_proposal(user_id, proposal_id, merged_yaml)
+    except (BriefError, ValueError) as exc:
+        return f"Not adopted: {exc}"
+
+    proposal = result["proposal"]
+    brief = result["brief"]
+    return (
+        f"proposal [{proposal['id']}] marked {proposal['status']}; merged into new draft v{brief['version']} "
+        f"(not active yet). Read it back to the user, then call brief_accept(version={brief['version']})."
     )
 
 
@@ -600,11 +717,11 @@ def brief_propose_edit(diff: str, rationale: str) -> str:
 def brief_accept(version: int) -> str:
     """Make a draft brief version the active one. A brief is immutable once accepted -- this cannot undo.
 
-    Call this only after the user has read the draft (from `brief_get` or
-    `brief_propose_edit`'s response) and explicitly approved it in the
-    conversation -- never on the strength of your own judgement alone. Once
-    accepted, a version never changes again; a further edit creates a new,
-    higher version instead.
+    Call this only after the user has read the draft (from `brief_get`,
+    `brief_author`, or `brief_adopt_proposal`'s response) and explicitly
+    approved it in the conversation -- never on the strength of your own
+    judgement alone. Once accepted, a version never changes again; a further
+    edit creates a new, higher version instead.
     """
     try:
         user_id = resolve_user_id()
@@ -842,65 +959,115 @@ def triage_record(role_ids: list[int], token: str, completion: str) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
-def fit_prepare(role_id: int) -> str:
-    """Render the fit-evaluation question for YOU to answer, using the same rubric evaluate-fit uses.
+def _render_fit_suspended(role_id: int, suspended: resumable.Suspended) -> str:
+    """A `resumable.Suspended` fit run, rendered like any other `*_prepare` response.
 
-    Prefer this over any server-side "evaluate fit" call -- there isn't one
-    exposed here on purpose: fit judgement is meant to run under the user's
-    own subscription and model choice, not spend an API key on this
-    backend's behalf (docs/northstar_agentic_discovery.md section 6.1). Call
-    `fit_record` with your own answer afterwards; it writes through the
-    identical path the headless evaluator uses, so the web UI shows the same
-    score.
+    Shared by `fit_prepare` and `fit_record` -- both can hand back a further
+    question, and both must say the same thing when they do: which task_id
+    this is (the "task:" line `_render_prepared` renders is NOT always
+    `fit.evaluate` -- see `fit_prepare`'s own docstring), and the `run_id`
+    every subsequent `fit_record` call for this exchange must repeat back
+    unchanged.
     """
-    try:
-        user_id = resolve_user_id()
-    except UserResolutionError as exc:
-        return f"User not resolved: {exc}"
-    try:
-        prepared = _service().prepare_role_fit(user_id, role_id)
-    except KeyError:
-        return f"No role {role_id}."
-    except ResumeUnavailable as exc:
-        return f"Cannot prepare: {exc}"
-
-    rendered = _capped_prepared_response(prepared, 1, "This should not happen for one role; report it. Retry with")
+    rendered = _capped_prepared_response(
+        suspended.prepared_task, 1, "This should not happen for one role; report it. Retry with"
+    )
     if rendered.startswith("Refusing to return this:"):
         return rendered
     return rendered + (
-        f"\n\nAnswer the JSON shape above yourself, then call fit_record(role_id={role_id}, "
-        f"token=<prepare_token above>, completion=<your JSON answer>) to persist it."
+        f"\n\nrun_id: {suspended.run_id}\n"
+        f"Answer the JSON shape above yourself, then call fit_record(role_id={role_id}, "
+        f"run_id={suspended.run_id!r}, token=<prepare_token above>, completion=<your JSON answer>) to "
+        "continue -- this may hand back ANOTHER question (a different task_id) before a verdict is "
+        "persisted; keep answering and calling fit_record with the same run_id until it reports a score."
     )
 
 
-@mcp.tool()
-def fit_record(role_id: int, token: str, completion: str) -> str:
-    """Persist your own fit-evaluation answer for one role. Writes fit_score/should_apply exactly evaluate-fit would.
-
-    `token` must come from the matching `fit_prepare(role_id)` call for the
-    same role and resume -- a token from a different role or a stale one is
-    rejected, naming the specific problem so you can retry.
-    """
-    try:
-        user_id = resolve_user_id()
-    except UserResolutionError as exc:
-        return f"User not resolved: {exc}"
-    try:
-        result = _service().record_role_fit(user_id, role_id, token, completion)
-    except KeyError:
-        return f"No role {role_id}."
-    except CompletionInvalid as exc:
-        return f"Not recorded: {exc}"
-    except ResumeUnavailable as exc:
-        return f"Not recorded: {exc}"
-
+def _render_fit_recorded(role_id: int, result: dict) -> str:
     evaluation = result["evaluation"]
     return (
         f"fit recorded for [{role_id}]: {evaluation.get('score')}/10, should_apply={evaluation.get('should_apply')}\n"
         f"matching: {', '.join(evaluation.get('matching_areas') or []) or 'none'}\n"
         f"missing: {', '.join(evaluation.get('missing_areas') or []) or 'none'}"
     )
+
+
+@mcp.tool()
+def fit_prepare(role_id: int) -> str:
+    """Render the FIRST fit-evaluation question for YOU to answer -- part of a MULTI-TURN exchange.
+
+    Prefer this over any server-side "evaluate fit" call -- there isn't one
+    exposed here on purpose: fit judgement is meant to run under the user's
+    own subscription and model choice, not spend an API key on this
+    backend's behalf (docs/northstar_agentic_discovery.md section 6.1).
+
+    UNLIKE `triage_prepare`/`triage_record` (one prompt, one answer), this is
+    NOT guaranteed to complete in a single `fit_prepare` + one `fit_record`
+    round trip. Reaching `fit.evaluate` first requires parsing the resume
+    and analysing the job description (`resume.parse`, `jd.analyze`), and
+    with no API key configured on this backend those need answering by you
+    too -- routed through the resumable pipeline spine
+    (`resume_agent.pipelines.resumable.start_fit`) rather than run headless.
+    So this call may hand back ANY of those three questions first, not
+    always `fit.evaluate` -- read the "task:" line in the response to see
+    which one. A `run_id` in the response ties the whole exchange together:
+    pass it, unchanged, to every `fit_record` call for this role, and expect
+    to be asked more than once before a verdict lands.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    try:
+        result = _service().start_role_fit(user_id, role_id)
+    except KeyError:
+        return f"No role {role_id}."
+    except ResumeUnavailable as exc:
+        return f"Cannot prepare: {exc}"
+
+    if isinstance(result, resumable.Suspended):
+        return _render_fit_suspended(role_id, result)
+    # The rare short-circuit path (see start_role_fit's docstring): every
+    # answer this run needed was already cached, so it finished -- and was
+    # already persisted -- without ever asking you anything.
+    return _render_fit_recorded(role_id, result)
+
+
+@mcp.tool()
+def fit_record(role_id: int, run_id: str, token: str, completion: str) -> str:
+    """Persist your answer to ONE question of a multi-turn `fit_prepare`/`fit_record` exchange.
+
+    `run_id` must be the one `fit_prepare` (or the previous `fit_record` call
+    in this same exchange) returned for this role -- it is rejected if it
+    belongs to a different role or a different user. `token` must match the
+    specific question you are answering right now (whatever task_id the last
+    response's "task:" line named -- `resume.parse`, `jd.analyze`, or
+    `fit.evaluate`), not necessarily `fit.evaluate` itself.
+
+    If the run is not finished yet, this returns ANOTHER question in the
+    exact same shape `fit_prepare` uses (same `run_id`) -- keep answering and
+    calling this again until the response instead reports a persisted score.
+    Once finished, writes fit_score/should_apply through the identical path
+    `evaluate_role_fit` uses, so the web UI shows the same result.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    try:
+        result = _service().continue_role_fit(user_id, role_id, run_id, token, completion)
+    except KeyError:
+        return f"No role {role_id}."
+    except (resumable.RunNotFound, resumable.WrongRun, ValueError, PermissionError) as exc:
+        return f"Not recorded: {exc}"
+    except CompletionInvalid as exc:
+        return f"Not recorded: {exc}"
+    except ResumeUnavailable as exc:
+        return f"Not recorded: {exc}"
+
+    if isinstance(result, resumable.Suspended):
+        return _render_fit_suspended(role_id, result)
+    return _render_fit_recorded(role_id, result)
 
 
 # ---------------------------------------------------------------------------

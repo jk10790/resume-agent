@@ -37,6 +37,7 @@ import pytest
 
 from resume_agent.config import settings
 from resume_agent.llm.session_executor import CompletionInvalid
+from resume_agent.pipelines import resumable
 from resume_agent.services.discover_roles_service import DiscoverRolesService
 from resume_agent.services.llm_service import LLMService
 from resume_agent.storage import user_store
@@ -339,6 +340,176 @@ def test_missing_confidence_is_accepted_headless_but_rejected_by_the_session_pat
             user["id"], role_session["id"], prepared.prepare_token, json.dumps(incomplete), llm_service=llm_b
         )
     assert "confidence" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------
+# start_role_fit / continue_role_fit -- the resumable-spine replacement for
+# fit_prepare/fit_record used by the northstar-jobs MCP tools (Fix 2). Unlike
+# prepare_role_fit/record_role_fit above, these suspend on EVERY model call
+# in the fit pipeline in turn (resume.parse, jd.analyze, fit.evaluate), not
+# just the last one -- see resume_agent/pipelines/resumable.py.
+# --------------------------------------------------------------------------
+
+
+def _drive_role_fit(service: DiscoverRolesService, user_id: int, role_id: int, result, llm_service):
+    """Answer every `resumable.Suspended` step with the canned completion for
+    its task_id, via `continue_role_fit`, until a persisted dict comes back.
+    """
+    canned = {
+        "resume.parse": RESUME_PARSE_JSON,
+        "jd.analyze": JD_ANALYZE_JSON,
+        "fit.evaluate": FIT_EVALUATE_JSON,
+    }
+    requested = []
+    while isinstance(result, resumable.Suspended):
+        requested.append(result.prepared_task.task_id)
+        completion = json.dumps(canned[result.prepared_task.task_id])
+        result = service.continue_role_fit(
+            user_id, role_id, result.run_id, result.prepared_task.prepare_token, completion, llm_service=llm_service
+        )
+    assert isinstance(result, dict) and "evaluation" in result
+    return result, requested
+
+
+def test_start_role_fit_suspends_on_resume_parse_first_not_fit_evaluate():
+    """The actual defect Fix 2 closes: the OLD `prepare_role_fit` ran
+    resume.parse/jd.analyze headless and only ever asked the session about
+    fit.evaluate. `start_role_fit` must suspend on the very first model call
+    a fresh run needs, which is resume.parse (or jd.analyze -- see
+    `_TapeLLMService`'s own docstring on why call order between the two is
+    not guaranteed -- but never fit.evaluate first, since that step has not
+    even run yet).
+    """
+    user = _fit_user("session-fit-start-first-suspend")
+    role = _seed_role(user["id"])
+    llm = _session_llm()
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm)
+
+    result = service.start_role_fit(user["id"], role["id"], llm_service=llm)
+
+    assert isinstance(result, resumable.Suspended)
+    assert result.prepared_task.task_id in {"resume.parse", "jd.analyze"}
+    assert result.prepared_task.task_id != "fit.evaluate"
+    assert result.run_id
+
+
+def test_start_role_fit_raises_key_error_for_unknown_role():
+    user = _fit_user("session-fit-start-missing")
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=_session_llm())
+
+    with pytest.raises(KeyError):
+        service.start_role_fit(user["id"], 987654)
+
+
+def test_start_role_fit_rejects_a_role_without_stored_text():
+    from resume_agent.services.resume_source import ResumeUnavailable
+
+    user = _fit_user("session-fit-start-empty")
+    role = _seed_role(user["id"], raw_text="")
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=_session_llm())
+
+    with pytest.raises(ResumeUnavailable) as excinfo:
+        service.start_role_fit(user["id"], role["id"])
+    assert excinfo.value.code == "no_jd_text"
+
+
+def test_start_role_fit_and_continue_role_fit_reach_every_task_and_persist():
+    """The full multi-turn exchange, end to end: three suspensions
+    (resume.parse, jd.analyze, fit.evaluate, in whichever order the tape
+    resolves them), then a persisted verdict -- proving the mechanism that
+    makes fit_prepare/fit_record genuinely multi-turn, not just that a score
+    eventually shows up.
+    """
+    user = _fit_user("session-fit-full-exchange")
+    role = _seed_role(user["id"])
+    llm = _session_llm()
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm)
+
+    first = service.start_role_fit(user["id"], role["id"], llm_service=llm)
+    result, requested = _drive_role_fit(service, user["id"], role["id"], first, llm)
+
+    assert sorted(requested) == ["fit.evaluate", "jd.analyze", "resume.parse"]
+    assert result["evaluation"]["score"] == FIT_EVALUATE_JSON["fit_score"]
+    assert result["evaluation"]["should_apply"] is True
+
+    stored = user_store.get_discovered_role_for_user(user["id"], role["id"])
+    assert stored["fit_score"] == FIT_EVALUATE_JSON["fit_score"]
+    assert stored["fit_should_apply"] is True
+    feedback = user_store.list_discovered_role_feedback_for_user(user["id"], role["id"])
+    assert feedback[0]["decision"] == "fit_evaluated"
+
+
+def test_continue_role_fit_is_byte_identical_to_evaluate_role_fit():
+    """Fix 2's own acceptance bar, mirrored from
+    `test_record_role_fit_is_byte_identical_to_evaluate_role_fit` above but
+    for the resumable-spine path: the same model answers must produce a
+    byte-identical stored row, whether they arrive via `evaluate_role_fit`
+    (headless) or via `start_role_fit`/`continue_role_fit` (the resumable
+    spine `fit_prepare`/`fit_record` now use).
+    """
+    user_a = _fit_user("session-fit-resumable-identity-headless")
+    role_a = _seed_role(user_a["id"])
+    llm_a = _headless_llm(fit_evaluate_payload=FIT_EVALUATE_JSON)
+    service_a = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm_a)
+    result_a = service_a.evaluate_role_fit(user_a["id"], role_a["id"], llm_service=llm_a)
+
+    user_b = _fit_user("session-fit-resumable-identity-resumable")
+    role_b = _seed_role(user_b["id"])
+    llm_b = _session_llm()
+    service_b = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm_b)
+    first = service_b.start_role_fit(user_b["id"], role_b["id"], llm_service=llm_b)
+    result_b, _requested = _drive_role_fit(service_b, user_b["id"], role_b["id"], first, llm_b)
+
+    assert result_a["evaluation"] == result_b["evaluation"]
+    stored_a = user_store.get_discovered_role_for_user(user_a["id"], role_a["id"])
+    stored_b = user_store.get_discovered_role_for_user(user_b["id"], role_b["id"])
+    assert stored_a["fit_score"] == stored_b["fit_score"]
+    assert stored_a["fit_should_apply"] == stored_b["fit_should_apply"]
+    assert stored_a["fit_evaluation"] == stored_b["fit_evaluation"]
+
+
+def test_continue_role_fit_rejects_a_run_started_for_a_different_role():
+    user = _fit_user("session-fit-resumable-role-mismatch")
+    role_a = _seed_role(user["id"])
+    role_b = _seed_role(user["id"])
+    llm = _session_llm()
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm)
+
+    started = service.start_role_fit(user["id"], role_a["id"], llm_service=llm)
+    assert isinstance(started, resumable.Suspended)
+
+    with pytest.raises(ValueError, match="was started for role"):
+        service.continue_role_fit(
+            user["id"], role_b["id"], started.run_id, started.prepared_task.prepare_token, "{}", llm_service=llm
+        )
+    # Nothing must have been persisted onto either role from the rejected call.
+    assert user_store.get_discovered_role_for_user(user["id"], role_a["id"])["fit_score"] is None
+    assert user_store.get_discovered_role_for_user(user["id"], role_b["id"])["fit_score"] is None
+
+
+def test_continue_role_fit_rejects_a_run_started_for_a_different_user():
+    owner = _fit_user("session-fit-resumable-user-mismatch-owner")
+    intruder = _fit_user("session-fit-resumable-user-mismatch-intruder")
+    role = _seed_role(owner["id"])
+    llm = _session_llm()
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm)
+
+    started = service.start_role_fit(owner["id"], role["id"], llm_service=llm)
+    assert isinstance(started, resumable.Suspended)
+
+    with pytest.raises(PermissionError):
+        service.continue_role_fit(
+            intruder["id"], role["id"], started.run_id, started.prepared_task.prepare_token, "{}", llm_service=llm
+        )
+
+
+def test_continue_role_fit_rejects_an_unknown_run_id():
+    user = _fit_user("session-fit-resumable-unknown-run")
+    role = _seed_role(user["id"])
+    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=_session_llm())
+
+    with pytest.raises(resumable.RunNotFound):
+        service.continue_role_fit(user["id"], role["id"], "not-a-real-run-id", "tok", "{}")
 
 
 # --------------------------------------------------------------------------

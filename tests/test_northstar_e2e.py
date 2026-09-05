@@ -47,11 +47,13 @@ calls in turn and is what the narrative test below actually drives.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List
 from unittest.mock import patch
 
 import pytest
 
+from resume_agent.agent import mcp_discovery
 from resume_agent.config import settings
 from resume_agent.llm.pipeline import PipelineError
 from resume_agent.pipelines import resumable
@@ -600,3 +602,72 @@ def test_resumable_fit_and_tailor_never_invoke_a_real_provider(keyless_settings)
         )
     assert requested == ["resume.parse", "jd.analyze", "fit.evaluate"]
     assert result.context.evaluation.score == FIT_EVALUATE_JSON["fit_score"]
+
+
+def test_fit_prepare_and_fit_record_complete_keyless_through_the_mcp_tools(keyless_settings, monkeypatch):
+    """Fix 2's own proof, at the actual MCP surface: `fit_prepare`/`fit_record`
+    (`resume_agent.agent.mcp_discovery`) -- not just the lower-level
+    `resumable.start_fit`/`resume` the narrative test above drives directly
+    -- complete a full fit evaluation with every hosted-provider key
+    genuinely unset and the network cut, the same no-key/no-socket proof
+    the rest of this file holds every other stage of the workflow to.
+
+    Before this fix, `fit_prepare` called `DiscoverRolesService.prepare_role_fit`,
+    which `test_prepare_role_fit_cannot_complete_keyless` above pins as
+    unable to get past `understand_inputs` keyless. This drives the actual
+    tool a session calls, exactly as a session would -- reading the task_id
+    and run_id off each response and calling `fit_record` back -- and shows
+    it now reaches a persisted verdict instead of raising.
+    """
+    user = _user("northstar-mcp-fit-keyless")
+    role = user_store.save_or_merge_discovered_role_for_user(
+        user["id"],
+        {
+            "canonical_url": "https://boards.example.com/mcp-fit-keyless/1",
+            "source_urls": ["https://boards.example.com/mcp-fit-keyless/1"],
+            "source_domain": "boards.example.com",
+            "company": "Acme Corp",
+            "job_title": "Staff Backend Engineer",
+            "raw_text": JD_TEXT,
+        },
+    )
+
+    keyless_llm = _keyless_llm_service()
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    monkeypatch.setattr(
+        mcp_discovery,
+        "_service",
+        lambda: DiscoverRolesService(provider=FakeATSProvider([]), llm_service=keyless_llm),
+    )
+
+    requested_tasks: List[str] = []
+    with patch("socket.socket", side_effect=_blow_up_on_socket):
+        response = mcp_discovery.fit_prepare(role["id"])
+        for _ in range(6):  # generous bound; the real exchange is exactly 3 turns
+            if response.startswith("fit recorded for"):
+                break
+            task_match = re.search(r"task: (\S+)", response)
+            run_match = re.search(r"run_id: (\S+)", response)
+            token_match = re.search(r"prepare_token: (\S+)", response)
+            assert task_match and run_match and token_match, f"unexpected fit_prepare/fit_record shape: {response!r}"
+            task_id = task_match.group(1)
+            requested_tasks.append(task_id)
+            response = mcp_discovery.fit_record(
+                role["id"], run_match.group(1), token_match.group(1), _text_for(task_id)
+            )
+        else:
+            raise AssertionError(f"fit exchange did not finish within 6 turns; last response: {response!r}")
+
+    assert requested_tasks == ["resume.parse", "jd.analyze", "fit.evaluate"]
+    assert response.startswith("fit recorded for")
+    assert f"{FIT_EVALUATE_JSON['fit_score']}/10" in response
+    assert "should_apply=True" in response
+
+    # Mechanism check, not just a plausible-looking string: the same
+    # persistence calls `record_role_fit`/`evaluate_role_fit` use actually
+    # ran, and the stored row shows it.
+    stored = user_store.get_discovered_role_for_user(user["id"], role["id"])
+    assert stored["fit_score"] == FIT_EVALUATE_JSON["fit_score"]
+    assert stored["fit_should_apply"] is True
+    feedback = user_store.list_discovered_role_feedback_for_user(user["id"], role["id"])
+    assert feedback[0]["decision"] == "fit_evaluated"
