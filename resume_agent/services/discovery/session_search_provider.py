@@ -14,14 +14,11 @@ working, but `search()` here replays hits the caller already supplied via
 `set_hits` / `add_hit` rather than reaching out to the network.
 
 This class is intentionally NOT wired into `DiscoverRolesService`'s provider
-selection. `_build_provider` in `discover_roles_service.py` (a file WP4 does
-not own) chooses a provider from `settings.discover_provider`; adding a
-`session_search` branch there is a decision for whoever owns that selection
-logic. Import and use this class directly wherever a caller already has
-session-supplied hits and needs something shaped like a `SearchProvider` --
-for example a future `company_add` / `discover_web_research` MCP tool that
-receives URLs from the session and wants to run them through the same search
-seam the firecrawl-backed provider uses.
+selection: `_build_provider` chooses from `settings.discover_provider`, and
+the only provider it offers is the ATS API sweep. Import and use this class
+directly wherever a caller already has session-supplied hits and needs
+something shaped like a `SearchProvider` -- the `company_add` and
+`web_research` MCP tools are the callers this exists for.
 """
 
 from __future__ import annotations
