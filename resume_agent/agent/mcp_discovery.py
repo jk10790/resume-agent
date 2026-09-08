@@ -87,7 +87,12 @@ from ..services.discovery.company_resolver import resolve_company
 from ..services.discovery.freshness import compute_freshness_for_roles
 from ..services.discovery.job_api_provider import PostingFetchBlocked, fetch_posting_html
 from ..services.discovery.job_api_provider import ingest_posting as fetch_and_normalize_posting
-from ..services.discovery.job_api_provider import normalize_dice_job, normalize_indeed_job
+from ..services.discovery.job_api_provider import (
+    is_out_of_scope_url,
+    normalize_dice_job,
+    normalize_indeed_job,
+    parse_indeed_markdown,
+)
 from ..services.discovery.posting_extractor import normalize_url, relative_posted_label
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
@@ -1277,9 +1282,13 @@ def ingest_posting(url: str) -> str:
     to save -- clearly saying why -- rather than silently skipping a
     guardrail a catalog posting would have been held to.
 
-    For a job dict you already have in hand from the Indeed or Dice MCP
-    (rather than a URL you still need to fetch), use `ingest_jobs` instead --
-    same guardrails, same persistence path, different entry point.
+    For payloads you already have in hand from the Indeed or Dice MCP (rather
+    than a URL you still need to fetch), use `ingest_jobs` instead -- same
+    guardrails, same persistence path, different entry point. Note that an
+    Indeed result gives you only a `to.indeed.com` redirect and no body, and
+    `indeed.com` is out of scope for fetching, so this tool cannot hydrate
+    one: turn an Indeed lead into a posting via the employer's own careers
+    page (`company_add`, or an `ingest_posting` on that page's posting URL).
     """
     try:
         user_id = resolve_user_id()
@@ -1310,33 +1319,118 @@ _TIER_B_NORMALIZERS = {
 }
 
 
+def _tier_b_payloads(source: str, jobs: Any) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Whatever the session pasted from an Indeed/Dice MCP call, as a list of job dicts.
+
+    The two MCPs return genuinely different things (both verified live on
+    2026-09-08), so this accepts both rather than pretending one shape:
+
+    * Dice returns JSON -- either the whole `{"data": [...], "metadata": {...}}`
+      envelope or the `data` list, both accepted here.
+    * Indeed returns ONE markdown string covering every result, which
+      `parse_indeed_markdown` splits into per-job dicts. A list of such
+      strings (one search per element) is accepted too.
+
+    Returns `(payloads, error)`; `error` is a message for the session when the
+    argument is not something either MCP produces.
+    """
+    if isinstance(jobs, str):
+        if source == "indeed":
+            return parse_indeed_markdown(jobs), None
+        return [], (
+            "The Dice MCP returns JSON, not text -- pass its job objects (the `data` list, or the "
+            "whole response) rather than a string."
+        )
+    if isinstance(jobs, dict):
+        # The Dice envelope, handed over whole.
+        data = jobs.get("data")
+        if isinstance(data, list):
+            return [job for job in data if isinstance(job, dict)], None
+        return [jobs], None
+    if isinstance(jobs, list):
+        payloads: list[dict[str, Any]] = []
+        for entry in jobs:
+            if isinstance(entry, dict):
+                payloads.append(entry)
+            elif isinstance(entry, str) and source == "indeed":
+                payloads.extend(parse_indeed_markdown(entry))
+        return payloads, None
+    return [], f"Could not read `jobs` of type {type(jobs).__name__} -- pass the MCP result as-is."
+
+
+def _no_body_refusal(stub: dict[str, Any], body_chars: int) -> str:
+    """The message for a Tier B stub whose body the guardrails cannot read.
+
+    A posting whose body is missing has not passed the clearance/citizenship
+    exclusions -- `blocking_body_matches` returned no blockers because there
+    was no text to match, which is indistinguishable from a clean posting.
+    Saving it would put an unfiltered row in the inbox, so it is refused and
+    the session is told how to get a real body instead.
+    """
+    title = stub.get("title") or "this job"
+    company = stub.get("company") or "an unknown company"
+    url = str(stub.get("url") or "")
+    threshold = settings.discover_min_extracted_text_chars
+    if url and not is_out_of_scope_url(url):
+        route = f"Call ingest_posting({url}) instead -- that fetches the page so the guardrails actually run."
+    elif url:
+        route = (
+            f"ingest_posting cannot fetch {urlparse(url).netloc.lower()} either (it is out of scope), so use this "
+            f"only as a lead: call company_add('{company}') and let the ATS sweep pick the posting up, or find the "
+            "posting on the employer's own careers page and ingest_posting that URL."
+        )
+    else:
+        route = (
+            "This payload carries no posting URL at all, so there is nothing to fetch -- treat it as a lead: "
+            f"call company_add('{company}')."
+        )
+    return (
+        f"Refused to save '{title}' at {company}: no posting body to filter "
+        f"({body_chars} chars, need {threshold}) -- the clearance and citizenship exclusions cannot run on it, "
+        f"so it has not passed them. Not saved. {route}"
+    )
+
+
 @mcp.tool()
-def ingest_jobs(source: str, jobs: list[dict[str, Any]]) -> str:
+def ingest_jobs(source: str, jobs: Any) -> str:
     """Hand this server one or more Tier B job payloads YOU already got from the Indeed or Dice MCP.
 
     This server has no Indeed/Dice access of its own: Tier B is session-driven
     exactly like Tier C ingest (see `web_research`'s docstring for the same
     division of labour applied to research) -- call `search_jobs` on the
-    Indeed or Dice MCP yourself, under your own subscription, then hand each
-    raw result dict here as-is, plus which MCP it came from (`source`).
+    Indeed or Dice MCP yourself, under your own subscription, then hand the
+    result here as-is, plus which MCP it came from (`source`).
 
-    `source` selects `normalize_indeed_job` / `normalize_dice_job`
-    (`resume_agent/services/discovery/job_api_provider.py`) to reshape the
-    payload into the same stub shape `ats_provider.normalize_stub` produces.
-    Every job then runs through the IDENTICAL guardrail and persistence path
-    `ingest_posting` uses (`_finalize_ingested_stub`) -- the same title/company
-    presence check and the same hard body guardrails (clearance/citizenship
-    exclusions) the ATS sweep and `ingest_posting` both enforce. This is the
-    whole point of routing Tier B through here rather than saving it
-    directly: widening the universe to Indeed/Dice must never become a hole
-    in the filters a catalog posting would have been held to.
+    WHAT TO PASS (both shapes verified against live MCP calls, 2026-09-08 --
+    the two are not alike, and this tool accepts each in its own form):
 
-    HONESTY NOTE: neither MCP's exact response schema has been verified
-    against a live call from this environment -- the normalizers try several
-    plausible key names per field rather than assuming one confirmed shape
-    (see their own docstrings for exactly which). If a payload's fields don't
-    get picked up, that is the likely reason -- inspect the raw job dict
-    rather than assuming the posting itself was bad.
+    * `source="dice"`: Dice returns JSON. Pass its job objects -- the `data`
+      list, or the whole `{"data": [...], "metadata": {...}}` response.
+    * `source="indeed"`: Indeed returns ONE markdown string for the whole
+      result set. Pass that string exactly as it came back; it is parsed here
+      (`job_api_provider.parse_indeed_markdown`).
+
+    Each payload is reshaped by `normalize_indeed_job` / `normalize_dice_job`
+    into the same stub shape `ats_provider.normalize_stub` produces, then run
+    through the IDENTICAL guardrail and persistence path `ingest_posting`
+    uses (`_finalize_ingested_stub`): same title/company presence check, same
+    hard body guardrails (clearance/citizenship exclusions) the ATS sweep and
+    `ingest_posting` enforce.
+
+    WHAT THIS REFUSES, AND WHY IT MATTERS FOR INDEED: a stub with no usable
+    body is refused, not saved. Indeed's response has no description field of
+    any kind, so an Indeed job's body is always empty -- and the body
+    guardrails on empty text return no blockers, which looks exactly like
+    passing. Treating that as clean would let this source bypass the
+    exclusions entirely, so anything under
+    `settings.discover_min_extracted_text_chars` is refused with the reason
+    stated. In practice that means **every Indeed result is refused**: use
+    Indeed for what it is good for -- finding out which companies are hiring
+    and for what -- then `company_add(company)` so the ATS sweep covers them,
+    or `ingest_posting(url)` on the employer's own posting URL. Dice's
+    `summary` is a ~500-character truncated preview which does normally clear
+    the threshold, so Dice jobs save; `ingest_posting(detailsPageUrl)` is
+    still the way to get the full body filtered.
 
     `source`: "indeed" or "dice". Returns one line per job (ingested, refused,
     or skipped), in the order given.
@@ -1346,19 +1440,31 @@ def ingest_jobs(source: str, jobs: list[dict[str, Any]]) -> str:
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
 
-    normalizer = _TIER_B_NORMALIZERS.get((source or "").strip().lower())
+    normalized_source = (source or "").strip().lower()
+    normalizer = _TIER_B_NORMALIZERS.get(normalized_source)
     if normalizer is None:
         return f"Unknown source {source!r} -- use 'indeed' or 'dice'."
-    if not jobs:
+
+    payloads, error = _tier_b_payloads(normalized_source, jobs)
+    if error:
+        return error
+    if not payloads:
         return "No jobs given."
 
-    sighting_source = f"session_ingest_{source.strip().lower()}"
+    sighting_source = f"session_ingest_{normalized_source}"
     lines = []
-    for index, job in enumerate(jobs):
+    for index, job in enumerate(payloads):
         if not isinstance(job, dict):
             lines.append(f"[{index}] skipped: not a job object")
             continue
         stub = normalizer(job)
+        body_chars = len((stub.get("description_text") or "").strip())
+        if stub.get("title") and stub.get("company") and body_chars < settings.discover_min_extracted_text_chars:
+            # Refused BEFORE _finalize_ingested_stub, deliberately: that path
+            # runs blocking_body_matches, which on a bodyless stub reports no
+            # blockers and would then save it as though it had been filtered.
+            lines.append(_no_body_refusal(stub, body_chars))
+            continue
         lines.append(_finalize_ingested_stub(user_id, stub, sighting_source=sighting_source))
     return "\n".join(lines)
 

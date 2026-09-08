@@ -11,12 +11,25 @@ posting came from.
    server -- the session calls `search_jobs` on those MCPs directly, under the
    session's own model and subscription, and the raw results never touch this
    backend as a search call. What lands here is the *payload*: the session
-   hands one job dict from either MCP to the caller, and `normalize_indeed_job`
-   / `normalize_dice_job` reshape it into the common stub. Neither MCP's exact
-   response schema is pinned down anywhere in this codebase yet, so the field
-   lookups below are deliberately defensive (several plausible key names tried
-   per field) rather than assuming one exact shape -- see the docstring on
-   each function for the assumption being made.
+   hands one job's payload from either MCP to the caller, and
+   `normalize_indeed_job` / `normalize_dice_job` reshape it into the common
+   stub. Both MCPs were called live on 2026-09-08 and the mappings below are
+   written against what they actually returned -- see each function's
+   docstring for the observed keys. The two shapes are not alike:
+
+   * **Dice** returns JSON: `{"data": [...jobs...], "metadata": {...}}`, one
+     job being a flat dict with `detailsPageUrl`, `id`/`guid`,
+     `workplaceTypes`/`isRemote`, `companyName`, `postedDate`,
+     `willingToSponsor`, and a `summary` that is a ~500-character truncated
+     preview rather than the posting body.
+   * **Indeed** returns a single markdown string of `**Label:** value` lines
+     per job (`parse_indeed_markdown` turns it into dicts). It has **no body
+     field of any kind**, and its `Job Id` is a per-response index
+     (`JOBSEARCH_11`), not a stable posting id. A bodyless stub cannot be
+     filtered by the body guardrails -- `blocking_body_matches` finds no
+     blockers because there is no text, which looks identical to passing --
+     so `mcp_discovery.ingest_jobs` refuses to save any stub whose body is
+     under `settings.discover_min_extracted_text_chars`.
 
 2. **Tier C ingest (`ingest_posting`).** The session searches the open web with
    its own tools and hands this server a URL. This module fetches it --
@@ -31,6 +44,7 @@ reached by signing in, `ingest_posting` refuses it.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 from urllib import robotparser
 from urllib.parse import urlparse
@@ -66,6 +80,17 @@ def _domain(url: str) -> str:
 
 def _is_out_of_scope(domain: str) -> bool:
     return any(domain == blocked or domain.endswith(f".{blocked}") for blocked in _OUT_OF_SCOPE_DOMAINS)
+
+
+def is_out_of_scope_url(url: str) -> bool:
+    """True when `url`'s host is one `ingest_posting` refuses outright.
+
+    Public because a Tier B caller needs it to give honest advice: an Indeed
+    result's only link is a `to.indeed.com` redirect, and `indeed.com` is out
+    of scope, so telling the session "call `ingest_posting` on it" would send
+    it into a guaranteed refusal. See `mcp_discovery.ingest_jobs`.
+    """
+    return bool(url) and _is_out_of_scope(_domain(url))
 
 
 def _robots_parser(url: str) -> robotparser.RobotFileParser:
@@ -176,37 +201,103 @@ def _first_present(job: dict[str, Any], *keys: str) -> Any:
     return None
 
 
-def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
-    """One Indeed MCP `search_jobs` result, normalized to the common stub shape.
+# One `**Label:** value` line of an Indeed MCP response. Verified against a
+# live `search_jobs` call on 2026-09-08: the response is a single markdown
+# string, not JSON, and every field a job carries arrives on its own line in
+# exactly this form.
+_INDEED_FIELD_RE = re.compile(r"^\s*\*\*(?P<label>[^*:]+):\*\*\s*(?P<value>.*?)\s*$")
 
-    ASSUMPTION (the Indeed MCP's exact response schema is not pinned down
-    anywhere in this codebase, and the tool is not reachable from this
-    environment to inspect live): field names below follow the ones the plan
-    document's own tool signature implies (`search_jobs(search, location,
-    country_code, job_type)`) plus the conventional job-listing key names
-    ("title"/"jobTitle", "company"/"companyName", "url"/"link", "description"/
-    "snippet"). If the live schema differs, only the `_first_present` lookups
-    here need updating -- the stub shape and the guardrails downstream do not
-    change.
 
-    `req_id` ASSUMPTION: Indeed's own posting key ("jobkey" in its public web
-    UI, where it also happens to appear as the `jk=` query parameter on
-    `viewjob` URLs) is read from a *payload field* ("jobkey"/"job_key"/"id"),
-    never parsed out of `url` -- reading the same value from two places would
-    make it look sourced from the payload while actually being URL-derived,
-    which is exactly what `ats_provider._extract_req_id` refuses to do.
-    Unconfirmed against a live response; `None` if none of these keys are
-    present, which is the honest answer until the schema is verified.
+def _indeed_label_key(label: str) -> str:
+    return label.strip().lower().replace(" ", "_")
+
+
+def parse_indeed_markdown(response: str) -> list[dict[str, Any]]:
+    """Split an Indeed MCP `search_jobs` response into one dict per job.
+
+    VERIFIED (live `search_jobs` call, 2026-09-08): the Indeed MCP does NOT
+    return JSON. It returns one markdown string containing a run of
+    `**Label:** value` lines per job, jobs separated by a blank line:
+
+        **Job Title:** Senior Backend Engineer
+        **Job Id:** JOBSEARCH_11
+        **Company:** Example Co
+        **Location:** Austin, TX
+        **Posted on:** ...
+        **Job Type:** Full-time
+        **Compensation:** ...
+        **View Job URL:** https://to.indeed.com/aa6699fd2bdk
+
+    Labels are lowercased and underscored into keys (`job_title`, `job_id`,
+    `company`, `location`, `posted_on`, `job_type`, `compensation`,
+    `view_job_url`), so `normalize_indeed_job` reads them by name and any
+    label Indeed adds later still arrives in the dict instead of being
+    dropped. A `Job Title` line starts a new record, so a job that is missing
+    some of the other labels does not absorb the next job's fields.
+
+    Note what is NOT in that list: there is no description, body, or snippet
+    field. An Indeed job parsed here therefore has no text for the body
+    guardrails to read -- see `normalize_indeed_job`, and the no-body refusal
+    in `mcp_discovery.ingest_jobs` that stops such a stub being saved.
     """
-    title = str(_first_present(job, "title", "jobTitle", "job_title") or "").strip()
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for line in (response or "").splitlines():
+        match = _INDEED_FIELD_RE.match(line)
+        if not match:
+            continue
+        key = _indeed_label_key(match.group("label"))
+        if key == "job_title" and current:
+            records.append(current)
+            current = {}
+        current[key] = match.group("value").strip()
+    if current:
+        records.append(current)
+    return [record for record in records if record.get("job_title")]
+
+
+def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
+    """One parsed Indeed job (see `parse_indeed_markdown`), normalized to the common stub shape.
+
+    VERIFIED (live `search_jobs` call, 2026-09-08). Two facts about the real
+    response shape the field mapping below is built around:
+
+    1. **There is no body.** The response carries `Job Title`, `Job Id`,
+       `Company`, `Location`, `Posted on`, `Job Type`, `Compensation` and
+       `View Job URL` -- and nothing else. No description, no snippet, no
+       teaser. `description_text` is therefore always `None` here, which
+       means `ats_provider.blocking_body_matches` has nothing to match and
+       returns no blockers: on a bodyless stub the clearance and citizenship
+       exclusions do not pass, they simply never run. That is why
+       `mcp_discovery.ingest_jobs` refuses to save a stub whose body is
+       under `settings.discover_min_extracted_text_chars` instead of treating
+       "no blockers" as "clean" -- an Indeed hit is a lead (which company is
+       hiring, and for what), not a posting.
+
+    2. **`Job Id` is positional, not stable.** It arrives as `JOBSEARCH_11`:
+       an index into that one response's result list, which refers to a
+       different job in the next search. It is deliberately NOT mapped to
+       `req_id`. `freshness.py` keys `repost_count` and body-drift off
+       `role_sightings.req_id`, so feeding it a per-response index would
+       manufacture false reposts across unrelated postings -- the same
+       failure mode `ats_provider._extract_req_id` refuses URL-derived ids to
+       avoid. Indeed exposes no stable posting id in this response, so
+       `req_id` is always `None` here. That is the honest answer, and it is
+       an assertion in `tests/test_job_api_provider.py`, not just a comment.
+
+    `View Job URL` is a `to.indeed.com` redirect. It is kept as `url` /
+    `apply_url` because it is the only link the response gives, but note that
+    `indeed.com` is in `_OUT_OF_SCOPE_DOMAINS`, so `ingest_posting` cannot
+    hydrate it -- the way to turn an Indeed lead into a real posting is the
+    employer's own careers page (`company_add`), not this URL.
+    """
+    title = str(_first_present(job, "job_title", "title", "jobTitle") or "").strip()
     company = str(_first_present(job, "company", "companyName", "company_name") or "").strip()
-    url = str(_first_present(job, "url", "link", "jobUrl", "job_url") or "").strip()
+    url = str(_first_present(job, "view_job_url", "url", "link") or "").strip()
     location = str(_first_present(job, "location", "formattedLocation") or "").strip()
-    description = str(_first_present(job, "description", "snippet", "jobDescription") or "").strip()
-    posted_at = _first_present(job, "postedAt", "posted_at", "datePosted")
-    employment_type = str(_first_present(job, "jobType", "job_type", "employmentType") or "unknown").strip() or "unknown"
+    posted_at = _first_present(job, "posted_on", "postedAt", "posted_at")
+    employment_type = str(_first_present(job, "job_type", "jobType", "employmentType") or "unknown").strip() or "unknown"
     domain = urlparse(url).netloc.lower() if url else "indeed.com"
-    req_id = _first_present(job, "jobkey", "job_key", "jobKey", "id")
     return {
         "title": title,
         "url": url,
@@ -214,58 +305,134 @@ def normalize_indeed_job(job: dict[str, Any]) -> dict[str, Any]:
         "location": location,
         "locations": [location] if location else [],
         "declared_remote_mode": "remote" if "remote" in location.lower() else "",
-        "compensation": _first_present(job, "salary", "compensation"),
+        "compensation": _first_present(job, "compensation", "salary"),
         "source_domain": domain,
         "source_quality": "aggregator",
+        # Indeed states this as free text ("Posted on: ..."), which is not
+        # necessarily an ISO timestamp -- carried through verbatim rather than
+        # reformatted into something that looks more precise than it is.
         "posted_at": str(posted_at) if posted_at else None,
         "employment_type": employment_type,
         "apply_url": url or None,
         "description_html": None,
-        "description_text": description or None,
+        # Always None: the response has no body field at all (see docstring).
+        "description_text": None,
         "provider": "indeed",
         "sponsorship_policy": "unknown",
-        "req_id": str(req_id) if req_id not in (None, "") else None,
+        # Always None: `Job Id` is `JOBSEARCH_nn`, a per-response index, and
+        # nothing in the response is a stable posting id (see docstring).
+        "req_id": None,
     }
+
+
+# Dice's `workplaceTypes` entries, as observed live, mapped onto this
+# codebase's remote-mode vocabulary ("remote"/"hybrid"/"onsite", or "" for
+# "the provider did not say") -- the same three values
+# `ats_provider._PROVIDER_REMOTE_MODES` and `posting_extractor._infer_remote_mode`
+# produce, so `declared_remote_mode` means the same thing on every tier.
+_DICE_WORKPLACE_TYPES = {
+    "remote": "remote",
+    "hybrid": "hybrid",
+    "on-site": "onsite",
+    "onsite": "onsite",
+    "on site": "onsite",
+    "in person": "onsite",
+}
+
+
+def _dice_remote_mode(job: dict[str, Any]) -> str:
+    """Dice's `workplaceTypes` list, falling back to its `isRemote` boolean.
+
+    A posting that declares several workplace types has not declared one mode,
+    so this returns "" (unknown) rather than picking the first -- the stub
+    should say "Dice didn't tell us" instead of asserting something the
+    payload does not.
+    """
+    raw = job.get("workplaceTypes")
+    if isinstance(raw, str):
+        raw = [raw]
+    modes = set()
+    if isinstance(raw, (list, tuple)):
+        for entry in raw:
+            mapped = _DICE_WORKPLACE_TYPES.get(str(entry).strip().lower())
+            if mapped:
+                modes.add(mapped)
+    if len(modes) == 1:
+        return modes.pop()
+    if modes:
+        return ""
+    # No usable workplaceTypes: `isRemote` True is an unambiguous statement,
+    # while False only rules remote out -- it does not distinguish hybrid from
+    # onsite, so it yields "" rather than a guess.
+    return "remote" if job.get("isRemote") is True else ""
 
 
 def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
     """One Dice MCP `search_jobs` result, normalized to the common stub shape.
 
-    ASSUMPTION: same caveat as `normalize_indeed_job` -- the plan document
-    names Dice's parameters (`keyword, location, radius, workplace_types,
-    posted_date, employment_types, willing_to_sponsor, facets`) but not its
-    result field names. `willing_to_sponsor` is carried into
-    `sponsorship_policy` when present, since Dice's own filter for it is named
-    in the plan as a first-class, structured signal worth keeping rather than
-    discarding at normalization time.
+    VERIFIED (live `search_jobs` call, 2026-09-08): Dice returns JSON --
+    `{"data": [ ...jobs... ], "metadata": {...}}` -- and one element of `data`
+    is what this function takes. The keys observed on a real job object, and
+    where each one goes:
 
-    `req_id` ASSUMPTION: Dice job listings are conventionally keyed by a GUID
-    ("id"/"jobId"/"guid" in similar public job-board payloads); read the same
-    way as Indeed's, from a payload field only, never parsed out of `url`.
-    Unconfirmed against a live response -- `None` when none of these keys are
-    present.
+    * `detailsPageUrl` -> `url` / `apply_url`. This is the posting link; there
+      is no `url`, `link`, `detailUrl` or `jobUrl` key. Getting this wrong
+      cost both the apply link and the canonical URL that dedupe keys on.
+    * `id` (32-hex) -> `req_id`, and `guid` as the fallback. A payload field,
+      never parsed out of the URL, for the reason
+      `ats_provider._extract_req_id` gives.
+    * `workplaceTypes` (a list, e.g. `["Remote"]`) and `isRemote` (a boolean)
+      -> `declared_remote_mode`, via `_dice_remote_mode`. There is no
+      singular `workplaceType` key.
+    * `jobLocation` -> `location`, but it was `null` on live results even for
+      postings with a stated location, so `location` is frequently "". No
+      location is invented from the workplace type: a remote posting gets
+      `declared_remote_mode == "remote"` and an empty `location`.
+    * `companyName` -> `company`, `title` -> `title`, `postedDate` (ISO 8601,
+      e.g. "2026-09-02T17:59:41Z") -> `posted_at`, `employmentType`
+      (e.g. "Contract") -> `employment_type`, `salary` (free text, e.g.
+      "Depends on Experience") -> `compensation`.
+    * `willingToSponsor` (boolean) -> `sponsorship_policy`, kept because
+      Dice's own filter for it is a first-class structured signal.
+
+    `summary` -> `description_text`, with one important caveat: **it is a
+    truncated preview**, about 500 characters and cut mid-word, not the
+    posting body. It is long enough to clear
+    `settings.discover_min_extracted_text_chars` (350) and so does reach the
+    body guardrails, but those guardrails only ever see the preview -- an
+    exclusion stated further down the real posting cannot be matched from
+    here. `ingest_posting(detailsPageUrl)` is the way to get the full body
+    filtered (dice.com, unlike indeed.com, is not out of scope for fetching).
+
+    Observed keys deliberately dropped: `employerType` ("Recruiter"),
+    `easyApply`, `clientBrandId`, `companyPageUrl`, `modifiedDate`, `score`,
+    `workFromHomeAvailability`. The stub field set is fixed -- it is the
+    contract `ats_provider.normalize_stub` defines and the guardrails are
+    written against -- so adding keys here would either break that contract
+    or need a schema change across all three tiers.
     """
     title = str(_first_present(job, "title", "jobTitle", "positionTitle") or "").strip()
     company = str(_first_present(job, "company", "companyName", "employerName") or "").strip()
-    url = str(_first_present(job, "url", "link", "detailUrl", "jobUrl") or "").strip()
-    location = str(_first_present(job, "location", "jobLocation") or "").strip()
-    description = str(_first_present(job, "description", "jobDescription", "summary") or "").strip()
+    url = str(_first_present(job, "detailsPageUrl", "url", "link", "jobUrl") or "").strip()
+    raw_location = _first_present(job, "jobLocation", "location")
+    location = str(raw_location).strip() if isinstance(raw_location, str) else ""
+    summary = str(_first_present(job, "summary", "description", "jobDescription") or "").strip()
     posted_at = _first_present(job, "postedDate", "posted_date", "datePosted")
     employment_type = str(_first_present(job, "employmentType", "employment_type") or "unknown").strip() or "unknown"
-    workplace_type = str(_first_present(job, "workplaceType", "workplace_type") or "").strip().lower()
+    remote_mode = _dice_remote_mode(job)
     sponsors = job.get("willingToSponsor")
     if sponsors is None:
         sponsors = job.get("willing_to_sponsor")
     sponsorship_policy = "yes" if sponsors is True else "no" if sponsors is False else "unknown"
     domain = urlparse(url).netloc.lower() if url else "dice.com"
-    req_id = _first_present(job, "id", "jobId", "job_id", "guid", "positionId")
+    req_id = _first_present(job, "id", "guid", "jobId", "job_id", "positionId")
     return {
         "title": title,
         "url": url,
         "company": company,
         "location": location,
         "locations": [location] if location else [],
-        "declared_remote_mode": "remote" if workplace_type == "remote" or "remote" in location.lower() else "",
+        "declared_remote_mode": remote_mode or ("remote" if "remote" in location.lower() else ""),
         "compensation": _first_present(job, "salary", "payRate", "compensation"),
         "source_domain": domain,
         "source_quality": "aggregator",
@@ -273,7 +440,8 @@ def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
         "employment_type": employment_type,
         "apply_url": url or None,
         "description_html": None,
-        "description_text": description or None,
+        # Dice's own truncated preview, not the posting body (see docstring).
+        "description_text": summary or None,
         "provider": "dice",
         "sponsorship_policy": sponsorship_policy,
         "req_id": str(req_id) if req_id not in (None, "") else None,

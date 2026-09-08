@@ -22,11 +22,17 @@ import re
 import pytest
 
 from resume_agent.agent import mcp_discovery, tool_rendering
+from resume_agent.config import settings
 from resume_agent.llm.session_executor import CompletionInvalid, PreparedTask
 from resume_agent.pipelines import resumable
 from resume_agent.services.brief_service import BriefService
 from resume_agent.services.discovery.company_resolver import ResolutionAttempt, ResolutionResult
-from resume_agent.services.discovery.job_api_provider import PostingFetchBlocked
+from resume_agent.services.discovery.ats_provider import blocking_body_matches
+from resume_agent.services.discovery.job_api_provider import (
+    PostingFetchBlocked,
+    normalize_indeed_job,
+    parse_indeed_markdown,
+)
 from resume_agent.services.discovery.source_catalog import BodyGuardrails
 from resume_agent.storage import user_store as user_store_module
 
@@ -878,7 +884,89 @@ def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_si
 # ---------------------------------------------------------------------------
 
 
-def test_ingest_jobs_refuses_a_clearance_gated_indeed_payload_via_the_same_guardrails(monkeypatch):
+# A Dice `summary` of the length Dice actually returns (~500 chars, truncated
+# mid-word): long enough to clear settings.discover_min_extracted_text_chars,
+# which is what decides whether a Dice job is saved or refused below.
+def _dice_summary(prefix: str = "") -> str:
+    body = prefix + (
+        "Position: Senior Platform Engineer. You will own our distributed order pipeline, "
+        "the Kubernetes platform it runs on, and the Kafka topics behind it. Strong experience wi"
+    )
+    return body + " Additional responsibilities include on-call rotation and mentoring." * 4
+
+
+def _dice_job(**overrides) -> dict:
+    job = {
+        "id": "dice-guid-999",
+        "guid": "0027f9a9-9889-4a58-95c4-8482151a81c0",
+        "title": "Senior Platform Engineer",
+        "companyName": "Widget Co",
+        "summary": _dice_summary(),
+        "postedDate": "2026-09-02T17:59:41Z",
+        "jobLocation": None,
+        "detailsPageUrl": "https://www.dice.com/job-detail/0027f9a9-9889-4a58-95c4-8482151a81c0",
+        "employmentType": "Contract",
+        "workplaceTypes": ["Remote"],
+        "isRemote": True,
+        "willingToSponsor": False,
+    }
+    job.update(overrides)
+    return job
+
+
+# The Indeed MCP's real output: one markdown string, `**Label:** value` lines,
+# no description field anywhere in it.
+_INDEED_RESPONSE = """**Job Title:** Staff Engineer
+**Job Id:** JOBSEARCH_11
+**Company:** Acme
+**Location:** Austin, TX
+**Posted on:** 3 days ago
+**Job Type:** Full-time
+**Compensation:** $180,000 - $210,000 a year
+**View Job URL:** https://to.indeed.com/aa6699fd2bdk
+"""
+
+
+def test_ingest_jobs_refuses_a_bodyless_indeed_result_for_the_no_body_reason(monkeypatch):
+    """The safety fix: Indeed's response carries no body, so the clearance and
+    citizenship exclusions have nothing to match -- `blocking_body_matches`
+    returns no blockers, which looks exactly like passing. `ingest_jobs` must
+    refuse such a stub instead of saving it as though it had been filtered."""
+    guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
+
+    class _Catalog:
+        body_guardrails = guardrails
+
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: _Catalog())
+
+    def _must_not_save(*args, **kwargs):
+        raise AssertionError("a stub with no body must never be saved")
+
+    monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+
+    # The mechanism this test exists for: these guardrails DO see this stub,
+    # and report nothing, purely because there is no text.
+    stub = normalize_indeed_job(parse_indeed_markdown(_INDEED_RESPONSE)[0])
+    assert stub["description_text"] is None
+    assert blocking_body_matches(stub, guardrails) == []
+
+    result = mcp_discovery.ingest_jobs("indeed", _INDEED_RESPONSE)
+
+    # Refused FOR the no-body reason specifically -- not merely refused, and
+    # not refused as a missing title/company payload (both are present).
+    assert "no posting body to filter" in result
+    assert f"need {settings.discover_min_extracted_text_chars}" in result
+    assert "Staff Engineer" in result and "Acme" in result
+    assert "Could not save" not in result
+    # indeed.com is out of scope for ingest_posting, so the advice must not be
+    # "call ingest_posting on it" -- that would be a guaranteed refusal.
+    assert "company_add" in result
+    assert "ingest_posting(https://to.indeed.com" not in result
+
+
+def test_ingest_jobs_still_runs_the_body_guardrails_on_a_dice_job_with_a_body(monkeypatch):
+    """Parity with the ATS sweep is unchanged by the no-body refusal: a Tier B
+    job that DOES have a body is still rejected by the hard exclusions."""
     guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
 
     class _Catalog:
@@ -891,40 +979,65 @@ def test_ingest_jobs_refuses_a_clearance_gated_indeed_payload_via_the_same_guard
 
     monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
 
-    indeed_job = {
-        "title": "Staff Engineer",
-        "company": "Acme",
-        "url": "https://www.indeed.com/viewjob?jk=abc123",
-        "description": "Must hold an active TS/SCI clearance.",
-    }
+    job = _dice_job(summary=_dice_summary("Must hold an active TS/SCI clearance. "))
 
-    result = mcp_discovery.ingest_jobs("indeed", [indeed_job])
+    result = mcp_discovery.ingest_jobs("dice", [job])
 
     assert "Refused to save" in result
     assert "TS/SCI" in result
+    # Rejected by the guardrail, not by the body-length check.
+    assert "no posting body to filter" not in result
+
+
+def test_ingest_jobs_refuses_a_dice_job_whose_summary_is_too_short_and_points_at_ingest_posting(monkeypatch):
+    """Dice's summary is a truncated preview, and a short one is not enough
+    text to judge. dice.com IS fetchable, so the refusal routes the session to
+    ingest_posting on the real posting URL rather than to company_add."""
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+
+    def _must_not_save(*args, **kwargs):
+        raise AssertionError("a stub with too little body must never be saved")
+
+    monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+
+    result = mcp_discovery.ingest_jobs("dice", [_dice_job(summary="Distributed systems work.")])
+
+    assert "no posting body to filter" in result
+    assert "ingest_posting(https://www.dice.com/job-detail/" in result
 
 
 def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(monkeypatch):
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
 
-    dice_job = {
-        "title": "Senior Platform Engineer",
-        "company": "Widget Co",
-        "url": "https://www.dice.com/job-detail/xyz",
-        "description": "Distributed systems work.",
-        "id": "dice-guid-999",
-    }
-
-    result = mcp_discovery.ingest_jobs("dice", [dice_job])
+    result = mcp_discovery.ingest_jobs("dice", [_dice_job()])
 
     role_id = _extract_int(result, r"ingested \[(\d+)\]")
     saved = user_store_module.get_discovered_role_for_user(4242, role_id)
     assert saved["company"] == "Widget Co"
     assert saved["job_title"] == "Senior Platform Engineer"
+    # The real `detailsPageUrl`, which the guessed `url`/`jobUrl` lookup missed
+    # entirely -- an empty canonical_url here is what dedupe keys on.
+    assert saved["canonical_url"].startswith("https://www.dice.com/job-detail/")
+    assert saved["remote_mode"] == "remote"
 
     sightings = user_store_module.list_role_sightings(role_id)
     assert sightings[-1]["source"] == "session_ingest_dice"
     assert sightings[-1]["req_id"] == "dice-guid-999"
+
+
+def test_ingest_jobs_accepts_the_whole_dice_response_envelope(monkeypatch):
+    """Dice returns `{"data": [...], "metadata": {...}}` -- the session should
+    be able to hand that over as it came back."""
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+
+    result = mcp_discovery.ingest_jobs(
+        "dice",
+        {"data": [_dice_job(id="dice-guid-envelope", title="Staff Reliability Engineer")], "metadata": {"total": 1}},
+    )
+
+    assert "ingested [" in result
+    role_id = _extract_int(result, r"ingested \[(\d+)\]")
+    assert user_store_module.get_discovered_role_for_user(4242, role_id)["job_title"] == "Staff Reliability Engineer"
 
 
 def test_ingest_jobs_rejects_an_unknown_source(monkeypatch):
@@ -936,7 +1049,7 @@ def test_ingest_jobs_rejects_an_unknown_source(monkeypatch):
 def test_ingest_jobs_skips_a_job_missing_title_or_company_without_crashing(monkeypatch):
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
 
-    result = mcp_discovery.ingest_jobs("indeed", [{"url": "https://www.indeed.com/viewjob?jk=1"}])
+    result = mcp_discovery.ingest_jobs("indeed", [{"view_job_url": "https://to.indeed.com/aa66"}])
 
     assert "Could not save" in result
 

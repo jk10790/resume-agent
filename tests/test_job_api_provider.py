@@ -9,11 +9,13 @@ from resume_agent.services.discovery.ats_provider import (
     normalize_stub,
     prefilter_stub,
 )
+from resume_agent.config import settings
 from resume_agent.services.discovery.job_api_provider import (
     PostingFetchBlocked,
     ingest_posting,
     normalize_dice_job,
     normalize_indeed_job,
+    parse_indeed_markdown,
 )
 from resume_agent.services.discovery.source_catalog import TrackedCompany, load_source_catalog
 
@@ -108,70 +110,183 @@ def test_ingest_posting_carries_the_json_ld_identifier_as_req_id(monkeypatch):
     assert stub["req_id"] == "REQ-4821"
 
 
-def test_normalize_indeed_job_matches_stub_shape():
-    stub = normalize_indeed_job(
-        {
-            "title": "Staff Backend Engineer",
-            "company": "Example Co",
-            "url": "https://www.indeed.com/viewjob?jk=abc123",
-            "location": "Remote",
-            "description": "Build our event platform.",
-            "postedAt": "2026-08-01",
-            "jobType": "Full-time",
-        }
-    )
-    assert set(stub.keys()) == _STUB_KEYS
-    assert stub["provider"] == "indeed"
-    assert stub["title"] == "Staff Backend Engineer"
-    assert stub["declared_remote_mode"] == "remote"
-    # No "jobkey"/"job_key"/"id" field in this payload -- the `jk=abc123` in
-    # the URL must NOT leak into req_id.
-    assert stub["req_id"] is None
+# --- Tier B fixtures: captured from live MCP calls on 2026-09-08 ---------
+#
+# Verbatim job object from a real Dice `search_jobs` response (one element of
+# its top-level `{"data": [...], "metadata": {...}}` envelope). Used as-is,
+# rather than a hand-invented dict, because every previous version of
+# `normalize_dice_job` was written against guessed key names and passed its
+# tests while reading fields Dice does not emit.
+DICE_LIVE_JOB = {
+    "id": "fe068735d53ac8d791944be0066cb142",
+    "guid": "0027f9a9-9889-4a58-95c4-8482151a81c0",
+    "title": "Staff Engineer, Admin",
+    "summary": (
+        "Position:Staff Engineer, Admin Location: Remote Work Auth: Unable to sponsorDuration: Perm "
+        "... Strong experience wi"
+    ),
+    "postedDate": "2026-09-02T17:59:41Z",
+    "modifiedDate": "2026-09-02T18:16:19Z",
+    "jobLocation": None,
+    "detailsPageUrl": "https://www.dice.com/job-detail/0027f9a9-9889-4a58-95c4-8482151a81c0?utm_source=claude-user&utm_medium=mcp",
+    "salary": "Depends on Experience",
+    "clientBrandId": "91171446",
+    "companyPageUrl": "https://www.dice.com/company/91171446",
+    "companyName": "Teknohire, Inc.",
+    "employmentType": "Contract",
+    "employerType": "Recruiter",
+    "easyApply": True,
+    "workFromHomeAvailability": "FALSE",
+    "workplaceTypes": ["Remote"],
+    "isRemote": True,
+    "willingToSponsor": False,
+    "score": 8253.709,
+}
+
+# The Indeed MCP's actual `search_jobs` output: ONE markdown string for the
+# whole result set, `**Label:** value` lines per job, blank line between jobs.
+# Note what is absent -- there is no description/body/snippet label at all.
+INDEED_LIVE_RESPONSE = """**Job Title:** Senior Backend Engineer
+**Job Id:** JOBSEARCH_11
+**Company:** Example Co
+**Location:** Austin, TX
+**Posted on:** 3 days ago
+**Job Type:** Full-time
+**Compensation:** $180,000 - $210,000 a year
+**View Job URL:** https://to.indeed.com/aa6699fd2bdk
+
+**Job Title:** Staff Platform Engineer
+**Job Id:** JOBSEARCH_12
+**Company:** Widget Co
+**Location:** Remote
+**Posted on:** 1 day ago
+**Job Type:** Full-time
+**Compensation:** Not specified
+**View Job URL:** https://to.indeed.com/bb7711aa9ckk
+"""
 
 
-def test_normalize_indeed_job_carries_the_jobkey_when_present():
-    stub = normalize_indeed_job(
-        {
-            "title": "Staff Backend Engineer",
-            "company": "Example Co",
-            "url": "https://www.indeed.com/viewjob?jk=abc123",
-            "jobkey": "abc123",
-        }
-    )
-    assert stub["req_id"] == "abc123"
+def test_normalize_dice_job_maps_the_live_payload_keys():
+    """The live Dice keys, not the guessed ones: `detailsPageUrl` (not `url`),
+    `workplaceTypes`/`isRemote` (not `workplaceType`), and a `jobLocation` that
+    is genuinely null."""
+    stub = normalize_dice_job(DICE_LIVE_JOB)
 
-
-def test_normalize_dice_job_matches_stub_shape_and_carries_sponsorship_signal():
-    stub = normalize_dice_job(
-        {
-            "title": "Senior Platform Engineer",
-            "company": "Example Co",
-            "url": "https://www.dice.com/job-detail/xyz",
-            "location": "Austin, TX",
-            "description": "Distributed systems work.",
-            "postedDate": "2026-08-01",
-            "employmentType": "FULLTIME",
-            "willingToSponsor": True,
-        }
-    )
     assert set(stub.keys()) == _STUB_KEYS
     assert stub["provider"] == "dice"
-    assert stub["sponsorship_policy"] == "yes"
-    # No "id"/"jobId"/"guid"/"positionId" field in this payload -- the "xyz"
-    # embedded in the URL must NOT leak into req_id.
-    assert stub["req_id"] is None
+    assert stub["title"] == "Staff Engineer, Admin"
+    assert stub["company"] == "Teknohire, Inc."
+
+    # The miss that cost the most: with `url` empty there is no apply link and
+    # no canonical URL for dedupe to key on.
+    assert stub["url"] == DICE_LIVE_JOB["detailsPageUrl"]
+    assert stub["apply_url"] == DICE_LIVE_JOB["detailsPageUrl"]
+    assert stub["source_domain"] == "www.dice.com"
+
+    # `workplaceTypes: ["Remote"]` -- the old lookup was for a singular
+    # `workplaceType`, so this came out blank on an explicitly remote job.
+    assert stub["declared_remote_mode"] == "remote"
+
+    # `jobLocation` is null in the live payload. No location is invented from
+    # the workplace type -- empty is the honest answer.
+    assert stub["location"] == ""
+    assert stub["locations"] == []
+
+    assert stub["req_id"] == "fe068735d53ac8d791944be0066cb142"
+    assert stub["sponsorship_policy"] == "no"  # willingToSponsor: False
+    assert stub["compensation"] == "Depends on Experience"
+    assert stub["employment_type"] == "Contract"
+    assert stub["posted_at"] == "2026-09-02T17:59:41Z"
+    # Dice's `summary`, carried as the body -- but it is a truncated preview,
+    # see test_dice_truncated_summary_is_measured_against_the_real_threshold.
+    assert stub["description_text"] == DICE_LIVE_JOB["summary"]
 
 
-def test_normalize_dice_job_carries_its_id_when_present():
+def test_normalize_dice_job_falls_back_to_is_remote_and_refuses_to_guess_a_mixed_list():
+    from_flag = normalize_dice_job({"title": "T", "companyName": "C", "isRemote": True})
+    assert from_flag["declared_remote_mode"] == "remote"
+
+    # Several declared workplace types is not a declaration of one mode.
+    mixed = normalize_dice_job({"title": "T", "companyName": "C", "workplaceTypes": ["Remote", "Hybrid"]})
+    assert mixed["declared_remote_mode"] == ""
+
+    onsite = normalize_dice_job({"title": "T", "companyName": "C", "workplaceTypes": ["On-Site"], "isRemote": False})
+    assert onsite["declared_remote_mode"] == "onsite"
+
+
+def test_normalize_dice_job_never_derives_req_id_from_the_url():
     stub = normalize_dice_job(
         {
             "title": "Senior Platform Engineer",
-            "company": "Example Co",
-            "url": "https://www.dice.com/job-detail/xyz",
-            "id": "dice-guid-999",
+            "companyName": "Example Co",
+            "detailsPageUrl": "https://www.dice.com/job-detail/xyz",
         }
     )
-    assert stub["req_id"] == "dice-guid-999"
+    # No id/guid in this payload -- the "xyz" sitting in the URL must not leak in.
+    assert stub["req_id"] is None
+
+
+def test_parse_indeed_markdown_splits_the_real_markdown_response():
+    jobs = parse_indeed_markdown(INDEED_LIVE_RESPONSE)
+
+    assert len(jobs) == 2
+    assert jobs[0]["job_title"] == "Senior Backend Engineer"
+    assert jobs[0]["company"] == "Example Co"
+    assert jobs[0]["view_job_url"] == "https://to.indeed.com/aa6699fd2bdk"
+    assert jobs[1]["job_title"] == "Staff Platform Engineer"
+    # No body label exists in the response, so no key for one appears here.
+    assert not {"description", "summary", "snippet"} & set(jobs[0])
+
+
+def test_normalize_indeed_job_has_no_body_and_never_uses_the_positional_job_id():
+    job = parse_indeed_markdown(INDEED_LIVE_RESPONSE)[0]
+    assert job["job_id"] == "JOBSEARCH_11"  # present in the input...
+
+    stub = normalize_indeed_job(job)
+
+    assert set(stub.keys()) == _STUB_KEYS
+    assert stub["provider"] == "indeed"
+    assert stub["title"] == "Senior Backend Engineer"
+    assert stub["url"] == "https://to.indeed.com/aa6699fd2bdk"
+    assert stub["employment_type"] == "Full-time"
+
+    # ...and deliberately not carried: JOBSEARCH_nn is this response's result
+    # index, so it points at a different posting in the next search. Feeding it
+    # to role_sightings.req_id would manufacture reposts and body drift in
+    # freshness.py -- the same reason _extract_req_id refuses URL-derived ids.
+    assert stub["req_id"] is None
+
+    # Indeed publishes no body of any kind in this response.
+    assert stub["description_text"] is None
+    assert stub["description_html"] is None
+
+
+def test_a_bodyless_indeed_stub_passes_the_body_guardrails_vacuously():
+    """The reason `ingest_jobs` must refuse a bodyless stub rather than trust
+    the guardrails: with no text to match, `blocking_body_matches` reports no
+    blockers, which is indistinguishable from a genuinely clean posting."""
+    catalog = load_source_catalog()
+    stub = normalize_indeed_job(parse_indeed_markdown(INDEED_LIVE_RESPONSE)[0])
+
+    assert blocking_body_matches(stub, catalog.body_guardrails) == []
+    # And the same stub with a clearance body IS blocked -- proving the empty
+    # result above is the absence of text, not a broken guardrail.
+    assert blocking_body_matches({**stub, "description_text": CLEARANCE_TEXT}, catalog.body_guardrails)
+
+
+def test_dice_truncated_summary_is_measured_against_the_real_threshold():
+    """Dice's `summary` is a preview (~500 chars, cut mid-word), not the body.
+    Whether it clears `discover_min_extracted_text_chars` decides whether
+    `ingest_jobs` saves a Dice job at all, so pin the comparison rather than
+    leaving it incidental."""
+    stub = normalize_dice_job(DICE_LIVE_JOB)
+    body = stub["description_text"]
+
+    # The captured sample's summary was elided in transit, so it is short; a
+    # real ~500-char Dice summary clears the 350-char threshold.
+    assert len(body) < settings.discover_min_extracted_text_chars
+    real_length_summary = normalize_dice_job({**DICE_LIVE_JOB, "summary": "x" * 500})
+    assert len(real_length_summary["description_text"]) >= settings.discover_min_extracted_text_chars
 
 
 def test_fetch_posting_html_refuses_out_of_scope_domains():
