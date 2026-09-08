@@ -11,8 +11,6 @@ const ARCHETYPE_OPTIONS = [
   { value: 'solutions_customer_engineering', label: 'Solutions / Customer / Sales Engineering' },
 ]
 
-const SENIORITY_OPTIONS = ['any', 'junior', 'mid', 'senior', 'staff', 'principal', 'manager', 'director']
-const REMOTE_MODE_OPTIONS = ['remote', 'hybrid', 'onsite']
 const INBOX_FILTERS = ['active', 'shortlisted', 'dismissed', 'all']
 const MAX_VISIBLE_PILLS = 6
 const DISMISS_REASONS = [
@@ -28,25 +26,6 @@ const DISMISS_REASONS = [
   'duplicate or stale',
 ]
 
-const EMPTY_FORM = {
-  search_intent: '',
-  role_families: [],
-  seniority: 'any',
-  remote_modes: [],
-  include_locations: '',
-  exclude_locations: '',
-  must_have_keywords: '',
-  avoid_keywords: '',
-  prefer_visa_sponsorship: false,
-}
-
-function parseCsv(text) {
-  return String(text || '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-}
-
 function archetypeLabel(value) {
   return ARCHETYPE_OPTIONS.find((option) => option.value === value)?.label || value || 'Unknown'
 }
@@ -58,12 +37,6 @@ function titleCase(value) {
 
 function pluralize(count, singular, plural) {
   return `${count} ${count === 1 ? singular : plural}`
-}
-
-function resultSourceLabel(source) {
-  if (source === 'cache') return 'Cached results'
-  if (source === 'stale_cache_fallback') return 'Cached fallback'
-  return 'Fresh search'
 }
 
 // Only surface facts the posting actually carries; blank fields used to render
@@ -80,20 +53,6 @@ function fitTone(score) {
   if (score >= 7) return 'high'
   if (score >= 5) return 'medium'
   return 'low'
-}
-
-function formFromCriteria(criteria = {}) {
-  return {
-    search_intent: criteria.search_intent || '',
-    role_families: criteria.role_families || [],
-    seniority: criteria.seniority || 'any',
-    remote_modes: criteria.remote_modes || [],
-    include_locations: Array.isArray(criteria.include_locations) ? criteria.include_locations.join(', ') : '',
-    exclude_locations: Array.isArray(criteria.exclude_locations) ? criteria.exclude_locations.join(', ') : '',
-    must_have_keywords: Array.isArray(criteria.must_have_keywords) ? criteria.must_have_keywords.join(', ') : '',
-    avoid_keywords: Array.isArray(criteria.avoid_keywords) ? criteria.avoid_keywords.join(', ') : '',
-    prefer_visa_sponsorship: Boolean(criteria.prefer_visa_sponsorship),
-  }
 }
 
 function DiscoverShell({ children }) {
@@ -146,12 +105,9 @@ export default function DiscoverRoles({
 }) {
   const [status, setStatus] = useState({ enabled: false, configured: false, provider: 'none', reason: null })
   const [loadingStatus, setLoadingStatus] = useState(true)
-  const [searching, setSearching] = useState(false)
   const [loadingInbox, setLoadingInbox] = useState(false)
-  const [defaultPreferences, setDefaultPreferences] = useState({})
   const [analytics, setAnalytics] = useState(null)
   const [error, setError] = useState('')
-  const [resultMeta, setResultMeta] = useState(null)
   const [roles, setRoles] = useState([])
   const [inboxFilter, setInboxFilter] = useState('active')
   const [inboxSearch, setInboxSearch] = useState('')
@@ -162,7 +118,6 @@ export default function DiscoverRoles({
   const [dismissingRoleId, setDismissingRoleId] = useState(null)
   const [dismissReasons, setDismissReasons] = useState([])
   const [dismissComment, setDismissComment] = useState('')
-  const [form, setForm] = useState(EMPTY_FORM)
 
   const filterIsActive = useMemo(
     () => inboxFilter !== 'active' || inboxSearch.trim().length > 0 || evaluatedOnly || inboxSort !== 'default',
@@ -200,22 +155,12 @@ export default function DiscoverRoles({
     let cancelled = false
     const loadDiscoveryMeta = async () => {
       try {
-        const [prefsRes, analyticsRes] = await Promise.all([
-          fetch('/api/discover/preferences', { credentials: 'include' }),
-          fetch('/api/discover/analytics', { credentials: 'include' }),
-        ])
-        const [prefsPayload, analyticsPayload] = await Promise.all([
-          prefsRes.json().catch(() => ({})),
-          analyticsRes.json().catch(() => ({})),
-        ])
+        const analyticsRes = await fetch('/api/discover/analytics', { credentials: 'include' })
+        const analyticsPayload = await analyticsRes.json().catch(() => ({}))
         if (cancelled) return
-        setDefaultPreferences(prefsPayload.defaults || {})
         setAnalytics(analyticsPayload || null)
-        if (prefsPayload.defaults && Object.keys(prefsPayload.defaults).length > 0) {
-          setForm((prev) => ({ ...prev, ...formFromCriteria(prefsPayload.defaults) }))
-        }
       } catch (err) {
-        if (!cancelled) setError('Failed to load discovery preferences and analytics')
+        if (!cancelled) setError('Failed to load discovery analytics')
       }
     }
     loadDiscoveryMeta()
@@ -278,109 +223,14 @@ export default function DiscoverRoles({
     }
   }
 
-  const currentCriteria = () => ({
-    search_intent: form.search_intent,
-    role_families: form.role_families,
-    seniority: form.seniority,
-    remote_modes: form.remote_modes,
-    include_locations: parseCsv(form.include_locations),
-    exclude_locations: parseCsv(form.exclude_locations),
-    must_have_keywords: parseCsv(form.must_have_keywords),
-    avoid_keywords: parseCsv(form.avoid_keywords),
-    prefer_visa_sponsorship: Boolean(form.prefer_visa_sponsorship),
-    page_size: 20,
-  })
-
-  const updateArrayField = (field, value) => {
-    setForm((prev) => {
-      const values = prev[field] || []
-      const nextValues = values.includes(value) ? values.filter((item) => item !== value) : [...values, value]
-      return { ...prev, [field]: nextValues }
-    })
-  }
-
-  const clearForm = () => {
-    setForm(EMPTY_FORM)
-    setError('')
-  }
-
-  // `refresh` bypasses the query cache (6h) *and* the ATS feed cache, so the
-  // same criteria can be re-run instead of replaying the ids from last time.
-  const handleSearch = async ({ refresh = false } = {}) => {
-    if (!form.search_intent.trim() && form.role_families.length === 0) {
-      setError('Add search intent or at least one role family.')
-      return
-    }
-    setSearching(true)
-    setError('')
-    try {
-      const response = await fetch('/api/discover/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          search_intent: form.search_intent,
-          role_families: form.role_families,
-          seniority: form.seniority,
-          remote_modes: form.remote_modes,
-          include_locations: parseCsv(form.include_locations),
-          exclude_locations: parseCsv(form.exclude_locations),
-          must_have_keywords: parseCsv(form.must_have_keywords),
-          avoid_keywords: parseCsv(form.avoid_keywords),
-          prefer_visa_sponsorship: Boolean(form.prefer_visa_sponsorship),
-          page_size: 20,
-          refresh,
-        }),
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Discover search failed')
-      }
-      setRoles(payload.roles || [])
-      setResultMeta({ count: (payload.roles || []).length, source: payload.result_source, warnings: payload.warnings || [] })
-      setInboxFilter('active')
-      setInboxSearch('')
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setSearching(false)
-    }
-  }
-
   const refreshInbox = async (state = inboxFilter, search = inboxSearch) => {
     await loadInbox(state, search, inboxSort, evaluatedOnly)
   }
 
   const refreshDiscoveryMeta = async () => {
-    const [prefsRes, analyticsRes] = await Promise.all([
-      fetch('/api/discover/preferences', { credentials: 'include' }),
-      fetch('/api/discover/analytics', { credentials: 'include' }),
-    ])
-    const [prefsPayload, analyticsPayload] = await Promise.all([
-      prefsRes.json().catch(() => ({})),
-      analyticsRes.json().catch(() => ({})),
-    ])
-    setDefaultPreferences(prefsPayload.defaults || {})
+    const analyticsRes = await fetch('/api/discover/analytics', { credentials: 'include' })
+    const analyticsPayload = await analyticsRes.json().catch(() => ({}))
     setAnalytics(analyticsPayload || null)
-  }
-
-  const saveCurrentAsDefaults = async () => {
-    try {
-      const response = await fetch('/api/discover/preferences', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ defaults: currentCriteria() }),
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Failed to save defaults')
-      }
-      setDefaultPreferences(payload.defaults || {})
-      await refreshDiscoveryMeta()
-    } catch (err) {
-      setError(err.message)
-    }
   }
 
   // Card actions run from onClick handlers, so failures have to land in the
@@ -470,7 +320,7 @@ export default function DiscoverRoles({
     return (
       <DiscoverShell>
         <EmptyState icon="🔐" title="Sign in required">
-          Discover requires an authenticated local user. Sign in with Google to search and save a role inbox.
+          Discover requires an authenticated local user. Sign in with Google to review your role inbox.
         </EmptyState>
       </DiscoverShell>
     )
@@ -518,186 +368,6 @@ export default function DiscoverRoles({
           <button type="button" className="discover-alert-dismiss" onClick={() => setError('')} aria-label="Dismiss error">
             ×
           </button>
-        </div>
-      )}
-
-      <section className="discover-panel">
-        <div className="discover-panel-head">
-          <div>
-            <h3 className="discover-panel-title">Search criteria</h3>
-            <p className="discover-panel-subtitle">Describe the roles you want. Everything except search intent is optional.</p>
-          </div>
-        </div>
-
-        <div className="discover-form-grid">
-          <label className="discover-field discover-field-wide">
-            <span className="discover-label">Search intent</span>
-            <input
-              className="discover-input"
-              type="text"
-              value={form.search_intent}
-              onChange={(event) => setForm((prev) => ({ ...prev, search_intent: event.target.value }))}
-              placeholder="applied AI backend roles at product startups"
-            />
-          </label>
-
-          <div className="discover-field discover-field-wide">
-            <span className="discover-label">Role families</span>
-            <div className="discover-chip-row">
-              {ARCHETYPE_OPTIONS.map((option) => {
-                const selected = form.role_families.includes(option.value)
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={selected}
-                    className={selected ? 'discover-chip active' : 'discover-chip'}
-                    onClick={() => updateArrayField('role_families', option.value)}
-                  >
-                    {option.label}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          <label className="discover-field">
-            <span className="discover-label">Seniority</span>
-            <select
-              className="discover-select"
-              value={form.seniority}
-              onChange={(event) => setForm((prev) => ({ ...prev, seniority: event.target.value }))}
-            >
-              {SENIORITY_OPTIONS.map((value) => (
-                <option key={value} value={value}>
-                  {titleCase(value)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div className="discover-field">
-            <span className="discover-label">Remote modes</span>
-            <div className="discover-chip-row">
-              {REMOTE_MODE_OPTIONS.map((option) => {
-                const selected = form.remote_modes.includes(option)
-                return (
-                  <button
-                    key={option}
-                    type="button"
-                    aria-pressed={selected}
-                    className={selected ? 'discover-chip active' : 'discover-chip'}
-                    onClick={() => updateArrayField('remote_modes', option)}
-                  >
-                    {titleCase(option)}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          <label className="discover-field">
-            <span className="discover-label">Include locations</span>
-            <input
-              className="discover-input"
-              type="text"
-              value={form.include_locations}
-              onChange={(event) => setForm((prev) => ({ ...prev, include_locations: event.target.value }))}
-              placeholder="new york, boston"
-            />
-            <small className="discover-hint">Comma separated</small>
-          </label>
-
-          <label className="discover-field">
-            <span className="discover-label">Exclude locations</span>
-            <input
-              className="discover-input"
-              type="text"
-              value={form.exclude_locations}
-              onChange={(event) => setForm((prev) => ({ ...prev, exclude_locations: event.target.value }))}
-              placeholder="san francisco"
-            />
-            <small className="discover-hint">Comma separated</small>
-          </label>
-
-          <label className="discover-field">
-            <span className="discover-label">Must-have keywords</span>
-            <input
-              className="discover-input"
-              type="text"
-              value={form.must_have_keywords}
-              onChange={(event) => setForm((prev) => ({ ...prev, must_have_keywords: event.target.value }))}
-              placeholder="python, llm, backend"
-            />
-            <small className="discover-hint">Comma separated</small>
-          </label>
-
-          <label className="discover-field">
-            <span className="discover-label">Avoid keywords</span>
-            <input
-              className="discover-input"
-              type="text"
-              value={form.avoid_keywords}
-              onChange={(event) => setForm((prev) => ({ ...prev, avoid_keywords: event.target.value }))}
-              placeholder="frontend, onsite"
-            />
-            <small className="discover-hint">Comma separated</small>
-          </label>
-
-          <div className="discover-field discover-field-wide">
-            <span className="discover-label">Visa sponsorship</span>
-            <label className="discover-switch">
-              <input
-                type="checkbox"
-                checked={Boolean(form.prefer_visa_sponsorship)}
-                onChange={(event) => setForm((prev) => ({ ...prev, prefer_visa_sponsorship: event.target.checked }))}
-              />
-              Prefer roles likely to support sponsorship
-            </label>
-          </div>
-        </div>
-
-        <div className="discover-panel-footer">
-          <span className="discover-footer-hint">
-            Results land in the inbox below and stay there until you dismiss them. Defaults:{' '}
-            {Object.keys(defaultPreferences || {}).length > 0 ? 'saved' : 'not set yet'}
-          </span>
-          <button type="button" className="discover-secondary-button" onClick={saveCurrentAsDefaults} disabled={searching}>
-            Save as defaults
-          </button>
-          <button type="button" className="discover-secondary-button" onClick={clearForm} disabled={searching}>
-            Clear
-          </button>
-          <button
-            type="button"
-            className="discover-secondary-button"
-            onClick={() => handleSearch({ refresh: true })}
-            disabled={searching}
-            title="Re-run this search against fresh job feeds instead of the cached result"
-          >
-            Refresh
-          </button>
-          <button type="button" className="discover-primary-button" onClick={() => handleSearch()} disabled={searching}>
-            {searching ? 'Searching…' : 'Search roles'}
-          </button>
-        </div>
-      </section>
-
-      {resultMeta && (
-        <div className="discover-meta-bar">
-          <strong>{pluralize(resultMeta.count, 'result', 'results')}</strong>
-          <span className="discover-meta-sep" aria-hidden="true">
-            •
-          </span>
-          <span>{resultSourceLabel(resultMeta.source)}</span>
-          {resultMeta.warnings?.length > 0 && (
-            <>
-              <span className="discover-meta-sep" aria-hidden="true">
-                •
-              </span>
-              <span className="discover-meta-warning">{resultMeta.warnings.join(' ')}</span>
-            </>
-          )}
         </div>
       )}
 
@@ -795,7 +465,7 @@ export default function DiscoverRoles({
             <ResultsSkeleton />
           ) : roles.length === 0 ? (
             <EmptyState icon="📭" title="No roles in this view yet">
-              Run a search above to populate the inbox, or switch filters to see roles you have already triaged.
+              Ask your assistant to run a discovery search, or switch filters to see roles you have already triaged.
             </EmptyState>
           ) : (
             <div className="discover-results-grid">

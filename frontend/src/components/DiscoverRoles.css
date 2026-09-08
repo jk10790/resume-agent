@@ -136,45 +136,6 @@
   line-height: 1.5;
 }
 
-.discover-panel-footer {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 0.6rem;
-  margin-top: 1.25rem;
-  padding-top: 1.1rem;
-  border-top: 1px solid var(--d-line);
-}
-
-.discover-panel-footer .discover-footer-hint {
-  margin-right: auto;
-  color: var(--d-muted);
-  font-size: 0.84rem;
-}
-
-/* --------------------------------------------------------------------------
-   Form controls
-   -------------------------------------------------------------------------- */
-
-.discover-form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 1.05rem 1.1rem;
-  align-items: start;
-}
-
-.discover-field {
-  display: flex;
-  flex-direction: column;
-  gap: 0.42rem;
-  min-width: 0;
-}
-
-.discover-field-wide {
-  grid-column: 1 / -1;
-}
-
 .discover-label {
   color: var(--d-ink-soft);
   font-size: 0.76rem;
@@ -183,14 +144,6 @@
   text-transform: uppercase;
 }
 
-.discover-hint {
-  color: var(--d-muted);
-  font-size: 0.79rem;
-  line-height: 1.45;
-}
-
-.discover-input,
-.discover-select,
 .discover-textarea {
   width: 100%;
   padding: 0.72rem 0.85rem;
@@ -200,68 +153,22 @@
   color: var(--d-ink);
   font: inherit;
   transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
-}
-
-.discover-textarea {
   min-height: 84px;
   resize: vertical;
 }
 
-.discover-select {
-  appearance: none;
-  padding-right: 2.2rem;
-  background-image: linear-gradient(45deg, transparent 50%, #5d7378 50%),
-    linear-gradient(135deg, #5d7378 50%, transparent 50%);
-  background-position: calc(100% - 1.05rem) 55%, calc(100% - 0.75rem) 55%;
-  background-size: 6px 6px, 6px 6px;
-  background-repeat: no-repeat;
-  text-transform: capitalize;
-}
-
-.discover-input::placeholder,
 .discover-textarea::placeholder {
   color: #93a4a8;
 }
 
-.discover-input:hover,
-.discover-select:hover,
 .discover-textarea:hover {
   border-color: rgba(15, 118, 110, 0.32);
 }
 
-.discover-input:focus-visible,
-.discover-select:focus-visible,
 .discover-textarea:focus-visible {
   outline: none;
   border-color: var(--d-accent);
   box-shadow: 0 0 0 3px var(--d-accent-soft);
-}
-
-.discover-switch {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  padding: 0.72rem 0.85rem;
-  border-radius: var(--d-radius-sm);
-  border: 1px solid var(--d-line-strong);
-  background: rgba(255, 255, 255, 0.96);
-  color: var(--d-ink-soft);
-  font-size: 0.92rem;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: border-color 0.18s ease, background 0.18s ease;
-}
-
-.discover-switch:hover {
-  border-color: rgba(15, 118, 110, 0.32);
-}
-
-.discover-switch input {
-  flex-shrink: 0;
-  width: 1.05rem;
-  height: 1.05rem;
-  accent-color: var(--d-accent);
-  cursor: pointer;
 }
 
 /* --------------------------------------------------------------------------
@@ -508,36 +415,6 @@
 @keyframes discover-shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
-}
-
-/* --------------------------------------------------------------------------
-   Result meta bar
-   -------------------------------------------------------------------------- */
-
-.discover-meta-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 0.75rem;
-  padding: 0.75rem 1.1rem;
-  border-radius: 999px;
-  border: 1px solid rgba(15, 118, 110, 0.16);
-  background: var(--d-accent-soft);
-  color: #2f5a58;
-  font-size: 0.87rem;
-}
-
-.discover-meta-bar strong {
-  color: var(--d-ink);
-}
-
-.discover-meta-bar .discover-meta-sep {
-  color: rgba(34, 61, 64, 0.3);
-}
-
-.discover-meta-bar .discover-meta-warning {
-  color: var(--d-warn);
-  font-weight: 600;
 }
 
 /* --------------------------------------------------------------------------
@@ -953,10 +830,6 @@
     padding: 1.1rem;
   }
 
-  .discover-form-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .discover-toolbar {
     align-items: stretch;
   }
@@ -971,15 +844,6 @@
 
   .discover-results-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .discover-panel-footer {
-    justify-content: stretch;
-  }
-
-  .discover-panel-footer .discover-primary-button,
-  .discover-panel-footer .discover-secondary-button {
-    flex: 1;
   }
 }
 
