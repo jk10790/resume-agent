@@ -16,7 +16,6 @@ first page omitted, not merely that a response stayed under the token cap.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 
@@ -834,6 +833,114 @@ def test_ingest_posting_reports_a_blocked_fetch(monkeypatch):
     assert "out of scope" in result
 
 
+def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_sighting(monkeypatch):
+    # WP2 gap 1: `_stub_from_extracted` (job_api_provider.py) already carries a schema.org JSON-LD
+    # `identifier` as `stub["req_id"]` -- the bug was that `ingest_posting` hardcoded `req_id=None`
+    # on both the saved role and the `record_role_sighting` call, throwing the extraction away.
+    # This writes to the real (test) database -- no mock on save_or_merge_discovered_role_for_user
+    # or record_role_sighting -- so it proves the value actually lands in a role_sightings row, not
+    # just that some function returns it correctly in isolation.
+    stub = {
+        "title": "Staff Platform Engineer",
+        "company": "Acme",
+        "url": "https://acme.example.com/jobs/42",
+        "description_text": "Own our Kubernetes platform.",
+        "declared_remote_mode": "remote",
+        "source_domain": "acme.example.com",
+        "apply_url": "https://acme.example.com/jobs/42/apply",
+        "req_id": "REQ-4821",
+    }
+    monkeypatch.setattr(mcp_discovery, "fetch_and_normalize_posting", lambda url, user_id=None: stub)
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+
+    result = mcp_discovery.ingest_posting("https://acme.example.com/jobs/42")
+
+    role_id = _extract_int(result, r"ingested \[(\d+)\]")
+    saved = user_store_module.get_discovered_role_for_user(4242, role_id)
+    assert saved["company"] == "Acme"
+
+    # The `role_sightings` row -- not `discovered_roles` itself, which has no req_id column at
+    # all -- is where a freshness sweep actually reads req_id from (see freshness.py); this is
+    # the end-to-end effect the fix must produce, not merely a dict key returning correctly.
+    sightings = user_store_module.list_role_sightings(role_id)
+    assert sightings, "expected a role_sightings row for this ingest"
+    assert sightings[-1]["req_id"] == "REQ-4821"
+    assert sightings[-1]["source"] == "session_ingest"
+
+
+# ---------------------------------------------------------------------------
+# ingest_jobs -- WP2 gap 3: the missing Tier B (Indeed/Dice) entry point.
+# Reuses `ingest_posting`'s own guardrail + persistence path
+# (`_finalize_ingested_stub`) rather than a second implementation -- these
+# tests pin that parity directly, the same way `test_job_api_provider.py`'s
+# `test_ats_and_ingest_paths_reject_the_same_clearance_gated_posting` pins it
+# between Tier A and Tier C.
+# ---------------------------------------------------------------------------
+
+
+def test_ingest_jobs_refuses_a_clearance_gated_indeed_payload_via_the_same_guardrails(monkeypatch):
+    guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
+
+    class _Catalog:
+        body_guardrails = guardrails
+
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: _Catalog())
+
+    def _must_not_save(*args, **kwargs):
+        raise AssertionError("a clearance-gated Tier B posting must never be saved")
+
+    monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+
+    indeed_job = {
+        "title": "Staff Engineer",
+        "company": "Acme",
+        "url": "https://www.indeed.com/viewjob?jk=abc123",
+        "description": "Must hold an active TS/SCI clearance.",
+    }
+
+    result = mcp_discovery.ingest_jobs("indeed", [indeed_job])
+
+    assert "Refused to save" in result
+    assert "TS/SCI" in result
+
+
+def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(monkeypatch):
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+
+    dice_job = {
+        "title": "Senior Platform Engineer",
+        "company": "Widget Co",
+        "url": "https://www.dice.com/job-detail/xyz",
+        "description": "Distributed systems work.",
+        "id": "dice-guid-999",
+    }
+
+    result = mcp_discovery.ingest_jobs("dice", [dice_job])
+
+    role_id = _extract_int(result, r"ingested \[(\d+)\]")
+    saved = user_store_module.get_discovered_role_for_user(4242, role_id)
+    assert saved["company"] == "Widget Co"
+    assert saved["job_title"] == "Senior Platform Engineer"
+
+    sightings = user_store_module.list_role_sightings(role_id)
+    assert sightings[-1]["source"] == "session_ingest_dice"
+    assert sightings[-1]["req_id"] == "dice-guid-999"
+
+
+def test_ingest_jobs_rejects_an_unknown_source(monkeypatch):
+    result = mcp_discovery.ingest_jobs("linkedin", [{"title": "x", "company": "y"}])
+
+    assert "Unknown source" in result
+
+
+def test_ingest_jobs_skips_a_job_missing_title_or_company_without_crashing(monkeypatch):
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+
+    result = mcp_discovery.ingest_jobs("indeed", [{"url": "https://www.indeed.com/viewjob?jk=1"}])
+
+    assert "Could not save" in result
+
+
 # ---------------------------------------------------------------------------
 # company_add -- reports every provider/URL tried on failure
 # ---------------------------------------------------------------------------
@@ -920,36 +1027,158 @@ def test_web_research_fetches_given_urls_and_prepares_company_evidence(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# plan_search -- elicitation path, degradation, and "never blocks"
+# company_research_record / company_evidence_get -- WP2 gap 2: the missing
+# write half of the company_research tool pair. `record_company_evidence`
+# (user_store.py) existed, was unit-tested, and had zero callers anywhere in
+# the codebase -- these tests prove a row actually lands (or is refused),
+# not merely that some function returns the right shape.
 # ---------------------------------------------------------------------------
 
 
-class _FakeSession:
-    def __init__(self, supports_elicitation: bool):
-        self._supports = supports_elicitation
+def test_company_research_record_rejects_a_completion_missing_a_quote(monkeypatch):
+    monkeypatch.setattr(
+        mcp_discovery,
+        "accept_completion",
+        lambda token, completion: {
+            "answers": [
+                {
+                    "question": "Do they sponsor H-1B?",
+                    "answer": "Yes, per their careers FAQ.",
+                    "kind": "stated",
+                    "source_url": "https://acme.example.com/careers/faq",
+                    "quote": "",  # missing -- this is the whole point of the test
+                    "confidence": 0.8,
+                }
+            ]
+        },
+    )
 
-    def check_client_capability(self, capability):
-        return self._supports
+    def _must_not_record(*args, **kwargs):
+        raise AssertionError("an uncited answer must never be stored as company_evidence")
+
+    monkeypatch.setattr(mcp_discovery, "record_company_evidence", _must_not_record)
+
+    result = mcp_discovery.company_research_record("Acme", "tok", "{}")
+
+    assert "Not recorded" in result
+    assert "quote" in result.lower()
 
 
-class _FakeElicitResult:
-    def __init__(self, action: str, data=None):
-        self.action = action
-        self.data = data
+def test_company_research_record_rejects_a_completion_missing_a_source_url(monkeypatch):
+    monkeypatch.setattr(
+        mcp_discovery,
+        "accept_completion",
+        lambda token, completion: {
+            "answers": [
+                {
+                    "question": "Do they allow Claude Code in interviews?",
+                    "answer": "Not mentioned anywhere we found.",
+                    "kind": "not_found",
+                    "source_url": "",
+                    "quote": "",
+                    "confidence": 0.0,
+                }
+            ]
+        },
+    )
+
+    def _must_not_record(*args, **kwargs):
+        raise AssertionError("an answer with no source_url must never be stored")
+
+    monkeypatch.setattr(mcp_discovery, "record_company_evidence", _must_not_record)
+
+    result = mcp_discovery.company_research_record("Acme", "tok", "{}")
+
+    assert "Not recorded" in result
 
 
-class _FakeCtx:
-    def __init__(self, *, supports_elicitation: bool, elicit_result=None, elicit_error: Exception | None = None):
-        self.session = _FakeSession(supports_elicitation)
-        self._elicit_result = elicit_result
-        self._elicit_error = elicit_error
-        self.elicit_calls = 0
+def test_company_research_record_surfaces_completion_invalid_from_a_bad_token(monkeypatch):
+    def _raise(token, completion):
+        raise CompletionInvalid("prepare_token is unknown or has expired")
 
-    async def elicit(self, message, schema):
-        self.elicit_calls += 1
-        if self._elicit_error:
-            raise self._elicit_error
-        return self._elicit_result
+    monkeypatch.setattr(mcp_discovery, "accept_completion", _raise)
+
+    result = mcp_discovery.company_research_record("Acme", "expired-tok", "{}")
+
+    assert "Not recorded" in result
+    assert "unknown or has expired" in result
+
+
+def test_company_research_record_persists_a_cited_answer_end_to_end(monkeypatch):
+    # Real DB, real record_company_evidence/list_company_evidence/upsert_company -- not mocked --
+    # so this proves the row is actually written and readable, not merely that the function was
+    # called with the right-looking arguments.
+    monkeypatch.setattr(
+        mcp_discovery,
+        "accept_completion",
+        lambda token, completion: {
+            "answers": [
+                {
+                    "question": "Do they sponsor H-1B transfers?",
+                    "answer": "Yes, they sponsor H-1B transfers, per their careers FAQ.",
+                    "kind": "stated",
+                    "source_url": "https://acme.example.com/careers/faq",
+                    "quote": "We sponsor H-1B and support transfers.",
+                    "confidence": 0.9,
+                }
+            ]
+        },
+    )
+
+    result = mcp_discovery.company_research_record("Acme Research Co", "tok", "{}")
+
+    assert "1 answer(s) recorded" in result
+    company_row = user_store_module.get_company("Acme Research Co")
+    assert company_row is not None
+    evidence = user_store_module.list_company_evidence(company_row["id"])
+    assert len(evidence) == 1
+    assert "H-1B" in evidence[0]["answer"]
+    assert evidence[0]["quote"] == "We sponsor H-1B and support transfers."
+    assert evidence[0]["stale"] is False
+
+
+def test_company_evidence_get_surfaces_the_stale_marker_rather_than_hiding_it(monkeypatch):
+    company_row = user_store_module.upsert_company("Old Signal Inc", added_by="session")
+    user_store_module.record_company_evidence(
+        company_row["id"],
+        "What's the interview loop like?",
+        "[stated] Four rounds, all technical.",
+        "https://oldsignal.example.com/blog/interview-process",
+        quote="Our loop is four technical rounds.",
+        confidence=0.7,
+        captured_at="2025-01-01T00:00:00+00:00",  # well over 180 days before the test clock
+    )
+
+    result = mcp_discovery.company_evidence_get("Old Signal Inc")
+
+    assert "STALE" in result
+    assert "Four rounds" in result
+
+
+def test_company_evidence_get_reports_an_unknown_company_plainly(monkeypatch):
+    result = mcp_discovery.company_evidence_get("Totally Untracked Corp")
+
+    assert "No tracked company" in result
+
+
+# ---------------------------------------------------------------------------
+# plan_search -- WP2 gap 4: now renders the `search.plan` TASK (RULES and
+# all) instead of a mechanical Python plan nobody applied the prompt's own
+# discipline to. See mcp_discovery.py's `plan_search` docstring for why
+# `ctx.elicit` was dropped along with the rewrite: there is no longer a
+# finished plan inside this one call to elicit approval on.
+# ---------------------------------------------------------------------------
+
+
+class _CapturingLLM:
+    """`get_llm_service()` stand-in that records every `prepare_task` call and answers with a stub."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def prepare_task(self, task_id, **kwargs):
+        self.calls.append((task_id, kwargs))
+        return _prepared(200, task_id=task_id)
 
 
 def _stub_plan_dependencies(monkeypatch, *, brief_active=None):
@@ -970,56 +1199,64 @@ def _stub_plan_dependencies(monkeypatch, *, brief_active=None):
     monkeypatch.setattr(mcp_discovery, "_brief_service", lambda: _StubBriefService(active=brief_active))
 
 
-def test_plan_search_never_blocks_when_client_lacks_elicitation(monkeypatch):
-    _stub_plan_dependencies(monkeypatch)
-    ctx = _FakeCtx(supports_elicitation=False)
-
-    result = asyncio.run(mcp_discovery.plan_search("find staff roles", ctx))
-
-    assert ctx.elicit_calls == 0  # never attempted -- capability was checked first
-    assert "Plan for: find staff roles" in result
-    assert "does not support interactive approval" in result
-
-
-def test_plan_search_uses_elicitation_when_supported_and_returns_the_approval(monkeypatch):
-    _stub_plan_dependencies(monkeypatch)
-    ctx = _FakeCtx(
-        supports_elicitation=True,
-        elicit_result=_FakeElicitResult("accept", data=type("D", (), {"approve": True, "adjustment": "drop hybrid roles"})()),
+def test_plan_search_never_calls_a_model_when_discovery_is_disabled(monkeypatch):
+    monkeypatch.setattr(
+        mcp_discovery,
+        "_service",
+        lambda: _StubService(get_status=lambda: {"enabled": False, "provider": None, "reason": "no catalog configured"}),
     )
+    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: _RaisingLLMService())
 
-    result = asyncio.run(mcp_discovery.plan_search("find staff roles", ctx))
+    result = mcp_discovery.plan_search("find staff roles")
 
-    assert ctx.elicit_calls == 1
-    assert "approved via elicitation" in result
-    assert "drop hybrid roles" in result
-
-
-def test_plan_search_degrades_when_elicitation_itself_fails(monkeypatch):
-    _stub_plan_dependencies(monkeypatch)
-    ctx = _FakeCtx(supports_elicitation=True, elicit_error=RuntimeError("client hung up"))
-
-    result = asyncio.run(mcp_discovery.plan_search("find staff roles", ctx))
-
-    assert ctx.elicit_calls == 1
-    assert "elicitation failed" in result
-    assert "client hung up" in result
+    assert "not available" in result
+    assert "no catalog configured" in result
 
 
-def test_plan_search_names_the_brief_filters_when_one_is_active(monkeypatch):
+def test_plan_search_renders_the_search_plan_task_with_the_mechanical_facts(monkeypatch):
+    # The mechanism: plan_search must actually call prepare_task("search.plan", ...) -- not
+    # merely return text that happens to look plan-shaped -- and the brief's own filters must
+    # reach the rendered human template, not just live in a Python f-string nobody sends anywhere.
     _stub_plan_dependencies(
         monkeypatch,
         brief_active={
             "version": 3,
+            "body_yaml": "level:\n  floor: staff\n",
             "derived_criteria": {"role_families": ["platform_infrastructure"], "seniority": "staff"},
         },
     )
-    ctx = _FakeCtx(supports_elicitation=False)
+    fake_llm = _CapturingLLM()
+    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: fake_llm)
 
-    result = asyncio.run(mcp_discovery.plan_search("", ctx))
+    result = mcp_discovery.plan_search("find staff roles")
 
-    assert "v3" in result
-    assert "staff" in result
+    assert len(fake_llm.calls) == 1
+    task_id, kwargs = fake_llm.calls[0]
+    assert task_id == "search.plan"
+    assert kwargs["intent"] == "find staff roles"
+    assert "v3" in kwargs["catalog_summary"]
+    assert "staff" in kwargs["catalog_summary"]
+    assert kwargs["brief_yaml"] == "level:\n  floor: staff\n"
+
+    assert "task: search.plan" in result
+    assert "plan_search_record" in result  # still nothing persisted -- rule 6 assumption holds
+    assert "40 roles" in result
+
+
+def test_plan_search_actually_renders_the_prompt_librarys_search_plan_rules(monkeypatch):
+    # End-to-end proof that closes the actual gap: the real search.plan.md file on disk -- not a
+    # mock -- gets loaded and rendered, RULES text and all, rather than sitting unread as it did
+    # before (`plan_search` used to just build a Python string and tell the session to go read
+    # this file itself). No get_llm_service monkeypatch here on purpose.
+    _stub_plan_dependencies(monkeypatch)
+
+    result = mcp_discovery.plan_search("find staff roles")
+
+    assert "SEARCH PLANNER" in result
+    assert "Never propose a plan that would return more than 40 roles" in result
+    assert "Ask at most one clarifying question" in result
+    assert "task: search.plan" in result
+    assert "prepare_token:" in result
 
 
 # ---------------------------------------------------------------------------

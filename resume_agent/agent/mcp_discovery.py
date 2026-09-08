@@ -69,12 +69,10 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 import requests
-from mcp import types
-from mcp.server.fastmcp import Context, FastMCP
-from pydantic import BaseModel
+from mcp.server.fastmcp import FastMCP
 
 from ..config import settings
-from ..llm.session_executor import CompletionInvalid, PreparedTask
+from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion
 from ..pipelines import resumable
 from ..pipelines.context import PipelineServices, TailorRequest
 from ..pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
@@ -89,6 +87,7 @@ from ..services.discovery.company_resolver import resolve_company
 from ..services.discovery.freshness import compute_freshness_for_roles
 from ..services.discovery.job_api_provider import PostingFetchBlocked, fetch_posting_html
 from ..services.discovery.job_api_provider import ingest_posting as fetch_and_normalize_posting
+from ..services.discovery.job_api_provider import normalize_dice_job, normalize_indeed_job
 from ..services.discovery.posting_extractor import normalize_url, relative_posted_label
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
@@ -96,11 +95,15 @@ from ..services.llm_service import get_llm_service
 from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
 from ..storage.user_store import (
     create_brief_proposal,
+    get_company,
     get_db_connection,
     list_companies,
+    list_company_evidence,
     mark_discovered_role_opened_in_tailor_for_user,
+    record_company_evidence,
     record_role_sighting,
     save_or_merge_discovered_role_for_user,
+    upsert_company,
 )
 from .tool_rendering import (
     COMPARE_TABLE_HEADER,
@@ -756,136 +759,125 @@ def brief_accept(version: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-class _PlanApproval(BaseModel):
-    """Elicitation schema for `plan_search`'s approval step -- primitive fields only, per the MCP spec."""
+def _plan_search_mechanical_facts(user_id: int) -> dict[str, Any]:
+    """The zero-token facts `plan_search` can compute for free -- catalog size, brief filters,
+    caps, and what is NOT polled. Fed into `search.plan`'s human template as-is; the RULES that
+    turn these facts into an actual plan (which companies to skip and why, whether to ask a
+    clarifying question, never exceeding 40 roles) live in the task's system prompt, not here --
+    see `plan_search`'s own docstring for why this split moved from Python into the prompt.
 
-    approve: bool
-    adjustment: str = ""
-
-
-def _build_plan_text(user_id: int, intent: str) -> str:
-    """A mechanical, zero-token search plan: sources, filters, caps, and what is NOT polled.
-
-    See `plan_search`'s docstring for why this is deterministic rather than
-    model-authored.
+    `enabled=False` short-circuits `plan_search` before it ever renders the task -- there is no
+    plan worth reasoning about when discovery itself is not configured on this instance.
     """
     service = _service()
     status = service.get_status()
-    lines = [f"Plan for: {intent or '(no stated intent -- reading the active brief as-is)'}"]
-
     if not status.get("enabled"):
-        lines.append(f"discovery is not available on this instance: {status.get('reason')}")
-        return "\n".join(lines)
+        return {
+            "enabled": False,
+            "reason": f"discovery is not available on this instance: {status.get('reason')}",
+        }
 
     provider = service.provider
     if provider is not None and getattr(provider, "catalog", None) is not None:
         companies = provider.catalog.supported_companies()
-        lines.append(f"sources: Tier A -- {len(companies)} tracked companies (public ATS feeds, this server polls these directly)")
+        catalog_summary = (
+            f"Tier A: {len(companies)} tracked companies (public ATS feeds, polled directly). "
+            "Tier B (Indeed, Dice) and Tier C (open web) are NOT searched by this server -- search "
+            "those yourself with your own tools, then hand results to ingest_jobs(source, jobs) / "
+            "ingest_posting(url) / company_add(name_or_url)."
+        )
     else:
-        lines.append("sources: Tier A catalog unavailable")
-    lines.append(
-        "NOT included: Tier B (Indeed, Dice) and Tier C (open web) -- this server cannot search "
-        "either. Search those yourself with your own tools if you want them, then hand results to "
-        "ingest_posting(url) / company_add(url)."
-    )
+        catalog_summary = "Tier A catalog unavailable."
 
     brief = _brief_service().get_active_brief(user_id)
-    derived = (brief or {}).get("derived_criteria") or {}
-    role_families = derived.get("role_families") or []
-    seniority = derived.get("seniority") or "any"
-    if role_families or seniority != "any":
-        lines.append(f"filters from the active brief (v{brief['version']}): role_families={role_families or 'any'}, seniority={seniority}")
+    if brief:
+        derived = brief.get("derived_criteria") or {}
+        catalog_summary += (
+            f" Active brief v{brief['version']}: role_families={derived.get('role_families') or 'any'}, "
+            f"seniority={derived.get('seniority') or 'any'}, "
+            f"{len(derived.get('hard_filters') or [])} hard filter(s), "
+            f"{len(derived.get('research_questions') or [])} research question(s) "
+            "(these need web_research on shortlisted roles, not a search filter)."
+        )
     else:
-        lines.append("no compiled brief filters available -- call brief_get() first, or pass filters directly to search(...)")
+        catalog_summary += " No accepted brief yet -- call brief_get() first if that matters to the plan."
 
-    hard_filters = derived.get("hard_filters") or []
-    if hard_filters:
-        lines.append(f"{len(hard_filters)} hard filter(s) from the brief will reject roles outright (see brief_get)")
-    research_questions = derived.get("research_questions") or []
-    if research_questions:
-        lines.append(f"{len(research_questions)} research question(s) in the brief -- these need web_research on shortlisted roles, not a search filter")
-
-    display_cap = settings.discover_max_display_results
-    lines.append(f"review set capped at {display_cap} roles (rule: never surface more than 40 for one review pass)")
-    lines.append(
-        "This is a mechanical estimate (company counts, brief filters), not a model's judgement -- "
-        "for the fuller reasoning search.plan.md describes (which companies to skip and why, whether "
-        "the brief is ambiguous enough to ask one clarifying question), read "
-        "resume_agent/prompts/library/search.plan.md's RULES yourself and improve on this before "
-        "presenting it. There is no plan_search_record call: nothing here is persisted, so once the "
-        "plan is approved (by the user, or via the elicitation below), call search(...) yourself with "
-        "the criteria you settled on."
-    )
-    return "\n".join(lines)
+    catalog_summary += f" Review set is capped at {settings.discover_max_display_results} roles."
+    return {
+        "enabled": True,
+        "catalog_summary": catalog_summary,
+        "brief_body": brief.get("body_yaml") if brief else "",
+    }
 
 
 @mcp.tool()
-async def plan_search(intent: str, ctx: Context) -> str:
-    """Propose what a search would do BEFORE running it -- call this before discover_search, every time.
+def plan_search(intent: str) -> str:
+    """Render a REAL search plan for YOU to reason out and answer -- call this before discover_search, every time.
 
     This is the workflow's central beat (docs/northstar_agentic_discovery.md
     section 0): the user gets a chance to correct scope in one sentence
-    ("drop anything not remote-first") before anything is fetched. Costs
-    nothing -- it makes no model call and fetches no feeds, only reads the
-    active brief and catalog size.
+    ("drop anything not remote-first") before anything is fetched.
 
-    Unlike `fit_prepare`/`triage_prepare`, there is no `plan_search_record`.
-    ASSUMPTION (documented per the plan's rule 6, since the tool table lists
-    `plan_search` alone with no paired record call): a plan has nothing to
-    persist. Its only two destinations are the conversation itself (you
-    present it, the user corrects it) and a subsequent `discover_search`
-    call once approved -- so recording it back to this server would be
-    pointless ceremony. If the connected client supports interactive
-    elicitation (`ctx.elicit`, form mode), this tool also asks for approval
-    directly and returns that answer; if not, it says so plainly and asks
-    you to get approval in the chat turn instead. Either way, this call
-    never blocks waiting on a human who is not there -- an unsupported or
-    failing elicitation degrades to text within this same call.
+    This used to compute a plan mechanically in Python and then tell you, in
+    a comment, to separately go read `resume_agent/prompts/library/
+    search.plan.md`'s RULES yourself and improve on the mechanical result --
+    a registered task nothing ever rendered. That split let the RULES
+    (estimate cost honestly, make skips as visible as includes, never
+    propose more than 40 roles, ask at most one clarifying question) go
+    unapplied in practice: a mechanical plan cannot itself decide which
+    companies to skip and why, or whether the brief is ambiguous enough to
+    ask about. So this now renders the `search.plan` task directly, the same
+    two-phase way `fit_prepare`/`triage_prepare` do -- its SYSTEM prompt IS
+    those RULES, and its human template is filled with exactly the facts
+    this server can compute for free (catalog size, active brief filters,
+    caps) rather than anything invented. Answer the JSON shape it demands
+    yourself, present the plan it asks you to produce (sources, skips,
+    estimate, `expected_roles_for_review`, its one optional `question`) to
+    the user, and wait for their approval or a one-sentence correction.
+
+    Like `fit_prepare`/`triage_prepare`, this makes no model call and fetches
+    no feeds itself -- the cost is only in the answer YOU then reason out.
+    Still no `plan_search_record`: nothing here is persisted (the plan's own
+    rule 6 assumption from before still holds), so once approved, call
+    `discover_search(...)` yourself with the criteria you settled on.
+
+    NOTE on a prior version of this tool: it also called `ctx.elicit` to ask
+    the connected client for approval directly, when supported. That only
+    worked because the old plan was fully computed synchronously inside this
+    one call -- there was a finished plan to elicit approval on. Now the
+    actual plan only exists after YOU answer this prompt, which happens
+    between MCP calls, so there is nothing yet to elicit approval on at the
+    point this tool returns; ask for approval in the ordinary conversation
+    turn instead, exactly like every other `*_prepare` tool in this file
+    (none of which use `ctx.elicit` either).
     """
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
 
-    plan_text = _build_plan_text(user_id, intent)
+    facts = _plan_search_mechanical_facts(user_id)
+    if not facts.get("enabled"):
+        return facts.get("reason", "discovery is not available on this instance.")
 
-    supports_elicitation = False
-    try:
-        supports_elicitation = ctx.session.check_client_capability(
-            types.ClientCapabilities(elicitation=types.ElicitationCapability())
-        )
-    except Exception:
-        supports_elicitation = False
-
-    if not supports_elicitation:
-        return (
-            plan_text
-            + "\n\n(this client does not support interactive approval -- present the plan above to "
-            "the user yourself and wait for a yes or a correction before calling search(...).)"
-        )
-
-    try:
-        result = await ctx.elicit(f"{plan_text}\n\nRun this search?", _PlanApproval)
-    except Exception as exc:
-        return plan_text + f"\n\n(elicitation failed ({exc}) -- present the plan above yourself instead.)"
-
-    if result.action == "accept" and result.data is not None:
-        if result.data.approve:
-            note = "approved via elicitation"
-            if result.data.adjustment:
-                note += f"; adjustment requested: {result.data.adjustment}"
-            note += " -- call search(...) now with these filters, adjusted as noted."
-        else:
-            note = "declined via elicitation"
-            if result.data.adjustment:
-                note += f"; note: {result.data.adjustment}"
-            note += " -- do not call search(...) yet."
-    elif result.action == "decline":
-        note = "declined via elicitation -- do not call search(...) yet."
-    else:
-        note = "cancelled -- do not call search(...) yet."
-
-    return f"{plan_text}\n\n{note}"
+    last_sweep = _last_sweep_at(user_id)
+    prepared = get_llm_service().prepare_task(
+        "search.plan",
+        brief_yaml=facts.get("brief_body") or "(no accepted brief yet -- reason from stated intent alone)",
+        catalog_summary=facts["catalog_summary"],
+        last_sweep_summary=f"last inbox change: {last_sweep}" if last_sweep else "no sighting history recorded yet",
+        intent=intent or "(no stated intent -- reason from the active brief alone)",
+    )
+    rendered = _capped_prepared_response(prepared, 1, "This should not happen for one plan; report it. Retry with")
+    if rendered.startswith("Refusing to return this:"):
+        return rendered
+    return rendered + (
+        "\n\nAnswer the JSON shape above yourself, following its RULES exactly (never propose a plan "
+        "expecting more than 40 roles; ask at most one clarifying question, and only if the brief is "
+        "genuinely ambiguous). Present the resulting plan to the user and wait for approval or a "
+        "correction -- there is no plan_search_record, nothing here is persisted -- then call "
+        "discover_search(...) yourself with the criteria you settled on."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1199,37 +1191,28 @@ def _catalog_guardrails():
         return None
 
 
-@mcp.tool()
-def ingest_posting(url: str) -> str:
-    """Fetch one job posting URL you already found (your own search, not this server's) and save it.
+def _finalize_ingested_stub(user_id: int, stub: dict, *, sighting_source: str, url_fallback: str = "") -> str:
+    """Shared guardrail + persistence path for every posting-shaped stub this server ingests.
 
-    This server has no web search -- see `web_research`'s docstring for the
-    full division of labour. Use this once you already have a specific
-    posting URL: it fetches the page (public GET only, respecting
-    robots.txt -- refuses login-gated hosts outright), parses it, runs the
-    same hard body guardrails (clearance/citizenship exclusions) the ATS
-    sweep runs, and saves it to the inbox alongside catalog results. Refuses
-    to save -- clearly saying why -- rather than silently skipping a
-    guardrail a catalog posting would have been held to.
+    `ingest_posting` (Tier C, one URL the session found) and `ingest_jobs`
+    (Tier B, a job dict the session already pulled from the Indeed/Dice MCP)
+    both normalize into the identical `ats_provider.normalize_stub` field set
+    -- this is the ONE place that then runs the hard body guardrails
+    (clearance/citizenship exclusions) and writes the result, so a Tier B or
+    Tier C posting can never quietly skip a check a Tier A (ATS sweep)
+    posting would have been held to. Neither caller should reimplement any
+    of this; if a guardrail needs to change, it changes once, here.
+
+    `req_id` -- when the caller's stub carries one (schema.org JSON-LD for
+    Tier C, a payload field for Tier B) -- is threaded into BOTH the saved
+    role and its `role_sightings` row, the same way an ATS-swept posting's
+    `req_id` is. Dropping it silently here is exactly the class of bug this
+    function exists to prevent from recurring per-caller.
     """
-    try:
-        user_id = resolve_user_id()
-    except UserResolutionError as exc:
-        return f"User not resolved: {exc}"
-
-    try:
-        stub = fetch_and_normalize_posting(url, user_id=user_id)
-    except PostingFetchBlocked as exc:
-        return f"Refused: {exc}"
-    except requests.RequestException as exc:
-        return f"Fetch failed: {exc}"
-    except Exception as exc:  # an unexpected page shape shouldn't crash the tool call
-        return f"Could not parse {url} as a job posting: {exc}"
-
     if not stub.get("title") or not stub.get("company"):
         return (
-            f"Fetched {url} but could not find both a job title and a company on the page -- not saved. "
-            "This usually means the URL is a listing/search page rather than one specific posting."
+            "Could not save: missing a job title or a company -- not saved. This usually means the "
+            "payload is incomplete, or is a listing/search result rather than one specific posting."
         )
 
     catalog = _catalog_guardrails()
@@ -1243,8 +1226,9 @@ def ingest_posting(url: str) -> str:
             )
 
     description_text = stub.get("description_text") or ""
-    canonical_url = normalize_url(stub.get("url") or url)
+    canonical_url = normalize_url(stub.get("url") or url_fallback)
     raw_text_hash = hashlib.sha256(description_text.encode("utf-8")).hexdigest() if description_text else None
+    req_id = stub.get("req_id")
 
     payload = {
         "canonical_url": canonical_url,
@@ -1266,15 +1250,114 @@ def ingest_posting(url: str) -> str:
         "raw_text_hash": raw_text_hash,
         "source_quality": stub.get("source_quality") or "session_ingest",
         "compensation": stub.get("compensation"),
-        "req_id": None,
+        "req_id": req_id,
     }
     saved = save_or_merge_discovered_role_for_user(user_id, payload)
     try:
-        record_role_sighting(saved["id"], "session_ingest", body_hash=raw_text_hash, req_id=None)
+        record_role_sighting(saved["id"], sighting_source, body_hash=raw_text_hash, req_id=req_id)
     except Exception:
         pass  # a role the store just accepted is the product working; a sighting failure must not undo that
 
     return f"ingested [{saved['id']}]\n{role_line(saved)}"
+
+
+@mcp.tool()
+def ingest_posting(url: str) -> str:
+    """Fetch one job posting URL you already found (your own search, not this server's) and save it.
+
+    This server has no web search -- see `web_research`'s docstring for the
+    full division of labour. Use this once you already have a specific
+    posting URL: it fetches the page (public GET only, respecting
+    robots.txt -- refuses login-gated hosts outright), parses it, runs the
+    same hard body guardrails (clearance/citizenship exclusions) the ATS
+    sweep runs, and saves it to the inbox alongside catalog results. Refuses
+    to save -- clearly saying why -- rather than silently skipping a
+    guardrail a catalog posting would have been held to.
+
+    For a job dict you already have in hand from the Indeed or Dice MCP
+    (rather than a URL you still need to fetch), use `ingest_jobs` instead --
+    same guardrails, same persistence path, different entry point.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    try:
+        stub = fetch_and_normalize_posting(url, user_id=user_id)
+    except PostingFetchBlocked as exc:
+        return f"Refused: {exc}"
+    except requests.RequestException as exc:
+        return f"Fetch failed: {exc}"
+    except Exception as exc:  # an unexpected page shape shouldn't crash the tool call
+        return f"Could not parse {url} as a job posting: {exc}"
+
+    if not stub.get("title") or not stub.get("company"):
+        return (
+            f"Fetched {url} but could not find both a job title and a company on the page -- not saved. "
+            "This usually means the URL is a listing/search page rather than one specific posting."
+        )
+
+    return _finalize_ingested_stub(user_id, stub, sighting_source="session_ingest", url_fallback=url)
+
+
+_TIER_B_NORMALIZERS = {
+    "indeed": normalize_indeed_job,
+    "dice": normalize_dice_job,
+}
+
+
+@mcp.tool()
+def ingest_jobs(source: str, jobs: list[dict[str, Any]]) -> str:
+    """Hand this server one or more Tier B job payloads YOU already got from the Indeed or Dice MCP.
+
+    This server has no Indeed/Dice access of its own: Tier B is session-driven
+    exactly like Tier C ingest (see `web_research`'s docstring for the same
+    division of labour applied to research) -- call `search_jobs` on the
+    Indeed or Dice MCP yourself, under your own subscription, then hand each
+    raw result dict here as-is, plus which MCP it came from (`source`).
+
+    `source` selects `normalize_indeed_job` / `normalize_dice_job`
+    (`resume_agent/services/discovery/job_api_provider.py`) to reshape the
+    payload into the same stub shape `ats_provider.normalize_stub` produces.
+    Every job then runs through the IDENTICAL guardrail and persistence path
+    `ingest_posting` uses (`_finalize_ingested_stub`) -- the same title/company
+    presence check and the same hard body guardrails (clearance/citizenship
+    exclusions) the ATS sweep and `ingest_posting` both enforce. This is the
+    whole point of routing Tier B through here rather than saving it
+    directly: widening the universe to Indeed/Dice must never become a hole
+    in the filters a catalog posting would have been held to.
+
+    HONESTY NOTE: neither MCP's exact response schema has been verified
+    against a live call from this environment -- the normalizers try several
+    plausible key names per field rather than assuming one confirmed shape
+    (see their own docstrings for exactly which). If a payload's fields don't
+    get picked up, that is the likely reason -- inspect the raw job dict
+    rather than assuming the posting itself was bad.
+
+    `source`: "indeed" or "dice". Returns one line per job (ingested, refused,
+    or skipped), in the order given.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    normalizer = _TIER_B_NORMALIZERS.get((source or "").strip().lower())
+    if normalizer is None:
+        return f"Unknown source {source!r} -- use 'indeed' or 'dice'."
+    if not jobs:
+        return "No jobs given."
+
+    sighting_source = f"session_ingest_{source.strip().lower()}"
+    lines = []
+    for index, job in enumerate(jobs):
+        if not isinstance(job, dict):
+            lines.append(f"[{index}] skipped: not a job object")
+            continue
+        stub = normalizer(job)
+        lines.append(_finalize_ingested_stub(user_id, stub, sighting_source=sighting_source))
+    return "\n".join(lines)
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -1305,6 +1388,16 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
     respecting robots.txt) and renders the `company.evidence` question for
     YOU to answer, with a source URL and quote per claim -- never invent a
     fact about a company that is not attributable to a fetched page.
+
+    This IS `company_research_prepare` from the plan's WP2 tool table -- there
+    is no separate tool by that name; this call already does everything
+    "prepare" would (renders `company.evidence` from fetched pages). Once you
+    answer the JSON shape this returns, call `company_research_record(
+    company=<the COMPANY: name in the prompt below, or your own name for it>,
+    token=<prepare_token above>, completion=<your JSON answer>)` to persist
+    the answers as `company_evidence` -- read that tool's docstring before
+    answering, since it refuses any answer with no `source_url` or no
+    `quote` rather than storing an uncited claim.
     """
     try:
         resolve_user_id()
@@ -1354,6 +1447,166 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
         return rendered
     note = "\n\n(some fetched pages were dropped to stay under the token cap)" if has_more else ""
     return rendered + note
+
+
+# ---------------------------------------------------------------------------
+# company_research_record -- the missing write half of WP2's company_research
+# tool pair. `web_research` above already IS company_research_prepare (see its
+# own docstring): it renders `company.evidence` from fetched pages and hands
+# back a `prepare_token`. Nothing previously closed the loop -- `record_company_
+# evidence` (resume_agent/storage/user_store.py) existed, tested, and had
+# exactly zero callers. This is the caller.
+# ---------------------------------------------------------------------------
+
+_EVIDENCE_KINDS = ("stated", "inferred", "not_found")
+# `company_evidence.answer` has no `kind` column (see the CREATE TABLE in
+# user_store.py, which this file does not own and must not alter) -- the kind
+# `company.evidence` reports per rule 3 ("distinguish what the company states
+# from what you infer") is folded into the stored answer text with this
+# prefix instead, and unfolded again by `_split_evidence_kind` on read. This
+# is a deliberate encoding choice, not a data loss: every character the
+# session wrote is still there, just not in its own column.
+_KIND_PREFIX_RE = re.compile(r"^\[(stated|inferred|not_found)\]\s?(.*)$", re.DOTALL)
+
+
+def _join_evidence_kind(kind: str, answer: str) -> str:
+    return f"[{kind}] {answer}"
+
+
+def _split_evidence_kind(stored_answer: str) -> tuple[str, str]:
+    match = _KIND_PREFIX_RE.match(stored_answer or "")
+    if not match:
+        return "unknown", stored_answer or ""
+    return match.group(1), match.group(2)
+
+
+@mcp.tool()
+def company_research_record(company: str, token: str, completion: str) -> str:
+    """Persist YOUR answer to a `web_research` (company.evidence) prompt as citeable company_evidence.
+
+    The write half of the tool pair the plan calls `company_research_prepare`/
+    `company_research_record` -- `web_research` (above) is the prepare half;
+    there is no separate `company_research_prepare` tool because `web_research`
+    already does exactly that. `company` names which tracked company this
+    evidence is filed under -- read it off the `COMPANY:` line in the prompt
+    `web_research` handed you (or supply your own best name for it); a
+    company not seen before is added the same way `company_add` does.
+
+    Honours `company.evidence.md` rule 2 exactly: an answer without a quote
+    is not an answer. Every answer in the completion must carry a non-empty
+    `source_url` AND a non-empty `quote` -- an answer missing either is
+    refused, and REFUSING REJECTS THE WHOLE COMPLETION (nothing from it is
+    saved), the same all-or-nothing discipline `triage_record` uses for a
+    verdict with no supporting quote. This is deliberately strict even for a
+    `"not_found"` finding: rule 4 allows reports of absence, but rule 5 --
+    never invent a fact about a company -- means even "the pages don't
+    mention it" must be pinned to the specific page that was checked, not
+    asserted free-floating.
+    """
+    try:
+        resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    company_name = (company or "").strip()
+    if not company_name:
+        return "company_research_record needs a company name (see the COMPANY: line web_research rendered)."
+
+    try:
+        payload = accept_completion(token, completion)
+    except CompletionInvalid as exc:
+        return f"Not recorded: {exc}"
+
+    answers = payload.get("answers") if isinstance(payload, dict) else None
+    if not isinstance(answers, list) or not answers:
+        return "Not recorded: company.evidence completion has no answers."
+
+    parsed: list[dict[str, Any]] = []
+    for entry in answers:
+        if not isinstance(entry, dict):
+            return "Not recorded: a company.evidence answer is not an object."
+        question = str(entry.get("question") or "").strip()
+        answer_text = str(entry.get("answer") or "").strip()
+        kind = str(entry.get("kind") or "").strip().lower()
+        source_url = str(entry.get("source_url") or "").strip()
+        quote = str(entry.get("quote") or "").strip()
+        if kind not in _EVIDENCE_KINDS:
+            return (
+                f"Not recorded: answer for {question!r} has kind {entry.get('kind')!r}, expected one of "
+                f"{_EVIDENCE_KINDS}."
+            )
+        if not source_url or not quote:
+            return (
+                f"Not recorded: answer for {question!r} has no {'source_url' if not source_url else 'quote'} -- "
+                "an answer without a quote is not an answer (company.evidence rule 2). Nothing from this "
+                "completion was saved; re-answer with a citation or drop the question."
+            )
+        try:
+            confidence = max(0.0, min(1.0, float(entry.get("confidence", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        parsed.append(
+            {
+                "question": question,
+                "answer": answer_text,
+                "kind": kind,
+                "source_url": source_url,
+                "quote": quote,
+                "confidence": confidence,
+            }
+        )
+
+    company_row = upsert_company(company_name, added_by="session")
+    company_id = company_row["id"]
+
+    lines = [f"{len(parsed)} answer(s) recorded as company_evidence for {company_row.get('name')}:"]
+    for item in parsed:
+        record_company_evidence(
+            company_id,
+            item["question"],
+            _join_evidence_kind(item["kind"], item["answer"]),
+            item["source_url"],
+            quote=item["quote"],
+            confidence=item["confidence"],
+        )
+        lines.append(f"  [{item['kind']}] {item['question']}: {item['answer']} (source: {item['source_url']})")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def company_evidence_get(company: str) -> str:
+    """Read back recorded `company_evidence` for one company, staleness marker included.
+
+    `list_company_evidence` (user_store.py) already flags any row older than
+    180 days as `stale` rather than dropping it -- this surfaces that flag
+    explicitly on every line instead of hiding it, so a stale answer is read
+    as "discount this, it may be out of date" rather than presented with the
+    same confidence as a fresh one. See `company.evidence.md` rule 5 (note
+    when a source is old).
+    """
+    try:
+        resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    company_row = get_company((company or "").strip())
+    if not company_row:
+        return f"No tracked company named {company!r} -- call company_add or company_research_record first."
+
+    rows = list_company_evidence(company_row["id"])
+    if not rows:
+        return f"No company_evidence recorded yet for {company_row.get('name')}."
+
+    lines = [f"{len(rows)} evidence row(s) for {company_row.get('name')}:"]
+    for row in rows:
+        kind, answer_text = _split_evidence_kind(row.get("answer") or "")
+        stale_note = " [STALE]" if row.get("stale") else ""
+        lines.append(
+            f"  [{kind}]{stale_note} {row.get('question')}: {answer_text}\n"
+            f"      source: {row.get('source_url')} | quote: {row.get('quote') or '(none)'} | "
+            f"confidence: {row.get('confidence')} | captured: {row.get('captured_at')}"
+        )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
