@@ -2,10 +2,11 @@
 
 **Status: current, as of 2026-09-08.** This describes the system after the
 agentic rearchitecture landed (`docs/northstar_implementation_plan.md`,
-25 commits, `26cf6c6..HEAD` on `feat/northstar-agentic`; 563 passed, 56
-skipped, 0 failed). The last two of those commits (`a6c71d0`, `e33a2cb`)
-closed every gap the previous version of this document listed in §7 — see
-that section for what is now actually true instead. For the reasoning
+27 commits, `26cf6c6..HEAD` on `feat/northstar-agentic`; 569 passed, 56
+skipped, 0 failed). Commits `a6c71d0` and `e33a2cb` closed every gap the
+first version of this document listed in §7, and `79acb75` replaced the
+guessed Indeed/Dice schemas with the real ones — see that section for what
+is actually true now. For the reasoning
 behind these decisions, read
 `docs/northstar_agentic_discovery.md` — this document only covers what was
 actually built, verified against the source rather than the plan. Where the
@@ -89,13 +90,33 @@ each one actually is in the source tree today.
   `normalize_indeed_job` / `normalize_dice_job` by `source`, reshapes each
   payload into the same stub shape `ats_provider.normalize_stub` produces,
   and runs every job through the identical guardrail-and-persistence path
-  `ingest_posting` uses (`_finalize_ingested_stub`), so a Tier B posting can
-  never skip a check a Tier A posting would have faced. What genuinely
-  remains unconfirmed: neither the Indeed MCP's nor the Dice MCP's exact
-  response schema was ever inspected from a live call in this environment,
-  so both normalizers try several plausible key names per field rather than
-  one confirmed shape — `ingest_jobs`'s own docstring says so explicitly
-  (§7). `ingest_posting(url)` remains a plain Tier C fetch of a URL and
+  `ingest_posting` uses (`_finalize_ingested_stub`).
+
+  Both response shapes were captured from live calls on 2026-09-08 and the
+  normalizers rewritten against them (commit `79acb75`); the earlier
+  versions guessed, and guessed wrong. **Dice** returns JSON — the apply URL
+  is `detailsPageUrl`, remote mode comes from `workplaceTypes` plus
+  `isRemote`, `jobLocation` is null, and `id` is a usable stable key.
+  **Indeed** returns a single markdown string, not JSON, so `ingest_jobs`
+  parses it; its `Job Id` is `JOBSEARCH_nn`, a per-response position index
+  that names a different job in the next search, and is therefore never read
+  as a `req_id`.
+
+  The consequence that matters: Indeed carries **no description field at
+  all**, and body guardrails over empty text return no blockers — which is
+  indistinguishable from a genuinely clean posting. A bodyless stub does not
+  pass the clearance and discipline exclusions, it bypasses them while
+  looking filtered. So `ingest_jobs` refuses anything below
+  `discover_min_extracted_text_chars` *before* consulting the guardrails,
+  which in practice means every Indeed result is refused and directed to
+  `company_add` instead — which is what Tier B was always for: learning
+  which companies are hiring, not sourcing postings from them. Dice's
+  `summary` is a truncated preview that normally clears the threshold, so
+  Dice jobs do save; a clearance requirement stated below that truncation
+  would not be visible to the guardrails, and hydrating Dice through
+  `ingest_posting(detailsPageUrl)` is the airtight version, not yet enforced.
+
+  `ingest_posting(url)` remains a plain Tier C fetch of a URL and
   still refuses `indeed.com` outright, since scraping Indeed's HTML would be
   exactly the credentialed-scraping pattern this project rules out when the
   same source is already reachable as a Tier B API.
@@ -263,7 +284,7 @@ the previous revision of this document, both from the same commit:
 | `discover_search(...)` | Tier A only (the tracked catalog) — does not touch Indeed, Dice, or the open web. Prefer `plan_search` first when the brief hasn't been read this session; call this directly for a narrow one-off or a repeat search. |
 | `company_add(name_or_url)` | Growing the catalog permanently — a one-time cost that pays off on every future sweep. Prefer a URL over a bare name: a URL is checked deterministically against known ATS patterns; a bare name requires guessing board tokens. |
 | `ingest_posting(url)` | A specific posting URL you already found with your own tools (not this server's — it has none). Runs the same hard body guardrails the ATS sweep runs. |
-| `ingest_jobs(source, jobs)` | One or more Tier B job payloads you already pulled from the Indeed or Dice MCP yourself. Same guardrails and persistence path as `ingest_posting`, via the shared `_finalize_ingested_stub`. Payload key names are still defensive guesses (§7). |
+| `ingest_jobs(source, jobs)` | One or more Tier B job payloads you already pulled from the Indeed or Dice MCP yourself. Same guardrails and persistence path as `ingest_posting`, via the shared `_finalize_ingested_stub`. Indeed returns markdown and no body, so its results are refused and routed to `company_add`; Dice saves. Payloads verified live (§7). |
 | `web_research(question, budget, urls)` | A genuine research question the posting can't answer (tooling culture, interview format, immigration practice). Call once without `urls` to be told to go search; call again with `urls` to get the sourced, quoted answer. This *is* the plan's `company_research_prepare` — there is no separate tool by that name. |
 | `company_research_record(company, token, completion)` | Persist your `web_research` answer as `company_evidence`. All-or-nothing: any answer missing a `source_url` or a `quote` rejects the whole completion, not just that answer. |
 | `company_evidence_get(company)` | Read back previously recorded `company_evidence` for a company — free, no fetch, no model. Flags rows older than 180 days as stale rather than hiding them. Does not get consulted automatically by `web_research`; call it yourself before deciding whether to re-research. |
@@ -437,20 +458,27 @@ below, in this section) — were all closed in commits `a6c71d0` and `e33a2cb`.
 Each claim below was checked directly against the current source, not
 inferred from a commit message. What remains is narrower:
 
-- **Tier B's payload key names are still defensive guesses, unconfirmed
-  against a live response.** `ingest_jobs` (commit `a6c71d0`) is now a real,
-  live entry point — a session can hand it Indeed/Dice results and they run
-  through the same guardrails a catalog posting does. What is still true:
-  neither the Indeed MCP's nor the Dice MCP's exact response schema was ever
-  inspected from a live call in this environment. `normalize_indeed_job`
-  (`resume_agent/services/discovery/job_api_provider.py`) tries
-  `jobkey`/`job_key`/`jobKey`/`id` for `req_id`; `normalize_dice_job` tries
-  `id`/`jobId`/`job_id`/`guid`/`positionId`. Both are documented as
-  unconfirmed assumptions in their own docstrings, and `ingest_jobs`'s
-  docstring repeats the same honesty note to the session at call time
-  ("neither MCP's exact response schema has been verified against a live
-  call from this environment"). Both normalizers return `None` (not a guess)
-  when none of those keys are present, rather than fabricating an id.
+- **Tier B is verified now, and the verification changed the design.** Both
+  MCPs were called live on 2026-09-08 and the normalizers rewritten against
+  the captured payloads (commit `79acb75`), which are the test fixtures. The
+  earlier "unreachable, so these are plausible key names" note was wrong on
+  both counts: the MCPs are reachable, and the guesses missed. Dice's apply
+  URL is `detailsPageUrl` (so every Dice job had previously normalized with
+  no URL and an empty dedupe key) and its remote mode lives in
+  `workplaceTypes`/`isRemote`. Indeed returns markdown rather than JSON.
+
+  What genuinely remains: **Dice's `summary` is a truncated preview, not a
+  body**, so the guardrails read roughly 500 characters cut mid-word, and a
+  clearance requirement stated below that truncation is invisible to them.
+  Hydrating Dice through `ingest_posting(detailsPageUrl)` would close it and
+  is not enforced. Indeed supplies no body at all, which is why every Indeed
+  result is refused rather than saved — see the Tier B entry in §1 for why a
+  bodyless stub bypasses the exclusions instead of passing them.
+
+  One asymmetry worth naming: `ingest_posting` (Tier C) applies **no**
+  minimum-body floor. That is defensible — it fetched and parsed a real
+  page, so the guardrails did read an actual body — but it is now the only
+  ingest path without one.
 - **Tier C's `req_id` now reaches storage, but its *availability* is
   partial and board-dependent — this was always true and is unchanged by the
   wiring fix.** `_finalize_ingested_stub` (shared by `ingest_posting` and
