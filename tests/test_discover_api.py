@@ -54,29 +54,6 @@ def test_discover_open_in_tailor_endpoint(monkeypatch):
     assert response.json()["discover_seed"]["discovered_role_id"] == 12
 
 
-def test_discover_saved_searches_endpoint(monkeypatch):
-    client = TestClient(app)
-    monkeypatch.setattr("api.routers.discover.get_local_user", _mock_local_user)
-    monkeypatch.setattr(
-        "api.routers.discover._service",
-        lambda: Mock(
-            list_saved_searches=Mock(return_value=[{"id": 1, "name": "Remote AI", "criteria": {"search_intent": "ai"}}]),
-            save_search=Mock(return_value={"id": 1, "name": "Remote AI", "criteria": {"search_intent": "ai"}}),
-        ),
-    )
-
-    list_response = client.get("/api/discover/saved-searches")
-    create_response = client.post(
-        "/api/discover/saved-searches",
-        json={"name": "Remote AI", "criteria": {"search_intent": "ai"}, "is_default": False},
-    )
-
-    assert list_response.status_code == 200
-    assert list_response.json()["saved_searches"][0]["name"] == "Remote AI"
-    assert create_response.status_code == 200
-    assert create_response.json()["id"] == 1
-
-
 def test_discover_analytics_endpoint(monkeypatch):
     client = TestClient(app)
     monkeypatch.setattr("api.routers.discover.get_local_user", _mock_local_user)

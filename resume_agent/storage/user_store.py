@@ -292,21 +292,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS discovery_saved_searches (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            criteria_json TEXT NOT NULL DEFAULT '{}',
-            is_default INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            last_used_at TEXT,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        )
-        """
-    )
-    conn.execute(
-        """
         CREATE TABLE IF NOT EXISTS discovery_user_preferences (
             user_id INTEGER PRIMARY KEY,
             defaults_json TEXT NOT NULL DEFAULT '{}',
@@ -439,7 +424,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_user_posted ON discovered_roles(user_id, posted_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_hash ON discovered_roles(raw_text_hash)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_feedback_user_role ON discovered_role_feedback(user_id, discovered_role_id, created_at DESC)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_discovery_saved_searches_user ON discovery_saved_searches(user_id, updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovery_suggestions_user_key ON discovery_suggestion_events(user_id, suggestion_key, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_north_star_briefs_user_version ON north_star_briefs(user_id, version DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_brief_edit_proposals_user_status ON brief_edit_proposals(user_id, status, created_at DESC)")
@@ -1335,112 +1319,6 @@ def link_discovered_role_strategy_brief_for_user(user_id: int, role_id: int, str
             WHERE user_id = ? AND id = ?
             """,
             (strategy_brief_id, now, user_id, role_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _normalize_saved_search_row(row: sqlite3.Row) -> Dict[str, Any]:
-    payload = dict(row)
-    payload["criteria"] = _json_loads(payload.pop("criteria_json", "{}"), {})
-    payload["is_default"] = bool(payload.get("is_default"))
-    return payload
-
-
-def save_discovery_saved_search_for_user(
-    user_id: int,
-    *,
-    name: str,
-    criteria: Dict[str, Any],
-    search_id: Optional[int] = None,
-    is_default: bool = False,
-) -> Dict[str, Any]:
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        if is_default:
-            conn.execute("UPDATE discovery_saved_searches SET is_default = 0 WHERE user_id = ?", (user_id,))
-        if search_id:
-            conn.execute(
-                """
-                UPDATE discovery_saved_searches
-                SET name = ?, criteria_json = ?, is_default = ?, updated_at = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (name.strip(), json.dumps(criteria or {}), 1 if is_default else 0, now, search_id, user_id),
-            )
-            saved_id = search_id
-        else:
-            cursor = conn.execute(
-                """
-                INSERT INTO discovery_saved_searches (
-                    user_id, name, criteria_json, is_default, created_at, updated_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (user_id, name.strip(), json.dumps(criteria or {}), 1 if is_default else 0, now, now, None),
-            )
-            saved_id = cursor.lastrowid
-        conn.commit()
-        row = conn.execute("SELECT * FROM discovery_saved_searches WHERE user_id = ? AND id = ?", (user_id, saved_id)).fetchone()
-        return _normalize_saved_search_row(row) if row else {}
-    finally:
-        conn.close()
-
-
-def list_discovery_saved_searches_for_user(user_id: int) -> List[Dict[str, Any]]:
-    conn = get_db_connection()
-    try:
-        rows = conn.execute(
-            """
-            SELECT *
-            FROM discovery_saved_searches
-            WHERE user_id = ?
-            ORDER BY is_default DESC, updated_at DESC, id DESC
-            """,
-            (user_id,),
-        ).fetchall()
-        return [_normalize_saved_search_row(row) for row in rows]
-    finally:
-        conn.close()
-
-
-def get_discovery_saved_search_for_user(user_id: int, search_id: int) -> Optional[Dict[str, Any]]:
-    conn = get_db_connection()
-    try:
-        row = conn.execute(
-            "SELECT * FROM discovery_saved_searches WHERE user_id = ? AND id = ?",
-            (user_id, search_id),
-        ).fetchone()
-        return _normalize_saved_search_row(row) if row else None
-    finally:
-        conn.close()
-
-
-def delete_discovery_saved_search_for_user(user_id: int, search_id: int) -> bool:
-    conn = get_db_connection()
-    try:
-        cursor = conn.execute(
-            "DELETE FROM discovery_saved_searches WHERE user_id = ? AND id = ?",
-            (user_id, search_id),
-        )
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
-
-
-def mark_discovery_saved_search_used_for_user(user_id: int, search_id: int) -> None:
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        conn.execute(
-            """
-            UPDATE discovery_saved_searches
-            SET last_used_at = ?, updated_at = ?
-            WHERE user_id = ? AND id = ?
-            """,
-            (now, now, user_id, search_id),
         )
         conn.commit()
     finally:

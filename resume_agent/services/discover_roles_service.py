@@ -17,23 +17,18 @@ from ..config import settings
 from ..storage.cache_store import get_cache_store
 from ..storage.user_store import get_db_connection
 from ..storage.user_store import (
-    delete_discovery_saved_search_for_user,
-    get_discovery_saved_search_for_user,
     get_discovery_user_preferences_for_user,
     get_discovered_role_for_user,
     get_latest_discovery_suggestion_event_for_user,
     link_discovered_role_strategy_brief_for_user,
-    list_discovery_saved_searches_for_user,
     list_discovered_role_feedback_for_user,
     list_discovered_roles_for_user,
     mark_discovered_role_opened_in_tailor_for_user,
-    mark_discovery_saved_search_used_for_user,
     record_discovered_role_feedback_for_user,
     record_discovery_suggestion_event_for_user,
     record_role_sighting,
     save_discovered_role_fit_for_user,
     save_or_merge_discovered_role_for_user,
-    save_discovery_saved_search_for_user,
     save_discovery_user_preferences_for_user,
     set_role_freshness,
     set_role_triage,
@@ -191,46 +186,6 @@ class DiscoverRolesService:
         ).normalized()
         normalized.pop("refresh", None)
         return save_discovery_user_preferences_for_user(user_id, normalized)
-
-    def list_saved_searches(self, user_id: int) -> list[dict[str, Any]]:
-        return list_discovery_saved_searches_for_user(user_id)
-
-    def save_search(self, user_id: int, *, name: str, criteria: dict[str, Any], search_id: int | None = None, is_default: bool = False) -> dict[str, Any]:
-        normalized = DiscoverSearchCriteria(
-            search_intent=criteria.get("search_intent", ""),
-            role_families=criteria.get("role_families") or [],
-            seniority=criteria.get("seniority", "any"),
-            remote_modes=criteria.get("remote_modes") or [],
-            include_locations=criteria.get("include_locations") or [],
-            exclude_locations=criteria.get("exclude_locations") or [],
-            must_have_keywords=criteria.get("must_have_keywords") or [],
-            avoid_keywords=criteria.get("avoid_keywords") or [],
-            company_tags=criteria.get("company_tags") or [],
-            prefer_visa_sponsorship=bool(criteria.get("prefer_visa_sponsorship")),
-            page_size=criteria.get("page_size", settings.discover_max_display_results),
-            refresh=False,
-        ).normalized()
-        normalized.pop("refresh", None)
-        return save_discovery_saved_search_for_user(
-            user_id,
-            name=name,
-            criteria=normalized,
-            search_id=search_id,
-            is_default=is_default,
-        )
-
-    def get_saved_search(self, user_id: int, search_id: int) -> Optional[dict[str, Any]]:
-        return get_discovery_saved_search_for_user(user_id, search_id)
-
-    def delete_saved_search(self, user_id: int, search_id: int) -> bool:
-        return delete_discovery_saved_search_for_user(user_id, search_id)
-
-    def apply_saved_search(self, user_id: int, search_id: int) -> Optional[dict[str, Any]]:
-        saved = get_discovery_saved_search_for_user(user_id, search_id)
-        if not saved:
-            return None
-        mark_discovery_saved_search_used_for_user(user_id, search_id)
-        return saved
 
     def ensure_available(self) -> None:
         if not settings.discover_enabled or not self.provider:

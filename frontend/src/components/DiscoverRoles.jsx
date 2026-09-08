@@ -148,9 +148,6 @@ export default function DiscoverRoles({
   const [loadingStatus, setLoadingStatus] = useState(true)
   const [searching, setSearching] = useState(false)
   const [loadingInbox, setLoadingInbox] = useState(false)
-  const [savingSearch, setSavingSearch] = useState(false)
-  const [savedSearchName, setSavedSearchName] = useState('')
-  const [savedSearches, setSavedSearches] = useState([])
   const [defaultPreferences, setDefaultPreferences] = useState({})
   const [analytics, setAnalytics] = useState(null)
   const [suggestions, setSuggestions] = useState([])
@@ -204,20 +201,17 @@ export default function DiscoverRoles({
     let cancelled = false
     const loadDiscoveryMeta = async () => {
       try {
-        const [savedRes, prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
-          fetch('/api/discover/saved-searches', { credentials: 'include' }),
+        const [prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
           fetch('/api/discover/preferences', { credentials: 'include' }),
           fetch('/api/discover/analytics', { credentials: 'include' }),
           fetch('/api/discover/suggestions', { credentials: 'include' }),
         ])
-        const [savedPayload, prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
-          savedRes.json().catch(() => ({})),
+        const [prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
           prefsRes.json().catch(() => ({})),
           analyticsRes.json().catch(() => ({})),
           suggestionsRes.json().catch(() => ({})),
         ])
         if (cancelled) return
-        setSavedSearches(savedPayload.saved_searches || [])
         setDefaultPreferences(prefsPayload.defaults || {})
         setAnalytics(analyticsPayload || null)
         setSuggestions(suggestionsPayload.suggestions || [])
@@ -362,80 +356,19 @@ export default function DiscoverRoles({
   }
 
   const refreshDiscoveryMeta = async () => {
-    const [savedRes, prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
-      fetch('/api/discover/saved-searches', { credentials: 'include' }),
+    const [prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
       fetch('/api/discover/preferences', { credentials: 'include' }),
       fetch('/api/discover/analytics', { credentials: 'include' }),
       fetch('/api/discover/suggestions', { credentials: 'include' }),
     ])
-    const [savedPayload, prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
-      savedRes.json().catch(() => ({})),
+    const [prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
       prefsRes.json().catch(() => ({})),
       analyticsRes.json().catch(() => ({})),
       suggestionsRes.json().catch(() => ({})),
     ])
-    setSavedSearches(savedPayload.saved_searches || [])
     setDefaultPreferences(prefsPayload.defaults || {})
     setAnalytics(analyticsPayload || null)
     setSuggestions(suggestionsPayload.suggestions || [])
-  }
-
-  const handleSaveSearch = async ({ asDefault = false } = {}) => {
-    if (!savedSearchName.trim()) {
-      setError('Add a name for the saved search.')
-      return
-    }
-    setSavingSearch(true)
-    setError('')
-    try {
-      const response = await fetch('/api/discover/saved-searches', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ name: savedSearchName.trim(), criteria: currentCriteria(), is_default: asDefault }),
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Failed to save search')
-      }
-      setSavedSearchName('')
-      await refreshDiscoveryMeta()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setSavingSearch(false)
-    }
-  }
-
-  const applySavedSearch = async (searchId) => {
-    try {
-      const response = await fetch(`/api/discover/saved-searches/${searchId}`, {
-        credentials: 'include',
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Failed to load saved search')
-      }
-      setForm((prev) => ({ ...prev, ...formFromCriteria(payload.criteria || {}) }))
-    } catch (err) {
-      setError(err.message)
-    }
-  }
-
-  const deleteSavedSearch = async (searchId) => {
-    try {
-      const response = await fetch(`/api/discover/saved-searches/${searchId}`, {
-        method: 'DELETE',
-        credentials: 'include',
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Failed to delete saved search')
-      }
-      await refreshDiscoveryMeta()
-    } catch (err) {
-      setError(err.message)
-    }
   }
 
   const saveCurrentAsDefaults = async () => {
@@ -754,7 +687,13 @@ export default function DiscoverRoles({
         </div>
 
         <div className="discover-panel-footer">
-          <span className="discover-footer-hint">Results land in the inbox below and stay there until you dismiss them.</span>
+          <span className="discover-footer-hint">
+            Results land in the inbox below and stay there until you dismiss them. Defaults:{' '}
+            {Object.keys(defaultPreferences || {}).length > 0 ? 'saved' : 'not set yet'}
+          </span>
+          <button type="button" className="discover-secondary-button" onClick={saveCurrentAsDefaults} disabled={searching}>
+            Save as defaults
+          </button>
           <button type="button" className="discover-secondary-button" onClick={clearForm} disabled={searching}>
             Clear
           </button>
@@ -1118,74 +1057,6 @@ export default function DiscoverRoles({
               </div>
             </section>
           )}
-
-          <section className="discover-panel">
-            <div className="discover-panel-head">
-              <div>
-                <h3 className="discover-panel-title">Saved searches</h3>
-                <p className="discover-panel-subtitle">Store the criteria above and reuse them later.</p>
-              </div>
-            </div>
-
-            <div className="discover-saved-search-create">
-              <input
-                className="discover-input"
-                type="text"
-                value={savedSearchName}
-                aria-label="Saved search name"
-                onChange={(event) => setSavedSearchName(event.target.value)}
-                placeholder="Applied AI remote"
-              />
-              <div className="discover-card-row">
-                <button
-                  type="button"
-                  className="discover-secondary-button discover-button-sm"
-                  onClick={() => handleSaveSearch()}
-                  disabled={savingSearch}
-                >
-                  {savingSearch ? 'Saving…' : 'Save search'}
-                </button>
-                <button type="button" className="discover-secondary-button discover-button-sm" onClick={saveCurrentAsDefaults}>
-                  Save as defaults
-                </button>
-              </div>
-            </div>
-
-            <p className="discover-defaults-copy">
-              Defaults: {Object.keys(defaultPreferences || {}).length > 0 ? 'saved' : 'not set yet'}
-            </p>
-
-            {savedSearches.length === 0 ? (
-              <p className="discover-muted-copy">No saved searches yet.</p>
-            ) : (
-              <div className="discover-saved-search-list">
-                {savedSearches.map((saved) => (
-                  <div key={saved.id} className="discover-saved-search-card">
-                    <div className="discover-saved-search-name">
-                      <strong>{saved.name}</strong>
-                      {saved.is_default ? <span className="discover-default-badge">Default</span> : null}
-                    </div>
-                    <div className="discover-card-row">
-                      <button
-                        type="button"
-                        className="discover-secondary-button discover-button-sm"
-                        onClick={() => applySavedSearch(saved.id)}
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        className="discover-secondary-button discover-button-sm"
-                        onClick={() => deleteSavedSearch(saved.id)}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
 
           <section className="discover-panel">
             <div className="discover-panel-head">

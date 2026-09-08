@@ -852,17 +852,15 @@
 }
 
 /* --------------------------------------------------------------------------
-   Rail: suggestions, saved searches, analytics
+   Rail: suggestions, analytics
    -------------------------------------------------------------------------- */
 
-.discover-suggestions-list,
-.discover-saved-search-list {
+.discover-suggestions-list {
   display: grid;
   gap: 0.65rem;
 }
 
-.discover-suggestion-card,
-.discover-saved-search-card {
+.discover-suggestion-card {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
@@ -872,8 +870,7 @@
   background: rgba(255, 255, 255, 0.72);
 }
 
-.discover-suggestion-card strong,
-.discover-saved-search-card strong {
+.discover-suggestion-card strong {
   color: var(--d-ink);
   font-size: 0.92rem;
   line-height: 1.4;
@@ -892,45 +889,11 @@
   gap: 0.45rem;
 }
 
-.discover-saved-search-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.45rem;
-  min-width: 0;
-}
-
-.discover-default-badge {
-  padding: 0.18rem 0.5rem;
-  border-radius: 999px;
-  background: var(--d-accent-soft);
-  color: var(--d-accent);
-  font-size: 0.72rem;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.discover-saved-search-create {
-  display: grid;
-  gap: 0.55rem;
-  margin-bottom: 0.9rem;
-}
-
-.discover-saved-search-create .discover-card-row .discover-secondary-button {
-  flex: 1 1 auto;
-}
-
-.discover-muted-copy,
-.discover-defaults-copy {
+.discover-muted-copy {
   margin: 0;
   color: var(--d-muted);
   font-size: 0.85rem;
   line-height: 1.5;
-}
-
-.discover-defaults-copy {
-  margin-bottom: 0.85rem;
 }
 
 .discover-analytics-grid {

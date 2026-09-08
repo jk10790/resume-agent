@@ -65,12 +65,6 @@ class DiscoverDismissRequest(BaseModel):
     comment: Optional[str] = None
 
 
-class DiscoverySavedSearchRequest(BaseModel):
-    name: str
-    criteria: dict = Field(default_factory=dict)
-    is_default: bool = False
-
-
 class DiscoveryPreferencesRequest(BaseModel):
     defaults: dict = Field(default_factory=dict)
 
@@ -105,41 +99,6 @@ async def discover_preferences(request: Request):
 async def save_discover_preferences(payload: DiscoveryPreferencesRequest, request: Request):
     local_user = get_local_user(request)
     return _service().save_preferences(local_user["id"], payload.defaults)
-
-
-@router.get("/saved-searches")
-async def list_saved_discover_searches(request: Request):
-    local_user = get_local_user(request)
-    return {"saved_searches": _service().list_saved_searches(local_user["id"])}
-
-
-@router.post("/saved-searches")
-async def create_saved_discover_search(payload: DiscoverySavedSearchRequest, request: Request):
-    local_user = get_local_user(request)
-    return _service().save_search(
-        local_user["id"],
-        name=payload.name,
-        criteria=payload.criteria,
-        is_default=payload.is_default,
-    )
-
-
-@router.get("/saved-searches/{search_id}")
-async def get_saved_discover_search(search_id: int, request: Request):
-    local_user = get_local_user(request)
-    saved = _service().apply_saved_search(local_user["id"], search_id)
-    if not saved:
-        raise HTTPException(status_code=404, detail="Saved search not found")
-    return saved
-
-
-@router.delete("/saved-searches/{search_id}")
-async def delete_saved_discover_search(search_id: int, request: Request):
-    local_user = get_local_user(request)
-    deleted = _service().delete_saved_search(local_user["id"], search_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Saved search not found")
-    return {"success": True}
 
 
 @router.get("/analytics")

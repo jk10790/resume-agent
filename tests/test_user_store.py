@@ -361,30 +361,19 @@ def test_discovered_role_feedback_and_listing_order():
     assert feedback[0]["reasons"] == ["wrong role family"]
 
 
-def test_discovery_saved_searches_and_preferences_roundtrip():
+def test_discovery_preferences_roundtrip():
     user = user_store.upsert_google_user(
-        google_sub="test-google-sub-discover-saved",
-        email="discover-saved@example.com",
-        name="Discover Saved Search User",
+        google_sub="test-google-sub-discover-prefs",
+        email="discover-prefs@example.com",
+        name="Discover Preferences User",
         picture_url=None,
     )
 
-    saved = user_store.save_discovery_saved_search_for_user(
-        user["id"],
-        name="Remote AI",
-        criteria={"search_intent": "applied ai", "remote_modes": ["remote"]},
-        is_default=True,
-    )
-    listed = user_store.list_discovery_saved_searches_for_user(user["id"])
-    loaded = user_store.get_discovery_saved_search_for_user(user["id"], saved["id"])
     prefs = user_store.save_discovery_user_preferences_for_user(
         user["id"],
         {"avoid_keywords": ["frontend"], "remote_modes": ["remote"]},
     )
 
-    assert saved["is_default"] is True
-    assert listed[0]["name"] == "Remote AI"
-    assert loaded["criteria"]["search_intent"] == "applied ai"
     assert prefs["defaults"]["avoid_keywords"] == ["frontend"]
 
 
