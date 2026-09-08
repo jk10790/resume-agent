@@ -19,13 +19,11 @@ from ..storage.user_store import get_db_connection
 from ..storage.user_store import (
     get_discovery_user_preferences_for_user,
     get_discovered_role_for_user,
-    get_latest_discovery_suggestion_event_for_user,
     link_discovered_role_strategy_brief_for_user,
     list_discovered_role_feedback_for_user,
     list_discovered_roles_for_user,
     mark_discovered_role_opened_in_tailor_for_user,
     record_discovered_role_feedback_for_user,
-    record_discovery_suggestion_event_for_user,
     record_role_sighting,
     save_discovered_role_fit_for_user,
     save_or_merge_discovered_role_for_user,
@@ -1088,70 +1086,6 @@ class DiscoverRolesService:
             }
         finally:
             conn.close()
-
-    def get_suggestions(self, user_id: int) -> list[dict[str, Any]]:
-        analytics = self.get_analytics(user_id)
-        if analytics["feedback_total"] < 15:
-            return []
-
-        current_defaults = self.get_preferences(user_id).get("defaults", {})
-        repeated = analytics.get("repeated_reasons_last_90_days", [])
-        suggestions: list[dict[str, Any]] = []
-        for item in repeated:
-            if item["count"] < 3:
-                continue
-            reason = item["reason"]
-            suggestion = None
-            if reason == "too frontend-heavy" and "frontend" not in (current_defaults.get("avoid_keywords") or []):
-                suggestion = {
-                    "suggestion_key": "avoid_keyword:frontend",
-                    "title": 'You often dismiss frontend-heavy roles. Add "frontend" to Avoid keywords?',
-                    "kind": "avoid_keyword",
-                    "payload": {"keyword": "frontend"},
-                }
-            elif reason == "wrong location or remote" and "remote" not in (current_defaults.get("remote_modes") or []):
-                suggestion = {
-                    "suggestion_key": "default_remote:remote",
-                    "title": 'You often dismiss location mismatches. Set "remote" as a default remote mode?',
-                    "kind": "remote_mode_default",
-                    "payload": {"remote_mode": "remote"},
-                }
-            elif reason == "too managerial" and "manager" not in (current_defaults.get("avoid_keywords") or []):
-                suggestion = {
-                    "suggestion_key": "avoid_keyword:manager",
-                    "title": 'You often dismiss managerial roles. Add "manager" to Avoid keywords?',
-                    "kind": "avoid_keyword",
-                    "payload": {"keyword": "manager"},
-                }
-            if not suggestion:
-                continue
-            latest_event = get_latest_discovery_suggestion_event_for_user(user_id, suggestion["suggestion_key"])
-            if latest_event and latest_event.get("action") in {"accepted", "dismissed"}:
-                continue
-            suggestions.append({**suggestion, "evidence_count": item["count"]})
-        return suggestions
-
-    def act_on_suggestion(self, user_id: int, suggestion_key: str, action: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        payload = payload or {}
-        if action not in {"accepted", "dismissed"}:
-            raise ValueError("Unsupported suggestion action")
-        if action == "accepted":
-            current = self.get_preferences(user_id).get("defaults", {})
-            updated = dict(current)
-            if suggestion_key.startswith("avoid_keyword:"):
-                keyword = payload.get("keyword") or suggestion_key.split(":", 1)[1]
-                updated["avoid_keywords"] = sorted({*(current.get("avoid_keywords") or []), keyword})
-            elif suggestion_key.startswith("default_remote:"):
-                remote_mode = payload.get("remote_mode") or suggestion_key.split(":", 1)[1]
-                updated["remote_modes"] = sorted({*(current.get("remote_modes") or []), remote_mode})
-            self.save_preferences(user_id, updated)
-        event = record_discovery_suggestion_event_for_user(
-            user_id,
-            suggestion_key=suggestion_key,
-            action=action,
-            payload=payload,
-        )
-        return {"event": event, "preferences": self.get_preferences(user_id)}
 
     def shortlist_role(self, user_id: int, role_id: int, comment: str | None = None) -> dict[str, Any]:
         role = update_discovered_role_inbox_state_for_user(user_id, role_id, "shortlisted")

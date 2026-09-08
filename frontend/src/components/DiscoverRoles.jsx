@@ -150,7 +150,6 @@ export default function DiscoverRoles({
   const [loadingInbox, setLoadingInbox] = useState(false)
   const [defaultPreferences, setDefaultPreferences] = useState({})
   const [analytics, setAnalytics] = useState(null)
-  const [suggestions, setSuggestions] = useState([])
   const [error, setError] = useState('')
   const [resultMeta, setResultMeta] = useState(null)
   const [roles, setRoles] = useState([])
@@ -201,20 +200,17 @@ export default function DiscoverRoles({
     let cancelled = false
     const loadDiscoveryMeta = async () => {
       try {
-        const [prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
+        const [prefsRes, analyticsRes] = await Promise.all([
           fetch('/api/discover/preferences', { credentials: 'include' }),
           fetch('/api/discover/analytics', { credentials: 'include' }),
-          fetch('/api/discover/suggestions', { credentials: 'include' }),
         ])
-        const [prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
+        const [prefsPayload, analyticsPayload] = await Promise.all([
           prefsRes.json().catch(() => ({})),
           analyticsRes.json().catch(() => ({})),
-          suggestionsRes.json().catch(() => ({})),
         ])
         if (cancelled) return
         setDefaultPreferences(prefsPayload.defaults || {})
         setAnalytics(analyticsPayload || null)
-        setSuggestions(suggestionsPayload.suggestions || [])
         if (prefsPayload.defaults && Object.keys(prefsPayload.defaults).length > 0) {
           setForm((prev) => ({ ...prev, ...formFromCriteria(prefsPayload.defaults) }))
         }
@@ -356,19 +352,16 @@ export default function DiscoverRoles({
   }
 
   const refreshDiscoveryMeta = async () => {
-    const [prefsRes, analyticsRes, suggestionsRes] = await Promise.all([
+    const [prefsRes, analyticsRes] = await Promise.all([
       fetch('/api/discover/preferences', { credentials: 'include' }),
       fetch('/api/discover/analytics', { credentials: 'include' }),
-      fetch('/api/discover/suggestions', { credentials: 'include' }),
     ])
-    const [prefsPayload, analyticsPayload, suggestionsPayload] = await Promise.all([
+    const [prefsPayload, analyticsPayload] = await Promise.all([
       prefsRes.json().catch(() => ({})),
       analyticsRes.json().catch(() => ({})),
-      suggestionsRes.json().catch(() => ({})),
     ])
     setDefaultPreferences(prefsPayload.defaults || {})
     setAnalytics(analyticsPayload || null)
-    setSuggestions(suggestionsPayload.suggestions || [])
   }
 
   const saveCurrentAsDefaults = async () => {
@@ -384,28 +377,6 @@ export default function DiscoverRoles({
         throw new Error(payload.detail || 'Failed to save defaults')
       }
       setDefaultPreferences(payload.defaults || {})
-      await refreshDiscoveryMeta()
-    } catch (err) {
-      setError(err.message)
-    }
-  }
-
-  const actOnSuggestion = async (suggestion, action) => {
-    try {
-      const response = await fetch(`/api/discover/suggestions/${encodeURIComponent(suggestion.suggestion_key)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ action, payload: suggestion.payload || {} }),
-      })
-      const payload = await response.json().catch(() => ({}))
-      if (!response.ok) {
-        throw new Error(payload.detail || 'Failed to update suggestion')
-      }
-      if (action === 'accepted' && payload.preferences?.defaults) {
-        setDefaultPreferences(payload.preferences.defaults)
-        setForm((prev) => ({ ...prev, ...formFromCriteria(payload.preferences.defaults) }))
-      }
       await refreshDiscoveryMeta()
     } catch (err) {
       setError(err.message)
@@ -1021,43 +992,6 @@ export default function DiscoverRoles({
         </div>
 
         <aside className="discover-rail">
-          {suggestions.length > 0 && (
-            <section className="discover-panel">
-              <div className="discover-panel-head">
-                <div>
-                  <h3 className="discover-panel-title">Preference suggestions</h3>
-                  <p className="discover-panel-subtitle">Patterns picked up from what you shortlist and dismiss.</p>
-                </div>
-              </div>
-              <div className="discover-suggestions-list">
-                {suggestions.map((suggestion) => (
-                  <div key={suggestion.suggestion_key} className="discover-suggestion-card">
-                    <div>
-                      <strong>{suggestion.title}</strong>
-                      <small>Observed {pluralize(suggestion.evidence_count, 'time', 'times')} in the last 90 days.</small>
-                    </div>
-                    <div className="discover-card-row">
-                      <button
-                        type="button"
-                        className="discover-primary-button discover-button-sm"
-                        onClick={() => actOnSuggestion(suggestion, 'accepted')}
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        className="discover-secondary-button discover-button-sm"
-                        onClick={() => actOnSuggestion(suggestion, 'dismissed')}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
           <section className="discover-panel">
             <div className="discover-panel-head">
               <div>

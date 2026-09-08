@@ -69,11 +69,6 @@ class DiscoveryPreferencesRequest(BaseModel):
     defaults: dict = Field(default_factory=dict)
 
 
-class DiscoverySuggestionActionRequest(BaseModel):
-    action: str
-    payload: dict = Field(default_factory=dict)
-
-
 def _service() -> DiscoverRolesService:
     llm_service = None
     if settings.discover_llm_enrichment_provider != "none":
@@ -105,21 +100,6 @@ async def save_discover_preferences(payload: DiscoveryPreferencesRequest, reques
 async def discover_analytics(request: Request):
     local_user = get_local_user(request)
     return _service().get_analytics(local_user["id"])
-
-
-@router.get("/suggestions")
-async def discover_suggestions(request: Request):
-    local_user = get_local_user(request)
-    return {"suggestions": _service().get_suggestions(local_user["id"])}
-
-
-@router.post("/suggestions/{suggestion_key}")
-async def act_on_discover_suggestion(suggestion_key: str, payload: DiscoverySuggestionActionRequest, request: Request):
-    local_user = get_local_user(request)
-    try:
-        return _service().act_on_suggestion(local_user["id"], suggestion_key, payload.action, payload.payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/search")

@@ -852,42 +852,8 @@
 }
 
 /* --------------------------------------------------------------------------
-   Rail: suggestions, analytics
+   Rail: analytics
    -------------------------------------------------------------------------- */
-
-.discover-suggestions-list {
-  display: grid;
-  gap: 0.65rem;
-}
-
-.discover-suggestion-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  padding: 0.85rem 0.9rem;
-  border-radius: var(--d-radius-md);
-  border: 1px solid var(--d-line);
-  background: rgba(255, 255, 255, 0.72);
-}
-
-.discover-suggestion-card strong {
-  color: var(--d-ink);
-  font-size: 0.92rem;
-  line-height: 1.4;
-}
-
-.discover-suggestion-card small {
-  display: block;
-  margin-top: 0.25rem;
-  color: var(--d-muted);
-  font-size: 0.8rem;
-}
-
-.discover-card-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-}
 
 .discover-muted-copy {
   margin: 0;

@@ -303,19 +303,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS discovery_suggestion_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            suggestion_key TEXT NOT NULL,
-            action TEXT NOT NULL,
-            payload_json TEXT NOT NULL DEFAULT '{}',
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        )
-        """
-    )
-    conn.execute(
-        """
         CREATE TABLE IF NOT EXISTS north_star_briefs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -424,7 +411,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_user_posted ON discovered_roles(user_id, posted_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_hash ON discovered_roles(raw_text_hash)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_feedback_user_role ON discovered_role_feedback(user_id, discovered_role_id, created_at DESC)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_discovery_suggestions_user_key ON discovery_suggestion_events(user_id, suggestion_key, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_north_star_briefs_user_version ON north_star_briefs(user_id, version DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_brief_edit_proposals_user_status ON brief_edit_proposals(user_id, status, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_brief_edit_proposals_brief ON brief_edit_proposals(brief_id)")
@@ -1358,62 +1344,6 @@ def save_discovery_user_preferences_for_user(user_id: int, defaults: Dict[str, A
         )
         conn.commit()
         return get_discovery_user_preferences_for_user(user_id)
-    finally:
-        conn.close()
-
-
-def record_discovery_suggestion_event_for_user(
-    user_id: int,
-    *,
-    suggestion_key: str,
-    action: str,
-    payload: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        cursor = conn.execute(
-            """
-            INSERT INTO discovery_suggestion_events (
-                user_id, suggestion_key, action, payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (user_id, suggestion_key, action, json.dumps(payload or {}), now),
-        )
-        conn.commit()
-        return {
-            "id": cursor.lastrowid,
-            "suggestion_key": suggestion_key,
-            "action": action,
-            "payload": payload or {},
-            "created_at": now,
-        }
-    finally:
-        conn.close()
-
-
-def get_latest_discovery_suggestion_event_for_user(user_id: int, suggestion_key: str) -> Optional[Dict[str, Any]]:
-    conn = get_db_connection()
-    try:
-        row = conn.execute(
-            """
-            SELECT id, suggestion_key, action, payload_json, created_at
-            FROM discovery_suggestion_events
-            WHERE user_id = ? AND suggestion_key = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (user_id, suggestion_key),
-        ).fetchone()
-        if not row:
-            return None
-        return {
-            "id": row["id"],
-            "suggestion_key": row["suggestion_key"],
-            "action": row["action"],
-            "payload": _json_loads(row["payload_json"], {}),
-            "created_at": row["created_at"],
-        }
     finally:
         conn.close()
 
