@@ -136,7 +136,6 @@ class Settings(BaseSettings):
     # Discover roles configuration
     discover_enabled: bool = Field(False, validation_alias=AliasChoices('DISCOVER_ENABLED'))
     discover_provider: str = Field("none", validation_alias=AliasChoices('DISCOVER_PROVIDER'))
-    discover_firecrawl_api_key: Optional[str] = Field(None, validation_alias=AliasChoices('DISCOVER_FIRECRAWL_API_KEY'))
     discover_source_config_path: str = Field("config/discovery_sources.yml", validation_alias=AliasChoices('DISCOVER_SOURCE_CONFIG_PATH'))
     discover_ats_feed_ttl_minutes: int = Field(30, validation_alias=AliasChoices('DISCOVER_ATS_FEED_TTL_MINUTES'))
     discover_max_hydration_fetches: int = Field(400, validation_alias=AliasChoices('DISCOVER_MAX_HYDRATION_FETCHES'))
@@ -146,9 +145,6 @@ class Settings(BaseSettings):
     discover_query_cache_hours: int = Field(6, validation_alias=AliasChoices('DISCOVER_QUERY_CACHE_HOURS'))
     discover_posting_recent_ttl_hours: int = Field(12, validation_alias=AliasChoices('DISCOVER_POSTING_RECENT_TTL_HOURS'))
     discover_posting_stale_ttl_hours: int = Field(72, validation_alias=AliasChoices('DISCOVER_POSTING_STALE_TTL_HOURS'))
-    discover_max_query_variants: int = Field(3, validation_alias=AliasChoices('DISCOVER_MAX_QUERY_VARIANTS'))
-    discover_max_results_per_variant: int = Field(15, validation_alias=AliasChoices('DISCOVER_MAX_RESULTS_PER_VARIANT'))
-    discover_max_fetches_per_search: int = Field(20, validation_alias=AliasChoices('DISCOVER_MAX_FETCHES_PER_SEARCH'))
     discover_max_survivors: int = Field(200, validation_alias=AliasChoices('DISCOVER_MAX_SURVIVORS'))
     discover_max_display_results: int = Field(20, validation_alias=AliasChoices('DISCOVER_MAX_DISPLAY_RESULTS'))
     # LLM enrichment budget. Survivors past batch_size * max_calls are still

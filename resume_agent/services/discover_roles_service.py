@@ -34,7 +34,6 @@ from ..storage.user_store import (
 )
 from ..utils.logger import logger
 from .discovery.ats_provider import ATSAPIProvider
-from .discovery.firecrawl_provider import FirecrawlSearchProvider
 from .discovery.freshness import compute_freshness_for_roles
 from .discovery.posting_extractor import (
     ExtractedPosting,
@@ -137,8 +136,6 @@ class DiscoverRolesService:
     def _build_provider(self):
         if not settings.discover_enabled:
             return None
-        if settings.discover_provider == "firecrawl" and settings.discover_firecrawl_api_key:
-            return FirecrawlSearchProvider()
         if settings.discover_provider == "ats_api":
             try:
                 catalog = load_source_catalog()
@@ -218,27 +215,6 @@ class DiscoverRolesService:
 
     def _expiry(self, hours: int) -> str:
         return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
-
-    def _build_query_passes(self, normalized: dict[str, Any]) -> list[tuple[str, str | None]]:
-        passes: list[tuple[str, str | None]] = []
-        search_intent = normalized["search_intent"]
-        role_families = normalized["role_families"][: settings.discover_max_query_variants]
-        must_have = normalized["must_have_keywords"]
-        for family in role_families:
-            variants = ROLE_FAMILY_EXPANSIONS.get(family) or []
-            if variants:
-                passes.append((family, variants[0]))
-        if not passes and search_intent:
-            passes.append((None, None))
-
-        query_passes: list[tuple[str, str | None]] = []
-        for family, variant in passes[: settings.discover_max_query_variants]:
-            query = " ".join(part for part in [search_intent, variant, " ".join(must_have)] if part).strip()
-            if query:
-                query_passes.append((query, variant))
-        if not query_passes and search_intent:
-            query_passes.append((search_intent, None))
-        return query_passes[: settings.discover_max_query_variants]
 
     def _fetch_page(self, url: str) -> Optional[str]:
         cache_key = self._page_cache_key(url)
@@ -794,10 +770,7 @@ class DiscoverRolesService:
             }
 
         try:
-            if getattr(self.provider, "name", None) == "ats_api":
-                structured = self._search_ats_structured(normalized)
-            else:
-                structured = self._search_firecrawl_structured(normalized)
+            structured = self._search_ats_structured(normalized)
         except Exception as exc:
             if stale_cached:
                 warnings.append("Showing previous results because live search failed.")
@@ -909,40 +882,11 @@ class DiscoverRolesService:
             "roles": stored_roles,
         }
 
-    def _search_firecrawl_structured(self, normalized: dict[str, Any]) -> list[dict[str, Any]]:
-        query_passes = self._build_query_passes(normalized)
-        raw_hits: list[dict[str, Any]] = []
-        for query, matched_title_variant in query_passes:
-            hits = self.provider.search(query, settings.discover_max_results_per_variant)
-            for hit in hits[: settings.discover_max_results_per_variant]:
-                raw_hits.append({**hit, "matched_title_variant": matched_title_variant})
-                if len({normalize_url(item["url"]) for item in raw_hits}) >= settings.discover_max_fetches_per_search:
-                    break
-            if len({normalize_url(item["url"]) for item in raw_hits}) >= settings.discover_max_fetches_per_search:
-                break
-
-        seen_urls: set[str] = set()
-        structured: list[dict[str, Any]] = []
-        for hit in raw_hits:
-            normalized_url = normalize_url(hit["url"])
-            if normalized_url in seen_urls:
-                continue
-            seen_urls.add(normalized_url)
-            posting = self._structured_from_hit(hit, hit.get("matched_title_variant"))
-            if not posting:
-                continue
-            posting["archetype"] = self._cheap_archetype(posting["raw_text"], posting.get("matched_title_variant"), posting.get("job_title") or "")
-            structured.append(posting)
-            if len(structured) >= settings.discover_max_fetches_per_search:
-                break
-        return structured
-
     def _search_ats_structured(self, normalized: dict[str, Any]) -> list[dict[str, Any]]:
-        # `discover_max_fetches_per_search` bounds page fetches, which is what the
-        # search-and-scrape provider spends per result. The ATS provider carries
-        # job bodies in the feed itself and bounds its own detail fetches, so
-        # sizing this request by the fetch budget would throttle it to a fraction
-        # of what the catalog returns.
+        # The ATS provider carries job bodies in the feed itself and bounds its
+        # own detail fetches, so this is sized off the survivor budget rather
+        # than a per-search fetch cap -- there is no separate search-and-scrape
+        # request to throttle here.
         stubs = self.provider.fetch_stubs(normalized, settings.discover_max_survivors)
         structured: list[dict[str, Any]] = []
         seen_urls: set[str] = set()

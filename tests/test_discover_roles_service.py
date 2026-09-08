@@ -83,7 +83,6 @@ def test_seniority_affects_ranking():
 
 def test_dismissed_roles_stay_dismissed_on_rediscovery(monkeypatch):
     monkeypatch.setattr(settings, "discover_enabled", True)
-    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
     monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
     user = user_store.upsert_google_user(
         google_sub="discover-rediscovery-user",
@@ -227,7 +226,6 @@ def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
     import hashlib
 
     monkeypatch.setattr(settings, "discover_enabled", True)
-    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
     monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
     user = user_store.upsert_google_user(
         google_sub="discover-sighting-user", email="sighting@example.com", name="Sighting User", picture_url=None,
@@ -258,7 +256,6 @@ def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
 
 def test_search_roles_persists_freshness_evidence_for_the_batch(monkeypatch):
     monkeypatch.setattr(settings, "discover_enabled", True)
-    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
     monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
     user = user_store.upsert_google_user(
         google_sub="discover-freshness-user", email="freshness@example.com", name="Freshness User", picture_url=None,
@@ -282,7 +279,6 @@ def test_a_freshness_failure_never_costs_the_search_its_results(monkeypatch):
     gate on it (plan WP5/Task 2). A raising `compute_freshness_for_roles`
     must degrade to no freshness data, not lose the roles the search found."""
     monkeypatch.setattr(settings, "discover_enabled", True)
-    monkeypatch.setattr(settings, "discover_max_fetches_per_search", 5)
     monkeypatch.setattr(settings, "discover_min_extracted_text_chars", 20)
 
     def _boom(*_args, **_kwargs):
