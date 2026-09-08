@@ -1133,8 +1133,44 @@ def test_company_research_record_persists_a_cited_answer_end_to_end(monkeypatch)
     evidence = user_store_module.list_company_evidence(company_row["id"])
     assert len(evidence) == 1
     assert "H-1B" in evidence[0]["answer"]
+    assert evidence[0]["kind"] == "stated"
     assert evidence[0]["quote"] == "We sponsor H-1B and support transfers."
     assert evidence[0]["stale"] is False
+
+
+def test_company_research_record_round_trips_an_answer_that_starts_with_a_kind_looking_prefix(monkeypatch):
+    # End-to-end version of the adversarial case in test_northstar_schema.py:
+    # an answer whose text legitimately begins with "[stated] " must not be
+    # corrupted (kind swallowed into the text, or vice versa) as it flows
+    # through the full company_research_record tool, not just the storage
+    # function directly.
+    adversarial_answer = "[stated] Levels.fyi lists this as an inferred range, not a posted one."
+    monkeypatch.setattr(
+        mcp_discovery,
+        "accept_completion",
+        lambda token, completion: {
+            "answers": [
+                {
+                    "question": "What's the compensation band?",
+                    "answer": adversarial_answer,
+                    "kind": "inferred",
+                    "source_url": "https://acme.example.com/levels",
+                    "quote": "Estimated based on public data.",
+                    "confidence": 0.6,
+                }
+            ]
+        },
+    )
+
+    result = mcp_discovery.company_research_record("Prefix Research Co", "tok", "{}")
+
+    assert "1 answer(s) recorded" in result
+    company_row = user_store_module.get_company("Prefix Research Co")
+    assert company_row is not None
+    evidence = user_store_module.list_company_evidence(company_row["id"])
+    assert len(evidence) == 1
+    assert evidence[0]["answer"] == adversarial_answer
+    assert evidence[0]["kind"] == "inferred"
 
 
 def test_company_evidence_get_surfaces_the_stale_marker_rather_than_hiding_it(monkeypatch):
@@ -1142,8 +1178,9 @@ def test_company_evidence_get_surfaces_the_stale_marker_rather_than_hiding_it(mo
     user_store_module.record_company_evidence(
         company_row["id"],
         "What's the interview loop like?",
-        "[stated] Four rounds, all technical.",
+        "Four rounds, all technical.",
         "https://oldsignal.example.com/blog/interview-process",
+        kind="stated",
         quote="Our loop is four technical rounds.",
         confidence=0.7,
         captured_at="2025-01-01T00:00:00+00:00",  # well over 180 days before the test clock

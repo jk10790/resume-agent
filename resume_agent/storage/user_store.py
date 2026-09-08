@@ -357,6 +357,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             company_id INTEGER NOT NULL,
             question TEXT NOT NULL,
             answer TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'stated',
             source_url TEXT NOT NULL,
             quote TEXT,
             confidence REAL NOT NULL DEFAULT 0.0,
@@ -365,6 +366,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    company_evidence_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(company_evidence)").fetchall()
+    }
+    if "kind" not in company_evidence_columns:
+        conn.execute("ALTER TABLE company_evidence ADD COLUMN kind TEXT NOT NULL DEFAULT 'stated'")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS role_sightings (
@@ -2078,26 +2084,42 @@ def set_company_polled(name: str, when: Optional[str] = None) -> None:
         conn.close()
 
 
+COMPANY_EVIDENCE_KINDS = {"stated", "inferred", "not_found"}
+
+
 def record_company_evidence(
     company_id: int,
     question: str,
     answer: str,
     source_url: str,
     *,
+    kind: str = "stated",
     quote: Optional[str] = None,
     confidence: float = 0.0,
     captured_at: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Persist one company_evidence row. `answer` stores the answer, nothing more --
+
+    `kind` (stated/inferred/not_found -- company.evidence rule 3's distinction
+    between what the company states and what the session infers) lives in its
+    own column, the same way `triage_quote` got its own column instead of
+    being folded into `triage_reason`: a `kind` value cannot be filtered or
+    counted in SQL while it lives inside prose, and an answer that legitimately
+    begins with e.g. "[stated] " would otherwise round-trip corrupted.
+    """
+    normalized_kind = (kind or "").strip().lower()
+    if normalized_kind not in COMPANY_EVIDENCE_KINDS:
+        raise ValueError(f"Unsupported company_evidence kind: {kind!r}")
     now = captured_at or _utcnow()
     conn = get_db_connection()
     try:
         cursor = conn.execute(
             """
             INSERT INTO company_evidence (
-                company_id, question, answer, source_url, quote, confidence, captured_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                company_id, question, answer, kind, source_url, quote, confidence, captured_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (company_id, question, answer, source_url, quote, float(confidence or 0.0), now),
+            (company_id, question, answer, normalized_kind, source_url, quote, float(confidence or 0.0), now),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM company_evidence WHERE id = ?", (cursor.lastrowid,)).fetchone()

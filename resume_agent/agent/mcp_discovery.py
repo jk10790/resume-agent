@@ -1204,10 +1204,11 @@ def _finalize_ingested_stub(user_id: int, stub: dict, *, sighting_source: str, u
     of this; if a guardrail needs to change, it changes once, here.
 
     `req_id` -- when the caller's stub carries one (schema.org JSON-LD for
-    Tier C, a payload field for Tier B) -- is threaded into BOTH the saved
-    role and its `role_sightings` row, the same way an ATS-swept posting's
-    `req_id` is. Dropping it silently here is exactly the class of bug this
-    function exists to prevent from recurring per-caller.
+    Tier C, a payload field for Tier B) -- is threaded into the `role_sightings`
+    row (`record_role_sighting` below), the same way an ATS-swept posting's
+    `req_id` is. It does NOT go on the saved role itself: `discovered_roles`
+    has no `req_id` column, because a req_id varies per sighting, not per
+    role -- `role_sightings` is its correct and only home.
     """
     if not stub.get("title") or not stub.get("company"):
         return (
@@ -1250,7 +1251,9 @@ def _finalize_ingested_stub(user_id: int, stub: dict, *, sighting_source: str, u
         "raw_text_hash": raw_text_hash,
         "source_quality": stub.get("source_quality") or "session_ingest",
         "compensation": stub.get("compensation"),
-        "req_id": req_id,
+        # req_id belongs to the sighting (role_sightings.req_id below), not the
+        # role: it varies per sighting, and discovered_roles has no req_id column
+        # to receive it -- a key here would be silently discarded.
     }
     saved = save_or_merge_discovered_role_for_user(user_id, payload)
     try:
@@ -1459,25 +1462,11 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
 # ---------------------------------------------------------------------------
 
 _EVIDENCE_KINDS = ("stated", "inferred", "not_found")
-# `company_evidence.answer` has no `kind` column (see the CREATE TABLE in
-# user_store.py, which this file does not own and must not alter) -- the kind
-# `company.evidence` reports per rule 3 ("distinguish what the company states
-# from what you infer") is folded into the stored answer text with this
-# prefix instead, and unfolded again by `_split_evidence_kind` on read. This
-# is a deliberate encoding choice, not a data loss: every character the
-# session wrote is still there, just not in its own column.
-_KIND_PREFIX_RE = re.compile(r"^\[(stated|inferred|not_found)\]\s?(.*)$", re.DOTALL)
-
-
-def _join_evidence_kind(kind: str, answer: str) -> str:
-    return f"[{kind}] {answer}"
-
-
-def _split_evidence_kind(stored_answer: str) -> tuple[str, str]:
-    match = _KIND_PREFIX_RE.match(stored_answer or "")
-    if not match:
-        return "unknown", stored_answer or ""
-    return match.group(1), match.group(2)
+# Validation source for the `kind` a company.evidence completion reports per
+# rule 3 ("distinguish what the company states from what you infer").
+# `company_evidence.kind` is its own column (see the CREATE TABLE in
+# user_store.py) -- `record_company_evidence` takes and validates it directly,
+# so no folding/unfolding happens here.
 
 
 @mcp.tool()
@@ -1564,8 +1553,9 @@ def company_research_record(company: str, token: str, completion: str) -> str:
         record_company_evidence(
             company_id,
             item["question"],
-            _join_evidence_kind(item["kind"], item["answer"]),
+            item["answer"],
             item["source_url"],
+            kind=item["kind"],
             quote=item["quote"],
             confidence=item["confidence"],
         )
@@ -1599,7 +1589,8 @@ def company_evidence_get(company: str) -> str:
 
     lines = [f"{len(rows)} evidence row(s) for {company_row.get('name')}:"]
     for row in rows:
-        kind, answer_text = _split_evidence_kind(row.get("answer") or "")
+        kind = row.get("kind") or "unknown"
+        answer_text = row.get("answer") or ""
         stale_note = " [STALE]" if row.get("stale") else ""
         lines.append(
             f"  [{kind}]{stale_note} {row.get('question')}: {answer_text}\n"

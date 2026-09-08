@@ -379,6 +379,99 @@ def test_list_company_evidence_filters_by_question():
     assert filtered[0]["answer"] == "4 rounds"
 
 
+def test_fresh_db_has_company_evidence_kind_column():
+    conn = user_store.get_db_connection()
+    try:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(company_evidence)").fetchall()}
+    finally:
+        conn.close()
+    assert "kind" in columns
+
+
+def test_migration_adds_kind_column_to_a_pre_existing_company_evidence_table():
+    # Same shape as test_migration_adds_new_columns_to_a_pre_existing_table above,
+    # but for company_evidence's kind column: build an old-shaped table with no
+    # kind column, run the migration guard, and assert it appears without loss.
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE company_evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id INTEGER NOT NULL,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            quote TEXT,
+            confidence REAL NOT NULL DEFAULT 0.0,
+            captured_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO company_evidence (
+            company_id, question, answer, source_url, confidence, captured_at
+        ) VALUES (1, 'Do they sponsor visas?', 'Yes', 'https://example.com/faq', 0.5, '2026-01-01')
+        """
+    )
+    conn.commit()
+
+    before_columns = {row["name"] for row in conn.execute("PRAGMA table_info(company_evidence)").fetchall()}
+    assert "kind" not in before_columns
+
+    user_store._initialize_schema(conn)
+
+    after_columns = {row["name"] for row in conn.execute("PRAGMA table_info(company_evidence)").fetchall()}
+    assert "kind" in after_columns
+
+    row = conn.execute("SELECT * FROM company_evidence WHERE id = 1").fetchone()
+    assert row["answer"] == "Yes"
+    assert row["kind"] == "stated"  # column default, applied retroactively by the ALTER TABLE
+    conn.close()
+
+
+def test_record_company_evidence_rejects_an_unknown_kind():
+    name = _uniq("BadKindCo")
+    company = user_store.upsert_company(name)
+
+    with pytest.raises(ValueError):
+        user_store.record_company_evidence(
+            company["id"],
+            question="Do they sponsor visas?",
+            answer="Yes",
+            source_url="https://badkindco.example/faq",
+            kind="maybe",
+        )
+
+
+def test_record_company_evidence_round_trips_an_answer_that_legitimately_starts_with_a_kind_looking_prefix():
+    # The exact case the old "[kind] answer" text-prefix encoding would have
+    # corrupted: an answer that itself legitimately begins with "[stated] ".
+    # `kind` now lives in its own column, so the answer text must come back
+    # byte-identical, and `kind` must come back as what was actually passed
+    # (here "inferred", deliberately mismatched from the leading text, to
+    # prove the two no longer interact at all).
+    name = _uniq("PrefixCo")
+    company = user_store.upsert_company(name)
+
+    adversarial_answer = "[stated] We infer this from job posting patterns, not a direct statement."
+    user_store.record_company_evidence(
+        company["id"],
+        question="Do they sponsor visas?",
+        answer=adversarial_answer,
+        source_url="https://prefixco.example/careers",
+        kind="inferred",
+        quote="some quote",
+        confidence=0.4,
+    )
+
+    rows = user_store.list_company_evidence(company["id"])
+    assert len(rows) == 1
+    assert rows[0]["answer"] == adversarial_answer
+    assert rows[0]["kind"] == "inferred"
+
+
 # ---------------------------------------------------------------------------
 # Role sightings (WP5)
 # ---------------------------------------------------------------------------
