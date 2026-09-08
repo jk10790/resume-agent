@@ -102,6 +102,14 @@ catalog fragment to merge by hand. `scripts/build_sponsors.py` fills
 because LCA volume shows an employer files H-1Bs while PERM volume shows it
 moves people toward a green card.
 
+Both harvest scripts now resolve boards through
+`resume_agent/services/discovery/company_resolver.py` (`probe_board` /
+`resolve_company`) rather than their own logic (WP4, commit `d410761`), and
+the catalog they write into is a `companies` table rather than only the YAML
+file — `make export-catalog` writes it back out for a reviewable diff. The
+`company_add` MCP tool is the live, per-name equivalent of running
+`resolve_company_boards.py` by hand; see `docs/northstar_discovery.md`.
+
 ## Not Ported
 
 Recruitee has an adapter shape in the public docs but no board in the catalog
@@ -109,30 +117,46 @@ resolved during testing, so it was left out rather than shipped unverified.
 
 ## Driving Discovery From a Claude Session
 
+> **UPDATE (2026-09-08).** This section described the state before the north
+> star agentic rearchitecture (`docs/northstar_agentic_discovery.md`,
+> `docs/northstar_implementation_plan.md`). The server is still
+> `resume_agent/agent/mcp_discovery.py`, still stdio, still projects the same
+> underlying service — but it registers under a different name, carries 27
+> tools instead of 7, and most judgement (fit, triage) now runs as a two-phase
+> exchange answered by the session's own model rather than a single call into
+> this backend. See `docs/northstar_discovery.md` for the current tool
+> surface, the two-phase protocol, and what does and does not run keyless.
+> What follows below is updated in place rather than marked historical, since
+> the underlying claims (division of labour, summaries-not-corpora, inbox
+> state in SQLite) are still accurate.
+
 `resume_agent/agent/mcp_discovery.py` is a stdio MCP server exposing the same
 service the web UI uses. Register it with:
 
 ```
-claude mcp add resume-discovery -- /abs/path/to/.venv/bin/python -m resume_agent.agent.mcp_discovery
+claude mcp add northstar-jobs -- /abs/path/to/.venv/bin/python -m resume_agent.agent.mcp_discovery
 ```
 
 It resolves the local user from `RESUME_AGENT_USER_EMAIL`, or automatically when
 the database holds exactly one signed-in user. It refuses to guess between
 several, because acting for the wrong user writes to someone else's inbox.
 
-The division of labour is the point. Fetching and filtering ~4,600 postings
-across the catalog costs no tokens and no API spend, and rule-based filters beat
-a model at this: `\bITAR\b` either matches or it does not. What is left — is
-this role worth applying to, given this background — is what the model is for.
+The division of labour is the point. Fetching and filtering thousands of
+postings across the catalog (303 tracked companies as of this note) costs no
+tokens and no API spend, and rule-based filters beat a model at this:
+`\bITAR\b` either matches or it does not. What is left — is this role worth
+applying to, given this background — is what the model is for.
 
-So the tools return compact summaries. `discover_list` gives one line per role
-plus its id; only `discover_role` returns a full job description, and only for a
-role that was asked for by id. Reading a whole feed into a conversation would
-cost real money per run and filter worse.
+So the tools return compact summaries, capped and paginated rather than
+truncated. `discover_list` gives one line per role plus its id; only
+`discover_role` returns a full job description, and only for a role that was
+asked for by id. Reading a whole feed into a conversation would cost real
+money per run and filter worse.
 
-Inbox state (shortlisted, dismissed, opened in Tailor) lives in SQLite, so
-decisions made in a session persist and are visible in the web UI, and a later
-session does not re-triage the same roles.
+Inbox state (shortlisted, dismissed, opened in Tailor, plus the newer
+triage/fit verdicts and freshness evidence) lives in SQLite, so decisions made
+in a session persist and are visible in the web UI, and a later session does
+not re-triage the same roles.
 
 Note that `mcp_discovery` is separate from `mcp_skills.py`, which is an
 in-process server for the Claude Agent SDK rather than a stdio server a Claude

@@ -16,6 +16,8 @@ An AI-powered resume tailoring and job application assistant that helps you:
 - **Application tracking** – SQLite-backed application tracker
 - **Change logging** – Markdown diffs of resume changes
 - **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude)
+- **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/northstar_discovery.md](docs/northstar_discovery.md))
+- **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/northstar_discovery.md](docs/northstar_discovery.md))
 - **Skills** – File-backed prompts in `skills/` ([docs/SKILLS.md](docs/SKILLS.md))
 - **Path B (optional)** – Conversational agent ([docs/AGENT.md](docs/AGENT.md))
 - **Prompt learning** – Improve prompts from user feedback (see [Prompt learning](#prompt-learning) below)
@@ -155,6 +157,12 @@ python main.py search "company name"
 - `SESSION_SECRET_KEY`  
 - Legacy: `GOOGLE_FOLDER_ID`, `RESUME_DOC_ID`
 
+**Discover roles** (optional)
+- `DISCOVER_ENABLED` – `true`/`false` (default `false`)
+- `DISCOVER_PROVIDER` – `ats_api` for the curated public-ATS catalog (default `none`)
+- `RESUME_AGENT_USER_EMAIL` – disambiguates the local user for the `northstar-jobs` MCP server when more than one is signed in
+- See [docs/northstar_discovery.md](docs/northstar_discovery.md) for the full tool surface and how to register the MCP server
+
 **Chrome extension**  
 - To use the [Chrome extension](chrome_extension/README.md) (evaluate fit from any job page), add your extension origin to CORS:  
   `API_CORS_ORIGINS=http://localhost:3000,chrome-extension://YOUR_EXTENSION_ID`  
@@ -201,13 +209,14 @@ resume-agent/
 │   └── routers/            # health, auth, applications, google_drive
 ├── resume_agent/
 │   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, review, etc.
-│   ├── agent/              # Path B: MCP skills server (optional)
+│   ├── agent/              # mcp_discovery.py (northstar-jobs MCP server); Path B: mcp_skills.py (optional)
 │   ├── skills/             # Loader for file-backed prompts
-│   ├── services/            # LLM, workflow
+│   ├── services/            # LLM, workflow, discovery (resume_agent/services/discovery/)
 │   ├── prompts/            # Templates (thin wrapper over skills), intensity
+│   ├── pipelines/          # Fit/tailor/publish pipelines, session-suspend/resume (resumable.py)
 │   ├── storage/, tracking/, utils/, config.py
 ├── skills/                 # Manifest + SKILL.md per skill
-├── docs/                   # BOOTSTRAP.md, use_case.md, SKILLS.md, AGENT.md
+├── docs/                   # BOOTSTRAP.md, use_case.md, SKILLS.md, AGENT.md, northstar_discovery.md
 ├── frontend/                # React (Vite) UI
 ├── tests/
 ├── main.py                 # CLI entry

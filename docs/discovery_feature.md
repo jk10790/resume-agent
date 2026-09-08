@@ -1,6 +1,31 @@
 
 # Discover Roles — Implementation Spec And Rollout Notes
 
+> **STATUS (2026-09-08): partially historical.** The north star agentic
+> rearchitecture (`docs/northstar_agentic_discovery.md`,
+> `docs/northstar_implementation_plan.md`) superseded the discovery half of
+> this spec — the closed-form search, saved searches, and rule-based
+> suggestion scaffolding described below. What replaced each piece, and the
+> commit that did it, is marked inline where that section appears. **This
+> document is kept, not deleted, because the sections it superseded record
+> *why* several rules exist** — most importantly the "suggestions only after
+> repeated structured signal" rule in the V1.1 section below, which the north
+> star brief's three-dismissal-threshold inherits verbatim
+> (`brief_service.PROPOSAL_DISMISSAL_THRESHOLD = 3`). Read
+> `docs/northstar_discovery.md` for how the system actually works today; treat
+> everything below as archived rationale unless a marker says otherwise.
+>
+> The tailoring half of this repo (everything from "Open in Tailor" onward —
+> strategy briefs, the tailor pipeline, publishing) was untouched by the
+> rearchitecture and this document's description of that boundary
+> ("Discovery only feeds that workflow") still holds.
+>
+> Some of the superseded UI and storage described here (the multi-field
+> search form, `discovery_saved_searches`, `discovery_suggestion_events`) is
+> still present in the codebase as of this note — its removal is WP9 of the
+> implementation plan and is in progress in a separate change. Do not treat
+> its continued presence as evidence the supersession below is wrong.
+
 ## Implementation Status
 
 - Implemented in this repo:
@@ -10,10 +35,20 @@
   - shortlist, dismiss, restore, and open-in-tailor flows
   - strategy-brief linkage for discovery-origin tailoring
   - stale-cache fallback and structured posting cache reuse
-  - saved searches
+  - saved searches — **HISTORICAL.** Superseded by the versioned North Star
+    Brief (`resume_agent/services/brief_service.py`, WP3, commit `ac33104`):
+    a brief is an editable, auditable criteria document rather than a
+    reusable search payload. Removal is WP9; not yet removed as of this note.
   - explicit discovery default preferences
   - discovery analytics endpoints and UI
-  - rule-based suggestion scaffolding that updates defaults only after explicit acceptance
+  - rule-based suggestion scaffolding that updates defaults only after
+    explicit acceptance — **HISTORICAL.** Superseded by
+    `brief_edit_proposals` (WP3, commit `ac33104`): a dismissal pattern now
+    produces a proposed brief diff with quoted evidence, reviewed through
+    `brief_propose_edit` / `brief_adopt_proposal` / `brief_accept` rather than
+    updating a hidden default. The threshold this scaffolding used — see "V1.1
+    activation threshold" below — is the same threshold WP3 kept. Removal is
+    WP9; not yet removed as of this note.
 - Explicitly not implemented yet:
   - learned ranking
   - automatic query rewriting from inferred preferences
@@ -33,6 +68,17 @@
   - users explicitly opt in to personalization
 
 ## What Was Added Beyond The Original V1 Spec
+
+> **HISTORICAL — superseded by WP3 (the North Star Brief, commit `ac33104`).**
+> The two mechanisms below (saved searches, suggestion-driven default updates)
+> were the pre-rearchitecture answer to "let criteria persist and improve
+> without hidden personalization." The brief replaces both: it is itself the
+> persistent, editable criteria document (no separate "saved search" object
+> needed), and `brief_edit_proposals` replaces "suggestion acceptance updates
+> defaults" with "a proposal becomes a new brief version only once the user
+> reads it and calls `brief_accept`." Kept below because the *reasoning* —
+> why acceptance must be explicit, why a suggestion needs repeated signal
+> first — still governs the brief path today.
 
 - Saved searches:
   - users can save and reapply search criteria
@@ -100,6 +146,17 @@
   - Add 🔎 Discover as the first tab, before Tailor Resume.
 
   ### Discover search form
+
+  > **HISTORICAL — superseded by the North Star Brief + `plan_search`
+  > (WP2/WP3).** The 8-field dropdown form below is the "form-filled
+  > criteria" the design doc (`docs/northstar_agentic_discovery.md` §1) names
+  > as the thing that cannot express real criteria. Criteria now live in a
+  > prose/YAML brief (`brief_get`/`brief_author`/`brief_accept`) that compiles
+  > to search filters, and `plan_search` proposes what a search would do
+  > before it runs so the user can correct it in one sentence. This form is a
+  > WP9 removal target (`frontend/src/components/DiscoverRoles.jsx`), in
+  > progress in a separate change as of this note — the results list, detail
+  > modal, shortlist/dismiss and analytics view are kept.
 
   - Render a hero section with:
       - title: Discover Roles
@@ -339,6 +396,15 @@
       4. job_title ascending
 
   ## Storage schema
+
+  > **UPDATE — `discovered_roles` gained five columns since this table was
+  > designed**, added through the same `PRAGMA table_info` migration guard
+  > this file already used: `triage_verdict`, `triage_reason`, `triage_quote`,
+  > `brief_version`, `freshness_json` (WP5/WP6, commits `a16af2a` and
+  > `b1028fd`). Existing rows migrate without loss. The two tables below,
+  > `discovery_saved_searches` and `discovery_suggestion_events`, are WP9
+  > removal targets superseded by `north_star_briefs` / `brief_edit_proposals`
+  > — see `docs/northstar_discovery.md`; not yet removed as of this note.
 
   ### Add to resume_agent/storage/user_store.py
 
@@ -642,7 +708,31 @@
   - If provider unavailable:
       - /api/discover/search returns HTTP 503 with detail Discover search is not configured on this instance.
 
+  > **UPDATE — the `SearchProvider` seam this section defines is no longer
+  > unused.** `resume_agent/services/discovery/session_search_provider.py`
+  > (WP4, commit `d410761`) is a second implementation, for the case where the
+  > *session* (not this backend) does the searching and hands URLs to
+  > `ingest_posting`/`company_add` — see `docs/northstar_discovery.md`. It
+  > stays unset by default; nothing here calls it automatically.
+  > `FirecrawlSearchProvider` itself is a WP9 removal candidate (verify
+  > `DISCOVER_PROVIDER=firecrawl` is unreachable before deleting — not yet
+  > removed as of this note), superseded by the session-driven Tier C path.
+
   ## Future evolution and activation thresholds
+
+  > **HISTORICAL — this is the rationale WP3 inherited, preserved intact.**
+  > The V1.1 threshold below ("at least 3 repeated events for the same
+  > structured reason") is not a coincidence with
+  > `brief_service.PROPOSAL_DISMISSAL_THRESHOLD = 3`
+  > (`resume_agent/services/brief_service.py`) — WP3 explicitly matched it
+  > ("matching the existing 'suggestions only after repeated structured
+  > signal' rule in `docs/discovery_feature.md`", commit `ac33104`'s message).
+  > The mechanism named here (suggestion banners, saved defaults) is gone; the
+  > *reason* it required repeated signal before ever proposing a change is
+  > exactly why `brief_propose_edit`/the automatic dismissal-pattern path
+  > still requires three or more dismissals citing the same reason today. Do
+  > not read the V2 activation thresholds below as current product plans —
+  > they predate the brief and were never carried forward as stated.
 
   - V1.0
       - persistent inbox
@@ -677,6 +767,9 @@
       - comments become analysis input no earlier than V2
 
 ## Proceeding To Next Phases
+
+> **HISTORICAL.** Written against the suggestion-banner mechanism above,
+> which the brief superseded. Not a current roadmap.
 
 - Proceed from V1.0 to V1.1 broadly when:
   - users are consistently producing structured feedback
