@@ -10,7 +10,14 @@ The ATS-first discovery path keeps the existing Discover inbox, ranking, feedbac
 
 ## How `ats_api` Differs From `firecrawl`
 
-- `firecrawl` starts with query search results and extracts structure from fetched pages.
+> **UPDATE (2026-09-08).** The `firecrawl` provider described below was
+> removed in commit `035cae0` (WP9), superseded by `ats_api` plus the
+> session-driven Tier C path (`docs/northstar_discovery.md`). `DISCOVER_PROVIDER=firecrawl`
+> is no longer a valid option, and `resume_agent/services/discovery/firecrawl_provider.py`
+> no longer exists. Kept below as the rationale for why `ats_api` was built
+> the way it was.
+
+- `firecrawl` started with query search results and extracted structure from fetched pages.
 - `ats_api` starts with a checked-in source catalog and direct Greenhouse, Ashby, or Lever feeds.
 - `ats_api` keeps detail-page fetches only for the top surviving stubs after rule-based prefiltering.
 
@@ -121,7 +128,7 @@ resolved during testing, so it was left out rather than shipped unverified.
 > star agentic rearchitecture (`docs/northstar_agentic_discovery.md`,
 > `docs/northstar_implementation_plan.md`). The server is still
 > `resume_agent/agent/mcp_discovery.py`, still stdio, still projects the same
-> underlying service — but it registers under a different name, carries 27
+> underlying service — but it registers under a different name, carries 30
 > tools instead of 7, and most judgement (fit, triage) now runs as a two-phase
 > exchange answered by the session's own model rather than a single call into
 > this backend. See `docs/northstar_discovery.md` for the current tool

@@ -20,11 +20,13 @@
 > rearchitecture and this document's description of that boundary
 > ("Discovery only feeds that workflow") still holds.
 >
-> Some of the superseded UI and storage described here (the multi-field
-> search form, `discovery_saved_searches`, `discovery_suggestion_events`) is
-> still present in the codebase as of this note — its removal is WP9 of the
-> implementation plan and is in progress in a separate change. Do not treat
-> its continued presence as evidence the supersession below is wrong.
+> The superseded UI and storage described here (the multi-field search form,
+> `discovery_saved_searches`, `discovery_suggestion_events`) have since been
+> removed — WP9 of the implementation plan, commits `7315965` (saved
+> searches), `030f800` (suggestion scaffolding), `035cae0` (the firecrawl
+> provider), `1f59dd6` (the search form in `DiscoverRoles.jsx`), and `086a598`
+> (a leftover firecrawl reference in a docstring). None of it is reachable in
+> the running code any more.
 
 ## Implementation Status
 
@@ -38,7 +40,7 @@
   - saved searches — **HISTORICAL.** Superseded by the versioned North Star
     Brief (`resume_agent/services/brief_service.py`, WP3, commit `ac33104`):
     a brief is an editable, auditable criteria document rather than a
-    reusable search payload. Removal is WP9; not yet removed as of this note.
+    reusable search payload. Removed in commit `7315965`.
   - explicit discovery default preferences
   - discovery analytics endpoints and UI
   - rule-based suggestion scaffolding that updates defaults only after
@@ -47,8 +49,8 @@
     produces a proposed brief diff with quoted evidence, reviewed through
     `brief_propose_edit` / `brief_adopt_proposal` / `brief_accept` rather than
     updating a hidden default. The threshold this scaffolding used — see "V1.1
-    activation threshold" below — is the same threshold WP3 kept. Removal is
-    WP9; not yet removed as of this note.
+    activation threshold" below — is the same threshold WP3 kept. Removed in
+    commit `030f800`.
 - Explicitly not implemented yet:
   - learned ranking
   - automatic query rewriting from inferred preferences
@@ -153,10 +155,10 @@
   > as the thing that cannot express real criteria. Criteria now live in a
   > prose/YAML brief (`brief_get`/`brief_author`/`brief_accept`) that compiles
   > to search filters, and `plan_search` proposes what a search would do
-  > before it runs so the user can correct it in one sentence. This form is a
-  > WP9 removal target (`frontend/src/components/DiscoverRoles.jsx`), in
-  > progress in a separate change as of this note — the results list, detail
-  > modal, shortlist/dismiss and analytics view are kept.
+  > before it runs so the user can correct it in one sentence. This form was
+  > removed from `frontend/src/components/DiscoverRoles.jsx` in commit
+  > `1f59dd6` — the results list, detail modal, shortlist/dismiss and
+  > analytics view are kept.
 
   - Render a hero section with:
       - title: Discover Roles
@@ -402,9 +404,14 @@
   > this file already used: `triage_verdict`, `triage_reason`, `triage_quote`,
   > `brief_version`, `freshness_json` (WP5/WP6, commits `a16af2a` and
   > `b1028fd`). Existing rows migrate without loss. The two tables below,
-  > `discovery_saved_searches` and `discovery_suggestion_events`, are WP9
-  > removal targets superseded by `north_star_briefs` / `brief_edit_proposals`
-  > — see `docs/northstar_discovery.md`; not yet removed as of this note.
+  > `discovery_saved_searches` and `discovery_suggestion_events`, were
+  > superseded by `north_star_briefs` / `brief_edit_proposals` — see
+  > `docs/northstar_discovery.md` — and removed from
+  > `resume_agent/storage/user_store.py` in commits `7315965`
+  > (`discovery_saved_searches`) and `030f800` (`discovery_suggestion_events`).
+  > Neither table nor any reference to it remains in the source (confirmed by
+  > searching the tree; only stale `.pyc` cache files still mention the
+  > names).
 
   ### Add to resume_agent/storage/user_store.py
 
@@ -714,9 +721,13 @@
   > *session* (not this backend) does the searching and hands URLs to
   > `ingest_posting`/`company_add` — see `docs/northstar_discovery.md`. It
   > stays unset by default; nothing here calls it automatically.
-  > `FirecrawlSearchProvider` itself is a WP9 removal candidate (verify
-  > `DISCOVER_PROVIDER=firecrawl` is unreachable before deleting — not yet
-  > removed as of this note), superseded by the session-driven Tier C path.
+  > `FirecrawlSearchProvider` itself — superseded by the session-driven Tier C
+  > path — was removed in commit `035cae0`, along with
+  > `resume_agent/services/discovery/firecrawl_provider.py` and the
+  > `DISCOVER_PROVIDER=firecrawl` option; commit `086a598` then dropped a
+  > leftover reference to it from `SessionSearchProvider`'s own docstring. No
+  > file under `resume_agent/` mentions `firecrawl` any more (confirmed by
+  > searching the tree; only stale `.pyc` cache files still do).
 
   ## Future evolution and activation thresholds
 
@@ -782,6 +793,12 @@
   - ranking changes can be explained in product copy and debug output
 
 ## Current Verification Notes
+
+> **HISTORICAL.** Written against the original V1 rollout, before the north
+> star rearchitecture. Firecrawl, saved searches, and suggestion acceptance
+> are all gone (WP9, see the status banner at the top of this document); this
+> checklist is kept for its original context only, not as an outstanding
+> to-do.
 
 - Completed:
   - backend modules compile

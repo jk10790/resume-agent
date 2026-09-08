@@ -2,8 +2,11 @@
 
 **Status: current, as of 2026-09-08.** This describes the system after the
 agentic rearchitecture landed (`docs/northstar_implementation_plan.md`,
-17 commits, `26cf6c6..HEAD` on `feat/northstar-agentic`; 549 tests passing).
-For the reasoning behind these decisions, read
+25 commits, `26cf6c6..HEAD` on `feat/northstar-agentic`; 563 passed, 56
+skipped, 0 failed). The last two of those commits (`a6c71d0`, `e33a2cb`)
+closed every gap the previous version of this document listed in §7 — see
+that section for what is now actually true instead. For the reasoning
+behind these decisions, read
 `docs/northstar_agentic_discovery.md` — this document only covers what was
 actually built, verified against the source rather than the plan. Where the
 plan and the built system disagree, this document follows the code and says
@@ -44,17 +47,24 @@ each one actually is in the source tree today.
   a dismissal pattern can never silently become a criteria change.
 - `discover.triage`, `brief.compile`, `brief.propose_diff`, `company.evidence`,
   `search.plan` — the five task files in `resume_agent/prompts/library/`
-  (commit `9c460db`). Four of the five are genuinely rendered and invoked
+  (commit `9c460db`). **All five are now genuinely rendered and invoked**
   (`brief.compile`/`brief.propose_diff` from `brief_service.py`,
   `discover.triage`/`fit.evaluate` from `discover_roles_service.py`,
-  `company.evidence` from `web_research`). **`search.plan` is not** — no
-  `run_task`/`prepare_task` call anywhere in the tree renders it. The
-  `plan_search` tool builds its plan mechanically in Python
-  (`_build_plan_text`: company counts, brief-derived filters, the review-set
-  cap) and its own docstring explicitly tells the session to go read
-  `search.plan.md`'s RULES directly and improve on the mechanical estimate
-  itself, rather than the server rendering that prompt for it. Documentation
-  for the session, not a wired task.
+  `company.evidence` from `web_research`, `search.plan` from `plan_search`).
+  `search.plan` was the exception until commit `a6c71d0`: `plan_search` used
+  to build its plan mechanically in Python and tell the session, in a
+  comment, to separately go read `search.plan.md`'s RULES itself. It now
+  calls `get_llm_service().prepare_task("search.plan", ...)` directly — the
+  same two-phase pattern `fit_prepare`/`triage_prepare` use — so the RULES
+  file (estimate cost honestly, make skips as visible as includes, never
+  propose more than 40 roles, ask at most one clarifying question) actually
+  governs the plan the session produces, rather than being separate reading
+  material next to a plan Python already built. One consequence: `plan_search`
+  no longer calls `ctx.elicit` for approval — there is no finished plan left
+  to elicit approval on at the point the tool returns, since the plan now
+  only exists after the session answers the rendered prompt. Approval happens
+  in the ordinary conversation turn instead, like every other `*_prepare`
+  tool in this file.
 - The `plan_search` MCP tool (below) is the live instance of "steering": it
   proposes sources, filters and an estimated yield *before* anything is
   fetched, so a sentence from the user can redirect it.
@@ -70,19 +80,25 @@ each one actually is in the source tree today.
   the YAML listed Wayve twice under different casing; commit `e40423f`
   dropped the duplicate rather than let case-insensitive `upsert_company`
   silently collapse it on every seed). Free, deterministic, zero tokens.
-- **Tier B — first-party job APIs (Indeed, Dice MCP).** Designed to be
-  consumed by the *session*, not this server: the session would call those
-  MCPs' own `search_jobs` directly, and
+- **Tier B — first-party job APIs (Indeed, Dice MCP).** Session-driven, same
+  as Tier C: the session calls those MCPs' own `search_jobs` directly, then
+  hands the raw result dicts to the `ingest_jobs(source, jobs)` MCP tool
+  (commit `a6c71d0`), which is now Tier B's live entry point — it was missing
+  entirely before that commit. `ingest_jobs` selects
   `resume_agent/services/discovery/job_api_provider.py`'s
-  `normalize_indeed_job` / `normalize_dice_job` reshape one payload into the
-  same stub shape `ats_provider.normalize_stub` produces, so the identical
-  guardrails would run regardless of tier. **Both normalizers exist and are
-  unit-tested (`tests/test_job_api_provider.py`), but no MCP tool on this
-  server actually calls either one** — verified by searching the tree; only a
-  comment in `ats_provider.py` references them by name. `ingest_posting(url)`
-  is a plain Tier C fetch of a URL, not a Tier B payload acceptor, and it
-  refuses `indeed.com` outright (§7). Tier B is implemented at the normalizer
-  layer and has no live entry point on the MCP server as shipped.
+  `normalize_indeed_job` / `normalize_dice_job` by `source`, reshapes each
+  payload into the same stub shape `ats_provider.normalize_stub` produces,
+  and runs every job through the identical guardrail-and-persistence path
+  `ingest_posting` uses (`_finalize_ingested_stub`), so a Tier B posting can
+  never skip a check a Tier A posting would have faced. What genuinely
+  remains unconfirmed: neither the Indeed MCP's nor the Dice MCP's exact
+  response schema was ever inspected from a live call in this environment,
+  so both normalizers try several plausible key names per field rather than
+  one confirmed shape — `ingest_jobs`'s own docstring says so explicitly
+  (§7). `ingest_posting(url)` remains a plain Tier C fetch of a URL and
+  still refuses `indeed.com` outright, since scraping Indeed's HTML would be
+  exactly the credentialed-scraping pattern this project rules out when the
+  same source is already reachable as a Tier B API.
 - **Tier C — open web research.** The server has no web search
   (`WebSearch` is not something an MCP server it hosts can call). Two tools
   carry the division of labour: `company_add(name_or_url)` resolves a company
@@ -94,12 +110,22 @@ each one actually is in the source tree today.
   outright (Indeed is already covered as a Tier B *API*, so scraping its HTML
   too would be exactly the credentialed-scraping pattern this project rules
   out). Both paths run the same title/body guardrails a catalog posting
-  would face.
+  would face, and both now thread the extracted `req_id` into
+  `role_sightings` (§5, §7) — that wiring was the last of the four gaps
+  commit `a6c71d0` closed.
 - **Tier D — company evidence.** `web_research(question, budget, urls)`
   renders the `company.evidence` prompt over pages the session fetched for
-  it, with a source URL and quote required per claim. **Read §7 before
-  assuming this is cached** — it is not, despite a `company_evidence` table
-  existing in storage.
+  it, with a source URL and quote required per claim. As of commit `a6c71d0`
+  (and `e33a2cb` for the storage shape), the answer is no longer thrown
+  away: `company_research_record(company, token, completion)` is the write
+  half — it persists each answer as a `company_evidence` row, refusing the
+  *entire* completion if any answer is missing a `source_url` or a `quote`
+  — and `company_evidence_get(company)` reads it back, flagging any row
+  older than 180 days as stale rather than dropping it. One thing this does
+  *not* do: `web_research` itself never consults `company_evidence` before
+  preparing a fresh question — there is no automatic cache hit. A session
+  gets persisted, cross-session memory only if it deliberately calls
+  `company_evidence_get` first and decides not to re-research.
 
 Every tier normalizes into the same stub shape, so `passes_title_gate`,
 `blocking_body_matches` and the rest of the ATS-era guardrails
@@ -189,26 +215,35 @@ commit `487cd6e`) is now re-raised ahead of that handling.
 
 ---
 
-## 3. The MCP tool surface — 27 tools on `northstar-jobs`
+## 3. The MCP tool surface — 30 tools on `northstar-jobs`
 
 `resume_agent/agent/mcp_discovery.py`. Same module path as before the
-rearchitecture (so existing `claude mcp add` registrations survive), 27
-`@mcp.tool()`-decorated functions as of this note (up from 7). The server's
-own docstring states the law every tool obeys: **the deterministic engine
-does retrieval and filtering for no tokens and no API cost; the model spends
-context only on the judgement left over.** `discover_role` is the only tool
-that can return a whole posting; everything else returns compact summaries,
-capped at roughly `tool_rendering.TOKEN_CAP` tokens and paginated — cut at a
-clean boundary with an explicit "N more, call again with X" note — never
-silently truncated.
+rearchitecture (so existing `claude mcp add` registrations survive), 30
+`@mcp.tool()`-decorated functions as of this note (up from 7 pre-rearchitecture,
+27 at the previous revision of this document) — verified directly against the
+running server, not assumed:
+`.venv/bin/python -c "import asyncio; from resume_agent.agent import mcp_discovery as m; print(len(asyncio.run(m.mcp.list_tools())))"`.
+The server's own docstring states the law every tool obeys: **the
+deterministic engine does retrieval and filtering for no tokens and no API
+cost; the model spends context only on the judgement left over.**
+`discover_role` is the only tool that can return a whole posting; everything
+else returns compact summaries, capped at roughly `tool_rendering.TOKEN_CAP`
+tokens and paginated — cut at a clean boundary with an explicit "N more, call
+again with X" note — never silently truncated.
 
 Grouped under the same four headings the design doc's §8 uses (steering /
 universe / inbox and judgment / handoff), adapted to what actually shipped —
 the tool names and the exact assignment of a few tools differ from §8's
-proposal: `discover_web_research` became `web_research`; `company_research`
-and `sweep_status` were folded into `web_research` and `discover_status`
-respectively (placed under Steering below, since it reports brief state
-rather than only catalog size); `resume_sync` was never built:
+proposal: `discover_web_research` became `web_research`; `sweep_status` was
+folded into `discover_status` (placed under Steering below, since it reports
+brief state rather than only catalog size); `resume_sync` was never built.
+`company_research` maps onto two tools rather than one: `web_research` (above)
+already *is* the plan's `company_research_prepare` — its own docstring says
+so — and `company_research_record` (commit `a6c71d0`) is the write half that
+did not exist until this revision, persisting the answer as `company_evidence`
+rather than discarding it. `ingest_jobs` (Tier B's entry point) and
+`company_evidence_get` (reading persisted evidence back) are also new since
+the previous revision of this document, both from the same commit:
 
 ### Steering
 | Tool | When to prefer it over a neighbour |
@@ -228,7 +263,10 @@ rather than only catalog size); `resume_sync` was never built:
 | `discover_search(...)` | Tier A only (the tracked catalog) — does not touch Indeed, Dice, or the open web. Prefer `plan_search` first when the brief hasn't been read this session; call this directly for a narrow one-off or a repeat search. |
 | `company_add(name_or_url)` | Growing the catalog permanently — a one-time cost that pays off on every future sweep. Prefer a URL over a bare name: a URL is checked deterministically against known ATS patterns; a bare name requires guessing board tokens. |
 | `ingest_posting(url)` | A specific posting URL you already found with your own tools (not this server's — it has none). Runs the same hard body guardrails the ATS sweep runs. |
-| `web_research(question, budget, urls)` | A genuine research question the posting can't answer (tooling culture, interview format, immigration practice). Call once without `urls` to be told to go search; call again with `urls` to get the sourced, quoted answer. |
+| `ingest_jobs(source, jobs)` | One or more Tier B job payloads you already pulled from the Indeed or Dice MCP yourself. Same guardrails and persistence path as `ingest_posting`, via the shared `_finalize_ingested_stub`. Payload key names are still defensive guesses (§7). |
+| `web_research(question, budget, urls)` | A genuine research question the posting can't answer (tooling culture, interview format, immigration practice). Call once without `urls` to be told to go search; call again with `urls` to get the sourced, quoted answer. This *is* the plan's `company_research_prepare` — there is no separate tool by that name. |
+| `company_research_record(company, token, completion)` | Persist your `web_research` answer as `company_evidence`. All-or-nothing: any answer missing a `source_url` or a `quote` rejects the whole completion, not just that answer. |
+| `company_evidence_get(company)` | Read back previously recorded `company_evidence` for a company — free, no fetch, no model. Flags rows older than 180 days as stale rather than hiding them. Does not get consulted automatically by `web_research`; call it yourself before deciding whether to re-research. |
 
 ### Inbox / judgment
 | Tool | When to prefer it over a neighbour |
@@ -304,11 +342,12 @@ resume parsing and JD analysis.
 ## 5. Freshness as evidence — and the explicit refusal to say "ghost job"
 
 `resume_agent/services/discovery/freshness.py` (WP5, commit `3e075d6`,
-`req_id` wiring commit `0187d29`) computes, from `role_sightings` alone (one
-row per poll — the only two live paths that record one, as of this note, are
-the ATS sweep, `discover_roles_service.py:830`, and the `ingest_posting` MCP
-tool, `mcp_discovery.py:1273`; Tier B has no live call site at all, per §7),
-with **no model call and no network**:
+`req_id` wiring commit `0187d29`, fully connected to storage in commit
+`a6c71d0`) computes, from `role_sightings` alone (one row per poll — the live
+paths that record one, as of this note, are the ATS sweep,
+`discover_roles_service.py:830`, and `_finalize_ingested_stub`,
+`mcp_discovery.py:1260`, the single shared write path both `ingest_posting`
+and `ingest_jobs` call), with **no model call and no network**:
 
 - `days_since_first_sighting` — age from the first time this system actually
   saw the posting, not the ATS's self-reported `posted_at`, which a board
@@ -332,12 +371,16 @@ would be this module's opinion wearing a fact's clothes. `discover_role` and
 `compare_roles` present the output as a one-line human summary ("open 94
 days · reposted 2× · 7 near-identical reqs") and leave the human to decide.
 
-**Known gap, honestly recorded in the commit that shipped freshness:** at
-the time `role_sightings` landed, `normalize_stub` did not yet emit the
-ATS's own job id, so `req_id` was always `None` and `repost_count` /
+**Known gap, honestly recorded in the commit that shipped freshness, now
+closed:** at the time `role_sightings` landed, `normalize_stub` did not yet
+emit the ATS's own job id, so `req_id` was always `None` and `repost_count` /
 `body_drift` reported `0`/`False` against real data — the metrics were
-correct, their input just wasn't wired up. `req_id` wiring (commit
-`0187d29`) closed most of this; §7 below covers what remains partial.
+correct, their input just wasn't wired up. `req_id` wiring (commit `0187d29`)
+extracted the id correctly but then `ingest_posting` hardcoded `req_id=None`
+into the `record_role_sighting` call regardless — a second instance of the
+same class of bug, closed in commit `a6c71d0`. `req_id`'s *availability* is
+still uneven across ATS boards and Indeed/Dice payloads, which is a separate,
+narrower gap — see §7.
 
 ---
 
@@ -387,71 +430,75 @@ after a human reviews and approves.
 
 ## 7. Known limitations
 
-Real, current, and worth knowing before relying on any of these:
+The four gaps a previous revision of this document documented — `search.plan`
+never rendered (§1), Tier B with no entry point, Tier C's `req_id` dropped
+before storage, and `company_evidence` never written (all three previously
+below, in this section) — were all closed in commits `a6c71d0` and `e33a2cb`.
+Each claim below was checked directly against the current source, not
+inferred from a commit message. What remains is narrower:
 
-- **Tier B has no live entry point on the MCP server, and its `req_id` is a
-  defensive guess besides.** `normalize_indeed_job`/`normalize_dice_job`
-  exist, are unit-tested, and produce the correct stub shape — but nothing
-  in `mcp_discovery.py` calls either one, so a session cannot currently hand
-  a Tier B result to this server through any tool (confirmed by searching the
-  tree for callers of both functions: only a comment references them by
-  name). Separately, and unresolved by wiring a call site: neither the
-  Indeed MCP's nor the Dice MCP's exact response schema is pinned down
-  anywhere in this codebase — the tools were not reachable from the
-  environment this was built in to inspect a real response.
-  `normalize_indeed_job` tries `jobkey`/`job_key`/`jobKey`/`id` for `req_id`;
-  `normalize_dice_job` tries `id`/`jobId`/`job_id`/`guid`/`positionId`. Both
-  are documented in their own docstrings as unconfirmed assumptions, and
-  both return `None` (not a guess) when none of those keys are present.
-- **Tier C `req_id` is extracted correctly but then dropped before it
-  reaches storage.** `job_api_provider._stub_from_extracted` populates
-  `req_id` from schema.org JSON-LD `identifier`
-  (`posting_extractor._extract_identifier`), and that extraction is real:
-  confirmed against one live board, an Ashby page's JSON-LD `identifier`
-  matches that same posting's id in the Ashby API exactly (commit `0187d29`).
-  Lever's JSON-LD omits the field entirely; Greenhouse and SmartRecruiters
-  now render client-side, so their raw HTML carries no JSON-LD at all for
-  `ingest_posting` to read — both are already covered by the structured
-  Tier A API path instead, which has its own `req_id` from the feed
-  directly. **But** the `ingest_posting` MCP tool in `mcp_discovery.py`
-  never reads `stub.get("req_id")` — it hardcodes `req_id=None` in both the
-  `discovered_roles` payload (harmless; that table has no `req_id` column)
-  and the `record_role_sighting(...)` call (not harmless: this is the field
-  `repost_count`/`body_drift` are computed from). So a posting ingested
-  through the MCP tool never carries a `req_id` into `role_sightings`
-  regardless of whether the fetched page had JSON-LD — the extraction WP4
-  (`0187d29`) built is real and unit-tested, but not wired to the one tool
-  that would put it to use. Verified by reading `mcp_discovery.py`'s
-  `ingest_posting` body directly; not called out in any commit message or
-  existing doc. No id is ever derived from a URL, because a URL-derived id
-  would manufacture a fake repost the moment the URL changed.
-- **`company_evidence` (Tier D's storage table) exists in the schema and is
-  never written to.** `resume_agent/storage/user_store.py` defines the
-  table and `record_company_evidence`/`list_company_evidence` accessors
-  (commit `a16af2a`), but nothing in `mcp_discovery.py`'s `web_research`
-  tool — the only Tier D entry point that ships — calls
-  `record_company_evidence`. `web_research` prepares the `company.evidence`
-  *task* (a prompt) for the session to answer; it does not persist that
-  answer anywhere. The 180-day staleness marker `docs/
-  northstar_agentic_discovery.md` §4 describes for cached evidence is not
-  wired to anything as a result — every `web_research` call re-fetches and
-  re-answers from scratch, with no session-to-session memory. This was not
-  called out in the implementation plan's own gap list; confirmed here by
-  reading the source rather than assumed from the plan.
-- **`prepare_role_fit` requires a working provider; `resumable.start_fit`
-  (what `fit_prepare` actually drives) is the keyless route.** See §4 —
-  this is the plan's own most-emphasized gap, and it is correctly wired on
-  the MCP surface as shipped.
+- **Tier B's payload key names are still defensive guesses, unconfirmed
+  against a live response.** `ingest_jobs` (commit `a6c71d0`) is now a real,
+  live entry point — a session can hand it Indeed/Dice results and they run
+  through the same guardrails a catalog posting does. What is still true:
+  neither the Indeed MCP's nor the Dice MCP's exact response schema was ever
+  inspected from a live call in this environment. `normalize_indeed_job`
+  (`resume_agent/services/discovery/job_api_provider.py`) tries
+  `jobkey`/`job_key`/`jobKey`/`id` for `req_id`; `normalize_dice_job` tries
+  `id`/`jobId`/`job_id`/`guid`/`positionId`. Both are documented as
+  unconfirmed assumptions in their own docstrings, and `ingest_jobs`'s
+  docstring repeats the same honesty note to the session at call time
+  ("neither MCP's exact response schema has been verified against a live
+  call from this environment"). Both normalizers return `None` (not a guess)
+  when none of those keys are present, rather than fabricating an id.
+- **Tier C's `req_id` now reaches storage, but its *availability* is
+  partial and board-dependent — this was always true and is unchanged by the
+  wiring fix.** `_finalize_ingested_stub` (shared by `ingest_posting` and
+  `ingest_jobs`) now threads `stub.get("req_id")` into the
+  `record_role_sighting(...)` call rather than hardcoding `None` — confirmed
+  by reading `mcp_discovery.py` directly. But the id has to exist in the
+  fetched page to begin with: confirmed against one live board, an Ashby
+  posting's JSON-LD `identifier` matches that same posting's id in the Ashby
+  API exactly (commit `0187d29`). Lever's JSON-LD omits the field entirely.
+  Greenhouse and SmartRecruiters now render client-side, so their raw HTML
+  carries no JSON-LD at all for `ingest_posting`/`ingest_jobs` to read — both
+  are already covered by the structured Tier A API path instead, which gets
+  its own `req_id` from the feed directly rather than needing JSON-LD. No id
+  is ever derived from a URL, because a URL-derived id would manufacture a
+  fake repost the moment the URL changed.
+- **`prepare_role_fit` still cannot run keyless; `resumable.start_fit` (what
+  `fit_prepare` actually drives) remains the keyless route.** Unchanged
+  since the previous revision of this document — see §4 for the full
+  mechanics. `DiscoverRolesService.prepare_role_fit`
+  (`resume_agent/services/discover_roles_service.py:1169`) still exists,
+  still runs `_fit_understanding_context` (two blocking, headless
+  `llm_service.run_task` calls) before it can prepare anything for the
+  session, and still fails with no API key and no Ollama reachable — its own
+  docstring says so, and `tests/test_northstar_e2e.py::
+  test_prepare_role_fit_cannot_complete_keyless` pins the failure directly.
+  No MCP tool calls `prepare_role_fit` (confirmed by searching the tree for
+  its callers outside tests): `fit_prepare`/`fit_record` call
+  `_service().start_role_fit` / `continue_role_fit`, which route through
+  `resumable.start_fit` — the multi-turn, genuinely keyless spine.
 - **WP8 (scheduled sweeps) is deliberately unbuilt.** No scheduler, no
   digest-generation code, nothing under a "sweep" name exists in the
-  codebase as of this note. The plan gates it on WP4 (universe growth) and
-  WP5 (freshness) being in real use first, and that gate has not been
-  declared met.
-- **The frontend multi-field search form, `discovery_saved_searches`, and
-  `discovery_suggestion_events` are still present in the running code.**
-  They are superseded by the brief (see `docs/discovery_feature.md`'s
-  inline markers) and are WP9 removal targets, in progress in a separate
-  change as of this note — not yet gone.
+  codebase as of this note. The plan gates it on Tier A (universe growth)
+  and Tier C (`ingest_posting`, freshness) being in real use first, and that
+  gate has not been declared met.
+- **The deep-link browser click-through was verified with a locally minted
+  test session, never against a real Google sign-in.** The `/discover/
+  role/{id}` and `/tailor/run/{run_id}` routes (§6, commits `1c318b9` and
+  `9a3982b`) were exercised end to end — signed-in, signed-out (where
+  `sessionStorage` holds the link across the OAuth redirect), cross-user
+  isolation (a link to another user's role or run 404s rather than leaking
+  a permission error), and error states — but every pass used a session
+  minted directly for the test rather than a live round trip through
+  Google's own sign-in flow. No automated frontend test exercises this at
+  all (no test file under `frontend/src` references either route; the
+  Playwright suites in `tests/test_frontend_e2e.py` and `tests/
+  test_frontend_playwright.py` cover the Tailor form, not the deep-link
+  routes), so this verification was manual, and a real Google sign-in
+  redirect remains unverified.
 
 ---
 
