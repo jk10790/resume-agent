@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..config import settings
-from ..utils.logger import logger
 
 
 DB_PATH = settings.resolved_application_db_path
@@ -493,43 +492,6 @@ def get_user_skill_records(user_id: int, state: Optional[str] = None) -> List[Di
         conn.close()
 
 
-def add_user_skill(user_id: int, skill: str, *, state: str = "confirmed", source: str = "user_manual") -> List[str]:
-    canonical_name, display_name = _normalize_skill(skill)
-    if not display_name:
-        return get_user_skills(user_id, state=state)
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        conn.execute(
-            """
-            INSERT INTO user_skill_inventory (
-                user_id, canonical_name, display_name, category, state, source, confidence, created_at, updated_at
-            ) VALUES (?, ?, ?, 'general', ?, ?, 1.0, ?, ?)
-            ON CONFLICT(user_id, canonical_name, state)
-            DO UPDATE SET display_name = excluded.display_name, source = excluded.source, updated_at = excluded.updated_at
-            """,
-            (user_id, canonical_name, display_name, state, source, now, now),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return get_user_skills(user_id, state=state)
-
-
-def remove_user_skill(user_id: int, skill: str, *, state: str = "confirmed") -> bool:
-    canonical_name, _ = _normalize_skill(skill)
-    conn = get_db_connection()
-    try:
-        cursor = conn.execute(
-            "DELETE FROM user_skill_inventory WHERE user_id = ? AND canonical_name = ? AND state = ?",
-            (user_id, canonical_name, state),
-        )
-        conn.commit()
-        return cursor.rowcount > 0
-    finally:
-        conn.close()
-
-
 def update_user_skill(user_id: int, old_skill: str, new_skill: str, *, state: str = "confirmed") -> bool:
     old_canonical, _ = _normalize_skill(old_skill)
     new_canonical, new_display = _normalize_skill(new_skill)
@@ -782,24 +744,6 @@ def get_improved_resume_for_user(user_id: int, doc_id: Optional[str] = None) -> 
             "updated_at": row["updated_at"],
             "version": row["version"],
         }
-    finally:
-        conn.close()
-
-
-def clear_improved_resume_for_user(user_id: int, doc_id: Optional[str] = None) -> None:
-    conn = get_db_connection()
-    try:
-        if doc_id:
-            conn.execute(
-                "DELETE FROM user_improved_resumes WHERE user_id = ? AND doc_id IN (?, 'latest')",
-                (user_id, doc_id),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM user_improved_resumes WHERE user_id = ?",
-                (user_id,),
-            )
-        conn.commit()
     finally:
         conn.close()
 
@@ -1441,15 +1385,6 @@ def get_user_target_archetypes(user_id: int) -> List[Dict[str, Any]]:
         ]
     finally:
         conn.close()
-
-
-def migrate_legacy_skills_to_user(user_id: int, skills: List[str]) -> None:
-    """Import legacy file-backed skills into SQLite if the user has no stored skills yet."""
-    existing = get_user_skills(user_id)
-    if existing or not skills:
-        return
-    replace_user_skills(user_id, skills, state="confirmed", source="legacy_memory")
-    logger.info("Migrated legacy skills into SQLite user profile", user_id=user_id, skill_count=len(skills))
 
 
 # ---------------------------------------------------------------------------

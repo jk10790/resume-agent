@@ -4,21 +4,15 @@ User and resume-related persistence. Uses storage.memory for raw file I/O.
 Single backing file; default structure includes user_skills and project_mentions.
 """
 
-from .memory import load_memory as _raw_load_memory, save_memory as _raw_save_memory, clear_memory as _clear_memory_file
+from .memory import load_memory as _raw_load_memory, save_memory as _raw_save_memory
 from .user_context import get_current_user_id
 from .user_store import (
     get_user_metric_records,
-    add_user_skill,
     get_improved_resume_for_user,
-    get_user_skills,
-    migrate_legacy_skills_to_user,
-    remove_user_skill,
     replace_user_metric_records,
-    replace_user_skills,
     save_improved_resume_for_user,
-    update_user_skill,
 )
-from ..utils.metrics import extract_metrics, extract_metrics_from_memory, extract_metrics_from_user_answers
+from ..utils.metrics import extract_metrics_from_memory, extract_metrics_from_user_answers
 
 
 def _ensure_structure(memory: dict) -> dict:
@@ -38,103 +32,6 @@ def save_memory(memory: dict):
     """Save memory; ensures default structure before writing."""
     _ensure_structure(memory)
     _raw_save_memory(memory)
-
-
-def clear_memory():
-    """Remove the memory file from disk (full reset)."""
-    _clear_memory_file()
-
-def has_skill(skill):
-    return skill.lower() in [s.lower() for s in get_skills()]
-
-def add_skill(skill):
-    user_id = get_current_user_id()
-    if user_id:
-        add_user_skill(user_id, skill)
-        return
-    memory = load_memory()
-    if skill not in memory["user_skills"]:
-        memory["user_skills"].append(skill)
-        save_memory(memory)
-
-def get_skills():
-    user_id = get_current_user_id()
-    if user_id:
-        legacy_skills = load_memory().get("user_skills", [])
-        migrate_legacy_skills_to_user(user_id, legacy_skills)
-        return get_user_skills(user_id)
-    return load_memory().get("user_skills", [])
-
-
-def remove_skill(skill: str) -> bool:
-    """Remove a skill from the list (case-insensitive)"""
-    user_id = get_current_user_id()
-    if user_id:
-        return remove_user_skill(user_id, skill)
-    memory = load_memory()
-    user_skills = memory.get("user_skills", [])
-    original_count = len(user_skills)
-    
-    # Remove skill (case-insensitive)
-    user_skills = [s for s in user_skills if s.lower() != skill.lower()]
-    memory["user_skills"] = user_skills
-    save_memory(memory)
-    
-    return len(user_skills) < original_count  # True if something was removed
-
-
-def update_skill(old_skill: str, new_skill: str) -> bool:
-    """Update/rename a skill (case-insensitive match)"""
-    user_id = get_current_user_id()
-    if user_id:
-        return update_user_skill(user_id, old_skill, new_skill)
-    memory = load_memory()
-    user_skills = memory.get("user_skills", [])
-    
-    # Find and replace (case-insensitive)
-    updated = False
-    for i, s in enumerate(user_skills):
-        if s.lower() == old_skill.lower():
-            user_skills[i] = new_skill
-            updated = True
-            break
-    
-    if updated:
-        memory["user_skills"] = user_skills
-        save_memory(memory)
-    
-    return updated
-
-
-def reset_skills():
-    """Clear all skills"""
-    user_id = get_current_user_id()
-    if user_id:
-        replace_user_skills(user_id, [])
-        return
-    memory = load_memory()
-    memory["user_skills"] = []
-    save_memory(memory)
-
-
-def set_skills(skills: list):
-    """Replace all skills with a new list (bulk update)"""
-    user_id = get_current_user_id()
-    if user_id:
-        return replace_user_skills(user_id, skills)
-    memory = load_memory()
-    # Deduplicate and clean
-    unique_skills = []
-    seen = set()
-    for skill in skills:
-        skill_clean = skill.strip()
-        if skill_clean and skill_clean.lower() not in seen:
-            unique_skills.append(skill_clean)
-            seen.add(skill_clean.lower())
-    
-    memory["user_skills"] = unique_skills
-    save_memory(memory)
-    return unique_skills
 
 
 def get_verified_metrics():
@@ -258,35 +155,3 @@ def get_improved_resume(doc_id: str = None) -> dict:
     if doc_id:
         return improved_resumes.get(doc_id)
     return improved_resumes.get("latest")
-
-
-def get_improved_resume_history(doc_id: str = None) -> list:
-    """Get all cached improved resumes"""
-    memory = load_memory()
-    improved_resumes = memory.get("improved_resumes", {})
-    
-    if doc_id:
-        resume = improved_resumes.get(doc_id)
-        return [resume] if resume else []
-    
-    # Return all except 'latest' (which is a duplicate)
-    return [v for k, v in improved_resumes.items() if k != "latest"]
-
-
-def clear_improved_resume(doc_id: str = None):
-    """Clear cached improved resume(s)"""
-    memory = load_memory()
-    
-    if "improved_resumes" not in memory:
-        return
-    
-    if doc_id:
-        memory["improved_resumes"].pop(doc_id, None)
-        # If we cleared the doc that was 'latest', clear that too
-        latest = memory["improved_resumes"].get("latest", {})
-        if latest.get("original_doc_id") == doc_id:
-            memory["improved_resumes"].pop("latest", None)
-    else:
-        memory["improved_resumes"] = {}
-    
-    save_memory(memory)
