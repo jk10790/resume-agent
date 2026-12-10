@@ -64,8 +64,6 @@ class AgentCache:
                 "resume_hash": resume_hash,
                 "source_cache_key": source_cache_key,
             },
-            source_hash=source_cache_key or resume_hash,
-            schema_version="parsed_resume_v2",
         )
         logger.debug("Cached parsed resume", cache_key=cache_key)
 
@@ -83,8 +81,6 @@ class AgentCache:
             self.ANALYZED_JD_NAMESPACE,
             cache_key,
             {"data": analyzed_data, "jd_hash": cache_key},
-            source_hash=cache_key,
-            schema_version="analyzed_jd_v1",
         )
         logger.debug("Cached analyzed JD", cache_key=cache_key)
 
@@ -163,17 +159,8 @@ class AgentCache:
                 "resume_hash": self._hash_resume(resume_text),
                 "jd_hash": self._hash_jd(jd_text),
             },
-            source_hash=f"{self._hash_resume(resume_text)}:{self._hash_jd(jd_text)}",
-            schema_version="tailored_resume_v1",
-            policy_version=(intensity or "medium").lower(),
         )
         logger.debug("Cached tailored resume", cache_key=key[:24])
-
-    def clear_cache(self):
-        self.cache_store.delete_namespace(self.PARSED_RESUME_NAMESPACE)
-        self.cache_store.delete_namespace(self.ANALYZED_JD_NAMESPACE)
-        self.cache_store.delete_namespace(self.TAILORED_RESUME_NAMESPACE)
-        logger.info("Agent cache cleared")
 
 
 _agent_cache: Optional[AgentCache] = None

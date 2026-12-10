@@ -117,13 +117,21 @@ def test_spot_check_placeholder_value_appears_in_rendered_output(task_id):
 
 
 def test_library_loads_with_no_duplicate_id_and_registry_grew_by_exactly_five():
-    """26 = 21 tasks that existed before the North Star prompts, plus the 5
+    """24 = 21 tasks that existed before the North Star prompts, plus the 5
     added here (discover.triage, brief.compile, brief.propose_diff,
-    company.evidence, search.plan). If this assertion starts failing because a
-    task was legitimately added or removed, update the number here -- that is
-    the point of hardcoding it: a silent change in library size fails loudly.
+    company.evidence, search.plan), minus quality.content and quality.impact.
+
+    Those two were deleted once their only callers were: `_analyze_content_llm`
+    and `_analyze_impact` in `resume_quality_agent` were unreachable from every
+    entry surface, and a prompt nothing renders is a prompt nobody maintains.
+    Note `_analyze_content` (still live) is a different, deterministic method
+    that renders no template.
+
+    If this assertion starts failing because a task was legitimately added or
+    removed, update the number here -- that is the point of hardcoding it: a
+    silent change in library size fails loudly.
     """
     registry = get_registry()
-    assert len(registry) == 26
+    assert len(registry) == 24
     for task_id in TASK_VARIABLES:
         assert task_id in registry

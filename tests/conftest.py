@@ -36,7 +36,6 @@ def _clear_sqlite_state():
         for table in (
             "users",
             "user_skill_inventory",
-            "user_quality_reports",
             "user_metric_inventory",
             "user_improved_resumes",
             "applications",
@@ -44,7 +43,6 @@ def _clear_sqlite_state():
             "job_strategy_briefs",
             "discovered_role_feedback",
             "discovered_roles",
-            "user_evidence_inventory",
             "cache_entries",
         ):
             try:
@@ -66,3 +64,22 @@ def _no_real_google_login(monkeypatch, tmp_path):
 
     monkeypatch.setattr(google_login, "TOKEN_PATH", tmp_path / "google_token.json")
     monkeypatch.setattr(google_login, "get_google_services", lambda *a, **k: None)
+
+
+@pytest.fixture
+def list_role_sightings():
+    """Read every sighting row for one role, oldest first (test-only helper)."""
+    from resume_agent.storage.user_store import get_db_connection
+
+    def _list(role_id: int):
+        conn = get_db_connection()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM role_sightings WHERE role_id = ? ORDER BY seen_at ASC, id ASC",
+                (role_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    return _list

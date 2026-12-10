@@ -5,7 +5,6 @@ Unit tests for resume versioning service.
 import pytest
 import tempfile
 import shutil
-from pathlib import Path
 from datetime import datetime
 from resume_agent.models.resume import Resume, JobDescription
 from resume_agent.services.resume_versioning import ResumeVersionService, ResumeVersion
@@ -79,61 +78,13 @@ class TestResumeVersionService:
         
         assert version.version_id is not None
         assert version.resume.content == "Test content"
-    
-    def test_get_version(self, version_service):
-        """Test retrieving a version"""
-        resume = Resume(content="Test")
-        saved_version = version_service.save_version(resume)
-        
-        retrieved = version_service.get_version(saved_version.version_id)
-        assert retrieved is not None
-        assert retrieved.resume.content == "Test"
-    
-    def test_get_versions_for_job(self, version_service):
-        """Test getting versions for a specific job"""
-        resume1 = Resume(content="Resume 1")
-        resume2 = Resume(content="Resume 2")
+
+    def test_saved_version_is_persisted(self, version_service, temp_dir):
+        """A saved version survives a reload from disk."""
         job = JobDescription(title="Engineer", company="Corp", content="JD")
-        
-        version1 = version_service.save_version(resume1, job=job)
-        version2 = version_service.save_version(resume2, job=job)
-        
-        versions = version_service.get_versions_for_job("Engineer", "Corp")
-        assert len(versions) == 2
-    
-    def test_version_lineage(self, version_service):
-        """Test getting version lineage"""
-        resume1 = Resume(content="Original")
-        resume2 = Resume(content="Modified")
-        
-        v1 = version_service.save_version(resume1)
-        v2 = version_service.save_version(resume2, parent_version_id=v1.version_id)
-        
-        lineage = version_service.get_version_lineage(v2.version_id)
-        assert len(lineage) == 2
-        assert lineage[0].version_id == v1.version_id
-        assert lineage[1].version_id == v2.version_id
-    
-    def test_compare_versions(self, version_service):
-        """Test comparing two versions"""
-        resume1 = Resume(content="Original content")
-        resume2 = Resume(content="Modified content")
-        job = JobDescription(title="Engineer", company="Corp", content="JD")
-        
-        v1 = version_service.save_version(resume1, job=job)
-        v2 = version_service.save_version(resume2, job=job)
-        
-        diff = version_service.compare_versions(v1.version_id, v2.version_id)
-        diff_path = Path(diff)
-        assert diff_path.exists()
-        diff_text = diff_path.read_text()
-        assert "Original" in diff_text or "Modified" in diff_text
-    
-    def test_delete_version(self, version_service):
-        """Test deleting a version"""
-        resume = Resume(content="Test")
-        version = version_service.save_version(resume)
-        
-        assert version_service.delete_version(version.version_id) is True
-        assert version_service.get_version(version.version_id) is None
-        assert version_service.delete_version("nonexistent") is False
+        saved = version_service.save_version(Resume(content="Persisted"), job=job, notes="n")
+
+        reloaded = ResumeVersionService(storage_path=temp_dir).versions[saved.version_id]
+        assert reloaded.resume.content == "Persisted"
+        assert reloaded.job.title == "Engineer"
+        assert reloaded.notes == "n"

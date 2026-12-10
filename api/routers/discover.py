@@ -10,9 +10,7 @@ from .auth import get_local_user
 from .google_drive import get_google_services_from_request
 from resume_agent.config import settings
 from resume_agent.services.discover_roles_service import (
-    DiscoverConfigError,
     DiscoverRolesService,
-    DiscoverSearchCriteria,
 )
 from resume_agent.llm.pipeline import PipelineError
 from resume_agent.pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
@@ -35,21 +33,6 @@ FIT_ERROR_STATUS = {
     "resume_unreadable": 500,
     "failed": 500,
 }
-
-
-class DiscoverSearchRequest(BaseModel):
-    search_intent: str = ""
-    role_families: list[str] = Field(default_factory=list)
-    seniority: str = "any"
-    remote_modes: list[str] = Field(default_factory=list)
-    include_locations: list[str] = Field(default_factory=list)
-    exclude_locations: list[str] = Field(default_factory=list)
-    must_have_keywords: list[str] = Field(default_factory=list)
-    avoid_keywords: list[str] = Field(default_factory=list)
-    company_tags: list[str] = Field(default_factory=list)
-    prefer_visa_sponsorship: bool = False
-    page_size: int = 20
-    refresh: bool = False
 
 
 class DiscoverShortlistRequest(BaseModel):
@@ -84,27 +67,6 @@ async def discover_status():
 async def discover_analytics(request: Request):
     local_user = get_local_user(request)
     return _service().get_analytics(local_user["id"])
-
-
-@router.post("/search")
-async def discover_search(payload: DiscoverSearchRequest, request: Request):
-    """Run a discovery search off the event loop.
-
-    A search is entirely synchronous work -- hundreds of ATS feed fetches, then
-    parsing and ranking -- so awaiting it inline stalled every other request on
-    the server for its full duration.
-    """
-    local_user = get_local_user(request)
-    try:
-        return await run_in_threadpool(
-            _service().search_roles,
-            local_user["id"],
-            DiscoverSearchCriteria(**payload.model_dump()),
-        )
-    except DiscoverConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/roles")

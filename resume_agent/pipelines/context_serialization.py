@@ -19,10 +19,7 @@ each field is round-tripped through the model's own `model_dump(mode="json")`
 / `model_validate`, which is already the explicit, versioned, inspectable
 representation the model class defines -- and which field name maps to which
 model class is a closed table (`_MODEL_FIELDS`) below, not something guessed
-from the runtime type. `parsed_resume`, `analyzed_jd` and `evaluation` get
-their own named functions because those three are what a caller outside this
-module (a test, a future MCP tool) has reason to serialize on their own;
-everything else only ever travels as part of a whole context.
+from the runtime type. Every field travels only as part of a whole context.
 """
 
 from __future__ import annotations
@@ -98,30 +95,6 @@ def _model_from_dict(model_cls: Type[BaseModel], data: Optional[Dict[str, Any]])
     return model_cls.model_validate(data) if data is not None else None
 
 
-def parsed_resume_to_dict(parsed_resume: Optional[ParsedResume]) -> Optional[Dict[str, Any]]:
-    return _model_to_dict(parsed_resume)
-
-
-def parsed_resume_from_dict(data: Optional[Dict[str, Any]]) -> Optional[ParsedResume]:
-    return _model_from_dict(ParsedResume, data)  # type: ignore[return-value]
-
-
-def analyzed_jd_to_dict(analyzed_jd: Optional[AnalyzedJD]) -> Optional[Dict[str, Any]]:
-    return _model_to_dict(analyzed_jd)
-
-
-def analyzed_jd_from_dict(data: Optional[Dict[str, Any]]) -> Optional[AnalyzedJD]:
-    return _model_from_dict(AnalyzedJD, data)  # type: ignore[return-value]
-
-
-def evaluation_to_dict(evaluation: Optional[FitEvaluation]) -> Optional[Dict[str, Any]]:
-    return _model_to_dict(evaluation)
-
-
-def evaluation_from_dict(data: Optional[Dict[str, Any]]) -> Optional[FitEvaluation]:
-    return _model_from_dict(FitEvaluation, data)  # type: ignore[return-value]
-
-
 def _field_to_dict(name: str, value: Any) -> Any:
     model_cls = _MODEL_FIELDS.get(name)
     return _model_to_dict(value) if model_cls is not None else value
@@ -185,12 +158,6 @@ def tailor_context_from_dict(data: Dict[str, Any], *, services: PipelineServices
 
 
 __all__ = [
-    "parsed_resume_to_dict",
-    "parsed_resume_from_dict",
-    "analyzed_jd_to_dict",
-    "analyzed_jd_from_dict",
-    "evaluation_to_dict",
-    "evaluation_from_dict",
     "request_to_dict",
     "fit_request_from_dict",
     "tailor_request_from_dict",

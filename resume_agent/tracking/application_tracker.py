@@ -331,19 +331,6 @@ def update_application_status(app_id: int, status: str, notes: Optional[str] = N
     conn.commit()
     conn.close()
 
-def get_application(app_id: int, *, user_id: Optional[int] = None) -> Optional[Dict]:
-    """Get a specific application by ID."""
-    conn = get_db_connection()
-    visibility_clause, visibility_params = _user_visibility_clause(user_id)
-    row = conn.execute(
-        f"SELECT * FROM applications WHERE id = ? {visibility_clause}",
-        [app_id, *visibility_params],
-    ).fetchone()
-    try:
-        return _enrich_application_row(conn, row, user_id=user_id) if row else None
-    finally:
-        conn.close()
-
 def list_applications(
     status: Optional[str] = None,
     limit: int = 50,

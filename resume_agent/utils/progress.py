@@ -54,27 +54,3 @@ def print_error(message: str):
     """Print error message"""
     console.print(f"[red]❌ {message}[/red]")
 
-
-def print_warning(message: str):
-    """Print warning message"""
-    console.print(f"[yellow]⚠️ {message}[/yellow]")
-
-
-def print_info(message: str):
-    """Print info message"""
-    console.print(f"[blue]ℹ️ {message}[/blue]")
-
-
-def print_table(title: str, columns: list, rows: list):
-    """Print a formatted table"""
-    from rich.table import Table
-    
-    table = Table(title=title, show_header=True, header_style="bold magenta")
-    
-    for col in columns:
-        table.add_column(col)
-    
-    for row in rows:
-        table.add_row(*[str(cell) for cell in row])
-    
-    console.print(table)

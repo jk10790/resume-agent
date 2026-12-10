@@ -190,13 +190,6 @@ class TaskRegistry:
     def __contains__(self, task_id: object) -> bool:
         return task_id in self._load()
 
-    def by_tier(self, tier: str) -> List[LLMTask]:
-        return [task for task in self if task.tier == tier]
-
-    def reload(self) -> None:
-        self._tasks = None
-
-
 _registry = TaskRegistry()
 
 

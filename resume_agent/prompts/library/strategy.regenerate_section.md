@@ -31,6 +31,5 @@ Resume titles: {resume_titles}
 JD required skills: {required_skills}
 JD preferred skills: {preferred_skills}
 Confirmed metrics/evidence: {confirmed_metrics}
-Confirmed evidence/story inventory: {confirmed_evidence}
 
 Return JSON with exactly one top-level key named "{section}". For list sections, return the full regenerated list.

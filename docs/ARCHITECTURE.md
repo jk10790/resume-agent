@@ -61,7 +61,9 @@ per-company research (`company.evidence`) runs **only on roles you point at**.
 ## Prompts and model tiers
 
 Every LLM call is one Markdown file in `resume_agent/prompts/library/`, whose
-frontmatter declares its model tier, cache policy and output format. 26 tasks:
+frontmatter declares its model tier, cache policy and output format. One file per
+task — count them with `ls resume_agent/prompts/library/*.md` rather than trusting
+a number here, which has gone stale before:
 
 | tier | what runs there |
 |---|---|

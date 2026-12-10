@@ -487,7 +487,7 @@ def test_record_and_list_role_sightings_ordering():
     user_store.record_role_sighting(role["id"], "ats_sweep", seen_at="2026-01-03T00:00:00+00:00", req_id="req-1")
     user_store.record_role_sighting(role["id"], "ats_sweep", seen_at="2026-01-02T00:00:00+00:00", req_id="req-1")
 
-    sightings = user_store.list_role_sightings(role["id"])
+    sightings = user_store.list_sightings_for_roles([role["id"]])[role["id"]]
     assert [s["seen_at"] for s in sightings] == [
         "2026-01-01T00:00:00+00:00",
         "2026-01-02T00:00:00+00:00",

@@ -1,8 +1,7 @@
 """Resolve companies to public ATS boards, and grow the tracked catalog.
 
-This is the importable service behind two scripts that used to be run by hand
-(`scripts/resolve_company_boards.py`, `scripts/harvest_ats_companies.py`) and
-behind the `company_add` MCP tool (WP2). It answers two questions:
+This is the importable service behind the `company_add` MCP tool (WP2). It
+answers two questions:
 
 1. Given a bare company name or a careers URL, is there a public ATS board for
    it? (`resolve_company`)
@@ -34,9 +33,8 @@ from .source_catalog import SourceCatalog, TrackedCompany, load_source_catalog
 _USER_AGENT = "ResumeAgent-CompanyResolver/1.0"
 
 # Provider probes triable from a bare name -- no careers_url needed yet, just a
-# guessed board token. Mirrors scripts/resolve_company_boards.py exactly, which
-# this module supersedes as an importable service; the script becomes a thin
-# CLI wrapper over `resolve_company`.
+# guessed board token. These are the providers whose board token is a single
+# slug that `candidate_tokens` can plausibly guess from a company name.
 #
 # Workday is deliberately absent: a Workday board token is a tenant subdomain
 # plus a site name (e.g. capitalone.wd12.myworkdayjobs.com/Capital_One), which
@@ -109,10 +107,9 @@ class ResolutionResult:
 def candidate_tokens(name: str) -> list[str]:
     """Board tokens a company plausibly uses, most likely first.
 
-    Identical heuristic to `scripts/resolve_company_boards.py`: strip common
-    corporate suffixes, then try the words mashed together, hyphenated, and the
-    first word alone. Kept as a free function so the CLI script and any future
-    caller can inspect what will be tried without making a request.
+    The rule: strip common corporate suffixes, then try the words mashed
+    together, hyphenated, and the first word alone. Kept as a free function so
+    any caller can inspect what will be tried without making a request.
     """
     cleaned = re.sub(
         r"\b(inc|llc|corp|corporation|ltd|limited|co|company|group|technologies|holdings)\b\.?",
@@ -146,9 +143,8 @@ def probe_board(provider: str, api_url: str, timeout: int = 15) -> ResolutionAtt
     """One GET against a candidate board URL. Never raises.
 
     Public so other callers that need "does this URL resolve to a live board,
-    and how many postings does it carry" -- notably
-    `scripts/harvest_ats_companies.py`'s token verification step -- share this
-    exact rule (an empty board reads the same as a wrong guess) instead of
+    and how many postings does it carry" -- e.g. verifying a harvested token --
+    share this exact rule (an empty board reads the same as a wrong guess) instead of
     reimplementing it.
     """
     try:
@@ -164,7 +160,7 @@ def probe_board(provider: str, api_url: str, timeout: int = 15) -> ResolutionAtt
     postings = _count_postings(payload)
     if not postings:
         # An empty board reads the same as a wrong guess -- a hit must actually
-        # contain postings, matching scripts/resolve_company_boards.py's rule.
+        # contain postings, so a 200 with zero postings is a miss.
         return ResolutionAttempt(provider=provider, url=api_url, ok=False, reason="board has no postings", postings=postings)
     return ResolutionAttempt(provider=provider, url=api_url, ok=True, reason=f"{postings} postings", postings=postings)
 
@@ -195,8 +191,8 @@ def resolve_company(
 
     Two input shapes:
 
-    - A bare name ("Datadog"): candidate board tokens are derived the way
-      `scripts/resolve_company_boards.py` does, and each is probed against
+    - A bare name ("Datadog"): candidate board tokens come from
+      `candidate_tokens`, and each is probed against
       greenhouse / ashby / lever / smartrecruiters.
     - A URL (a careers page, or an ATS board URL): reuses
       `ats_provider.detect_api` so the exact same regex that governs the ATS

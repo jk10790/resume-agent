@@ -43,7 +43,6 @@ def test_build_brief_persists_canonical_jd_text_and_uses_fallbacks():
         profile_context=Mock(
             confirmed_skills=["Python"],
             confirmed_metric_records=[{"raw": "35%"}],
-            confirmed_evidence_records=[{"kind": "achievement", "title": "Scaled APIs", "content": "Scaled APIs to high traffic"}],
             target_archetype_preferences=[{"archetype": "platform_infrastructure", "tier": "primary"}],
         ),
     )
@@ -91,7 +90,7 @@ def test_regenerate_section_updates_requested_section_only():
             recommendations=[],
             confidence=0.8,
         ),
-        profile_context=Mock(confirmed_metric_records=[], confirmed_evidence_records=[]),
+        profile_context=Mock(confirmed_metric_records=[]),
     )
 
     assert updated.risk_notes == ["Clarify depth in SRE ownership."]
@@ -136,7 +135,6 @@ def test_build_brief_infers_gap_reason_codes_from_llm_output():
         profile_context=Mock(
             confirmed_skills=["Python"],
             confirmed_metric_records=[],
-            confirmed_evidence_records=[],
             target_archetype_preferences=[{"archetype": "platform_infrastructure", "tier": "secondary"}],
         ),
     )
@@ -183,7 +181,6 @@ def test_build_brief_sharpens_summary_and_downgrades_vague_matches():
         profile_context=Mock(
             confirmed_skills=["Python"],
             confirmed_metric_records=[],
-            confirmed_evidence_records=[],
             target_archetype_preferences=[{"archetype": "platform_infrastructure", "tier": "primary"}],
         ),
     )

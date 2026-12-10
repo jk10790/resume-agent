@@ -49,4 +49,7 @@ mcp>=1.0.0  # stdio MCP server for discovery (resume_agent/agent/mcp_discovery.p
 # per-call token/cost accounting, run in-process, no proxy. Not on PyPI yet;
 # install from the local checkout:
 #   pip install -e ../taut
+# Checked: `pip index versions taut` finds no distribution on PyPI, so it cannot
+# be listed here. LLM_PROVIDER=taut REQUIRES that local editable install and
+# raises ImportError on a clean install without it.
 # taut>=0.1.0

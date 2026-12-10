@@ -40,8 +40,8 @@ What each test proves, in acceptance-criteria order:
   `test_*_falls_back_on_a_genuine_provider_error` tests below are the
   regression guard: the fallback behaviour for an *actual* provider failure
   is unchanged.
-- The `context_serialization` round-trip tests cover `parsed_resume`,
-  `analyzed_jd` and `evaluation` explicitly, as the WP1b plan asks.
+- The `context_serialization` round-trip tests cover whole fit and tailor
+  contexts, including their `parsed_resume`, `analyzed_jd` and `evaluation`.
 """
 
 from __future__ import annotations
@@ -542,46 +542,6 @@ def test_tailor_agent_strip_metrics_falls_back_on_a_genuine_provider_error_but_p
 # Context serialization: explicit round-trips for the three pydantic fields
 # the WP1b plan calls out, plus the whole-context helpers built on them.
 # --------------------------------------------------------------------------
-
-
-def test_parsed_resume_round_trips():
-    original = ParsedResume(
-        programming_languages=["Python"],
-        all_skills=["Python", "Kafka"],
-        job_titles=["Staff Engineer"],
-        companies=["Example Corp"],
-        total_years_experience=5.0,
-        raw_text=RESUME_TEXT,
-    )
-    restored = cs.parsed_resume_from_dict(cs.parsed_resume_to_dict(original))
-    assert restored == original
-    assert cs.parsed_resume_to_dict(None) is None
-    assert cs.parsed_resume_from_dict(None) is None
-
-
-def test_analyzed_jd_round_trips():
-    original = AnalyzedJD(
-        job_title="Senior Backend Engineer",
-        company="Acme Corp",
-        required_skills=["Python", "AWS"],
-        raw_text=JD_TEXT,
-    )
-    restored = cs.analyzed_jd_from_dict(cs.analyzed_jd_to_dict(original))
-    assert restored == original
-
-
-def test_evaluation_round_trips():
-    original = FitEvaluation(
-        score=8,
-        should_apply=True,
-        confidence=0.85,
-        matching_areas=["Python"],
-        missing_areas=["Distributed systems"],
-        recommendations=["Emphasise Kafka"],
-        reasoning="Strong overlap on core skills.",
-    )
-    restored = cs.evaluation_from_dict(cs.evaluation_to_dict(original))
-    assert restored == original
 
 
 def test_fit_context_round_trips_through_json():

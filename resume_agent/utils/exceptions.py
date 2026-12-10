@@ -195,25 +195,6 @@ class GoogleAPIError(ResumeAgentError):
             )
 
 
-class ValidationError(ResumeAgentError):
-    """Input validation errors with field-specific fix instructions"""
-    
-    def __init__(self, message: str, field: str = None, fix_instructions: str = None):
-        """
-        Initialize validation error.
-        
-        Args:
-            message: Error message
-            field: Field name that failed validation
-            fix_instructions: Optional custom fix instructions
-        """
-        if not fix_instructions and field:
-            fix_instructions = f"Please provide a valid value for '{field}'"
-        
-        super().__init__(message, fix_instructions)
-        self.field = field
-
-
 class ConfigError(ResumeAgentError):
     """Configuration errors with setup instructions"""
     

@@ -76,19 +76,6 @@ def test_discover_analytics_endpoint(monkeypatch):
     assert response.json()["feedback_total"] == 17
 
 
-def test_discover_search_returns_503_when_not_configured(monkeypatch):
-    client = TestClient(app)
-    monkeypatch.setattr("api.routers.discover.get_local_user", _mock_local_user)
-    service = Mock()
-    service.search_roles.side_effect = DiscoverConfigError("missing provider")
-    monkeypatch.setattr("api.routers.discover._service", lambda: service)
-
-    response = client.post("/api/discover/search", json={"search_intent": "backend"})
-
-    assert response.status_code == 503
-    assert response.json()["detail"] == "missing provider"
-
-
 def test_tailor_resume_request_disables_application_tracking_for_discovery(monkeypatch):
     """A role reached from Discovery is tracked by Discovery, not twice."""
     client = TestClient(app)

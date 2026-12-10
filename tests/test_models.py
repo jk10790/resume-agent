@@ -4,7 +4,7 @@ Unit tests for data models.
 
 import pytest
 from datetime import datetime
-from resume_agent.models.resume import Resume, JobDescription, FitEvaluation, Application, ApplicationStatus
+from resume_agent.models.resume import Resume, JobDescription, FitEvaluation
 
 
 class TestResume:
@@ -91,23 +91,3 @@ class TestFitEvaluation:
         assert "7/10" in display
         assert "✅ Yes" in display
         assert "Python" in display
-
-
-class TestApplication:
-    """Tests for Application model"""
-    
-    def test_application_creation(self):
-        """Test creating an application"""
-        app = Application(
-            job_title="Software Engineer",
-            company="Tech Corp",
-            status=ApplicationStatus.APPLIED
-        )
-        assert app.job_title == "Software Engineer"
-        assert app.company == "Tech Corp"
-        assert app.status == ApplicationStatus.APPLIED
-    
-    def test_application_default_status(self):
-        """Test default status is PREPARED"""
-        app = Application(job_title="Engineer", company="Corp")
-        assert app.status == ApplicationStatus.PREPARED

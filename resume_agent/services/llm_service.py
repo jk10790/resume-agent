@@ -257,10 +257,6 @@ class LLMService:
                 "llm_response",
                 key,
                 {"response": value},
-                source_hash=key,
-                schema_version="llm_response_v1",
-                provider=self.provider_type,
-                model=self.model_name,
                 # Without this these rows never expired. A prompt whose wording
                 # has since changed would otherwise be answered from a response
                 # written against the old one, indefinitely.

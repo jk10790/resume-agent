@@ -16,7 +16,6 @@ from .user_store import (
     replace_user_metric_records,
     replace_user_skills,
     save_improved_resume_for_user,
-    save_quality_report_for_user,
     update_user_skill,
 )
 from ..utils.metrics import extract_metrics, extract_metrics_from_memory, extract_metrics_from_user_answers
@@ -290,46 +289,4 @@ def clear_improved_resume(doc_id: str = None):
     else:
         memory["improved_resumes"] = {}
     
-    save_memory(memory)
-
-
-# ============================================
-# Resume Quality Cache
-# ============================================
-
-def save_quality_report(doc_id: str, report: dict):
-    """Cache a resume quality report for later use."""
-    user_id = get_current_user_id()
-    if user_id:
-        return save_quality_report_for_user(user_id, doc_id, report)
-    from datetime import datetime
-    memory = load_memory()
-
-    if "quality_reports" not in memory:
-        memory["quality_reports"] = {}
-
-    key = doc_id or "latest"
-    memory["quality_reports"][key] = {
-        "report": report,
-        "doc_id": doc_id,
-        "updated_at": datetime.now().isoformat()
-    }
-    memory["quality_reports"]["latest"] = memory["quality_reports"][key]
-    save_memory(memory)
-    return memory["quality_reports"][key]
-
-
-def clear_quality_report(doc_id: str = None):
-    """Clear cached resume quality report(s)."""
-    memory = load_memory()
-    if "quality_reports" not in memory:
-        return
-
-    if doc_id:
-        memory["quality_reports"].pop(doc_id, None)
-        latest = memory["quality_reports"].get("latest", {})
-        if latest.get("doc_id") == doc_id:
-            memory["quality_reports"].pop("latest", None)
-    else:
-        memory["quality_reports"] = {}
     save_memory(memory)

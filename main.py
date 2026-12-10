@@ -19,13 +19,13 @@ from resume_agent.storage.google_drive import get_subfolder_id_for_job, copy_doc
 from resume_agent.utils.diff import generate_diff_markdown
 from resume_agent.tracking.application_tracker import (
     add_application, update_application_status, list_applications,
-    get_statistics, search_applications, get_application
+    get_statistics, search_applications
 )
 from resume_agent.services.llm_service import LLMService
 from resume_agent.services.resume_versioning import ResumeVersionService
 from resume_agent.utils.logger import logger
 from resume_agent.utils.exceptions import ResumeAgentError, ConfigError
-from resume_agent.utils.progress import track_operation, print_success, print_error, print_info, print_table
+from resume_agent.utils.progress import track_operation, print_success, print_error
 from resume_agent.models.resume import Resume, JobDescription
 from rich.console import Console
 from rich.panel import Panel
@@ -405,7 +405,7 @@ def main():
         validate_config()
     except ConfigError as e:
         print(f"❌ Configuration Error:\n{e}")
-        print("\nRun 'python setup_env.py' to configure your environment.")
+        print("\nRun 'python scripts/setup_env.py' to configure your environment.")
         return 1
     
     parser = argparse.ArgumentParser(

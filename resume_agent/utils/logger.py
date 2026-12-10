@@ -101,10 +101,5 @@ class StructuredLogger:
         else:
             self.logger.debug(message)
     
-    def log_operation(self, operation: str, **kwargs):
-        """Log structured operation data"""
-        self.info(f"Operation: {operation}", operation=operation, **kwargs)
-
-
 # Global logger instance
 logger = StructuredLogger("resume_agent")

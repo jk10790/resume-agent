@@ -5,7 +5,7 @@ Google Drive and Docs endpoints
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File, Form
 from typing import Optional
 
-from resume_agent.storage.google_drive_utils import list_google_docs, list_google_folders, list_resume_files
+from resume_agent.storage.google_drive_utils import list_google_folders, list_resume_files
 from resume_agent.utils.exceptions import GoogleAPIError
 from resume_agent.utils.logger import logger
 

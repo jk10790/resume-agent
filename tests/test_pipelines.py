@@ -36,6 +36,10 @@ class _Ctx:
     c: Optional[str] = None
 
 
+def _record(run, name):
+    return next((record for record in run.steps if record.name == name), None)
+
+
 def test_steps_run_in_order_and_pass_values_forward():
     pipeline = Pipeline(
         "demo",
@@ -81,8 +85,8 @@ def test_an_optional_step_that_fails_does_not_lose_the_run():
     run = pipeline.run(context)
 
     assert context.c == "C"
-    assert run.record_for("flaky").status == "failed"
-    assert run.record_for("last").status == "completed"
+    assert _record(run, "flaky").status == "failed"
+    assert _record(run, "last").status == "completed"
 
 
 def test_an_optional_step_that_suspends_stops_the_run_instead_of_degrading():
@@ -168,7 +172,7 @@ def test_only_runs_the_named_steps():
     run = pipeline.run(context, only=("second",))
 
     assert context.b == "B"
-    assert run.record_for("first").status == "skipped"
+    assert _record(run, "first").status == "skipped"
 
 
 def test_usage_is_attributed_per_step():
@@ -188,9 +192,9 @@ def test_usage_is_attributed_per_step():
     )
     run = pipeline.run(_Ctx(), usage_source=source)
 
-    assert run.record_for("cheap").usage["cost_usd"] == pytest.approx(0.10)
-    assert run.record_for("dear").usage["cost_usd"] == pytest.approx(0.60)
-    assert run.cost_usd == pytest.approx(0.70)
+    assert _record(run, "cheap").usage["cost_usd"] == pytest.approx(0.10)
+    assert _record(run, "dear").usage["cost_usd"] == pytest.approx(0.60)
+    assert run.usage["cost_usd"] == pytest.approx(0.70)
 
 
 def _boom(_context):
@@ -285,7 +289,7 @@ def test_fit_pipeline_parses_and_judges_once(monkeypatch):
     assert parser.parse.call_count == 1
     assert analyzer.analyze.call_count == 1
     assert evaluator.evaluate_fit.call_count == 1
-    assert not run.failed
+    assert all(record.status != "failed" for record in run.steps)
 
 
 def test_fit_pipeline_uses_the_supplied_resume_without_touching_drive():
@@ -355,7 +359,7 @@ def test_tailor_pipeline_resumes_from_an_existing_evaluation(monkeypatch):
     assert analyzer.analyze.call_count == 0
     assert evaluator.evaluate_fit.call_count == 0
     assert context.tailored_resume == "HUMANISED RESUME BODY"
-    assert not run.failed
+    assert all(record.status != "failed" for record in run.steps)
     # Derived review is assembled from results already in hand -- no extra call.
     assert context.review_bundle is not None
 

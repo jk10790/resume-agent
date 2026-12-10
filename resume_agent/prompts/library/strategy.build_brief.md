@@ -69,6 +69,5 @@ JD summary:
 
 Confirmed user skills: {confirmed_skills}
 Confirmed user metrics/evidence: {confirmed_metrics}
-Confirmed reusable evidence/story inventory: {confirmed_evidence}
 User target archetypes: {target_preferences}
 Detected role archetype from system heuristics: {detected_archetype}

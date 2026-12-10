@@ -48,7 +48,7 @@ does not belong in this file.
 MECHANICS
 ---------
 Every function here is pure: it takes sighting dicts (as returned by
-`list_role_sightings` / `list_sightings_for_roles`) and, where relevant, role
+`list_sightings_for_roles`) and, where relevant, role
 dicts, and returns evidence. Nothing in this module opens a database
 connection, calls a model, or makes a network request -- the one exception is
 `compute_freshness_for_roles`, the batch convenience wrapper, which calls

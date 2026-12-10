@@ -22,23 +22,13 @@ def test_upsert_google_user_and_skill_roundtrip():
     assert skills == ["AWS", "Python"]
 
 
-def test_quality_report_and_improved_resume_roundtrip():
+def test_improved_resume_roundtrip():
     user = user_store.upsert_google_user(
         google_sub="test-google-sub-2",
         email="tester2@example.com",
         name="Test User Two",
         picture_url=None,
     )
-
-    saved_report = user_store.save_quality_report_for_user(
-        user["id"],
-        "doc-123",
-        {"overall_score": 82, "ats_score": 79},
-    )
-    loaded_report = user_store.get_quality_report_for_user(user["id"], "doc-123")
-
-    assert saved_report["report"]["overall_score"] == 82
-    assert loaded_report["report"]["ats_score"] == 79
 
     saved_resume = user_store.save_improved_resume_for_user(
         user["id"],
@@ -177,39 +167,6 @@ def test_strategy_brief_event_and_lookup_roundtrip():
 
     assert event["event_type"] == "strategy_approved"
     assert events[-1]["payload"]["reason"] == "Looks accurate"
-
-
-def test_user_evidence_inventory_roundtrip():
-    user = user_store.upsert_google_user(
-        google_sub="test-google-sub-evidence",
-        email="evidence@example.com",
-        name="Evidence User",
-        picture_url=None,
-    )
-
-    saved = user_store.replace_user_evidence_records(
-        user["id"],
-        [
-            {
-                "kind": "achievement",
-                "title": "Scaled API platform",
-                "content": "Scaled a backend API platform to millions of requests per day.",
-                "tags": ["backend", "platform"],
-            },
-            {
-                "kind": "interview_seed",
-                "title": "Reliability incident",
-                "content": "Story about leading a postmortem and fixing reliability gaps.",
-                "tags": ["sre", "incident-response"],
-            },
-        ],
-        state="confirmed",
-        source="user_confirmed",
-    )
-
-    assert len(saved) == 2
-    loaded = user_store.get_user_evidence_records(user["id"], state="confirmed")
-    assert {item["kind"] for item in loaded} == {"achievement", "interview_seed"}
 
 
 def test_target_archetypes_roundtrip():
@@ -354,22 +311,6 @@ def test_discovered_role_feedback_and_listing_order():
     assert dismissed_roles[0]["id"] == second["id"]
     assert feedback[0]["decision"] == "not_relevant"
     assert feedback[0]["reasons"] == ["wrong role family"]
-
-
-def test_discovery_preferences_roundtrip():
-    user = user_store.upsert_google_user(
-        google_sub="test-google-sub-discover-prefs",
-        email="discover-prefs@example.com",
-        name="Discover Preferences User",
-        picture_url=None,
-    )
-
-    prefs = user_store.save_discovery_user_preferences_for_user(
-        user["id"],
-        {"avoid_keywords": ["frontend"], "remote_modes": ["remote"]},
-    )
-
-    assert prefs["defaults"]["avoid_keywords"] == ["frontend"]
 
 
 def _seed_discovered_role(user_id: int, url: str, *, title: str = "Applied AI Engineer", rank: float = 80.0):

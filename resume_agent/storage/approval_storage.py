@@ -33,12 +33,6 @@ class ApprovalStorage(ABC):
         """Delete an approval request"""
         pass
     
-    @abstractmethod
-    def cleanup_expired(self) -> int:
-        """Clean up expired approvals, returns count cleaned"""
-        pass
-
-
 class MemoryApprovalStorage(ApprovalStorage):
     """In-memory storage for approvals (default, suitable for single-instance deployments)"""
     
@@ -74,30 +68,6 @@ class MemoryApprovalStorage(ApprovalStorage):
             del self._storage[approval_id]
             logger.debug("Deleted approval", approval_id=approval_id)
     
-    def cleanup_expired(self) -> int:
-        """Clean up expired approvals"""
-        now = datetime.now()
-        expired = [
-            approval_id for approval_id, entry in self._storage.items()
-            if now > entry["expires_at"]
-        ]
-        for approval_id in expired:
-            del self._storage[approval_id]
-        
-        if expired:
-            logger.info("Cleaned up expired approvals", count=len(expired))
-        
-        return len(expired)
-    
-    def get_all(self) -> Dict[str, ApprovedDraft]:
-        """Get all non-expired approvals (for debugging/admin)"""
-        self.cleanup_expired()
-        return {
-            approval_id: entry["result"]
-            for approval_id, entry in self._storage.items()
-        }
-
-
 class RedisApprovalStorage(ApprovalStorage):
     """Redis-based storage for approvals (for multi-instance deployments)"""
     
@@ -147,17 +117,6 @@ class RedisApprovalStorage(ApprovalStorage):
         except Exception as e:
             logger.error(f"Failed to delete approval from Redis: {e}", exc_info=True)
     
-    def cleanup_expired(self) -> int:
-        """Redis handles expiration automatically, but we can scan for cleanup"""
-        # Redis TTL handles expiration, but we can return count of keys
-        try:
-            keys = self._redis.keys("approval:*")
-            return len(keys)
-        except Exception as e:
-            logger.error(f"Failed to cleanup Redis approvals: {e}", exc_info=True)
-            return 0
-
-
 def create_approval_storage() -> ApprovalStorage:
     """
     Factory function to create appropriate approval storage backend.

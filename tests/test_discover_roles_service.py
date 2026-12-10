@@ -219,7 +219,7 @@ def _sighting_stub(**overrides) -> dict:
     return base
 
 
-def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
+def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch, list_role_sightings):
     """Task 1 (ats_provider) and Task 2 (search_roles) meet here: the req_id a
     provider stub carries must actually reach `role_sightings.req_id`, not
     merely exist somewhere on the stub."""
@@ -237,7 +237,7 @@ def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
     result = service.search_roles(user["id"], criteria)
     role_id = result["roles"][0]["id"]
 
-    sightings = user_store.list_role_sightings(role_id)
+    sightings = list_role_sightings(role_id)
     assert len(sightings) == 1
     assert sightings[0]["req_id"] == "GH-424242"
     assert sightings[0]["source"] == "ats_api"
@@ -251,7 +251,7 @@ def test_search_roles_records_a_sighting_with_the_threaded_req_id(monkeypatch):
         user["id"],
         DiscoverSearchCriteria(search_intent="backend", role_families=["software_engineering"], refresh=True),
     )
-    assert len(user_store.list_role_sightings(role_id)) == 2
+    assert len(list_role_sightings(role_id)) == 2
 
 
 def test_search_roles_persists_freshness_evidence_for_the_batch(monkeypatch):
@@ -274,7 +274,7 @@ def test_search_roles_persists_freshness_evidence_for_the_batch(monkeypatch):
     assert "summary" in freshness
 
 
-def test_a_freshness_failure_never_costs_the_search_its_results(monkeypatch):
+def test_a_freshness_failure_never_costs_the_search_its_results(monkeypatch, list_role_sightings):
     """Freshness is evidence decorating a search that already succeeded, not a
     gate on it (plan WP5/Task 2). A raising `compute_freshness_for_roles`
     must degrade to no freshness data, not lose the roles the search found."""
@@ -304,7 +304,7 @@ def test_a_freshness_failure_never_costs_the_search_its_results(monkeypatch):
     assert not stored.get("freshness_json")
     # And the sighting itself -- an independent piece of evidence recorded
     # before freshness is ever computed -- still landed.
-    assert len(user_store.list_role_sightings(role_id)) == 1
+    assert len(list_role_sightings(role_id)) == 1
 
 
 def _seed_role_for_fit(user_id: int, raw_text: str = "Build applied AI systems in Python."):

@@ -146,7 +146,6 @@ class UserProfileContext(BaseModel):
     detected_skill_records: List[Dict[str, Any]] = Field(default_factory=list, description="Detected skills awaiting confirmation")
     suggested_skill_records: List[Dict[str, Any]] = Field(default_factory=list, description="Suggested skills derived from resume/role")
     confirmed_metric_records: List[Dict[str, Any]] = Field(default_factory=list, description="Confirmed metrics/evidence from the user profile")
-    confirmed_evidence_records: List[Dict[str, Any]] = Field(default_factory=list, description="Reusable confirmed evidence/story inventory")
     target_archetype_preferences: List[Dict[str, str]] = Field(default_factory=list, description="Saved target role archetypes with primary|secondary|adjacent tiers")
     preferred_resume_doc_id: Optional[str] = Field(None, description="Preferred resume Google Doc id")
     preferred_resume_name: Optional[str] = Field(None, description="Preferred resume display name")
@@ -162,11 +161,6 @@ class RequirementsData(BaseModel):
     preferred_skills: List[str] = Field(default_factory=list, description="Nice to have")
     required_experience_years: Optional[float] = Field(None, ge=0, description="Required years if explicitly stated")
     required_education: List[Dict[str, str]] = Field(default_factory=list, description="Education requirements")
-
-
-class ResponsibilitiesData(BaseModel):
-    """Structured responsibilities data"""
-    responsibilities: List[str] = Field(default_factory=list, description="Key responsibilities")
 
 
 class TechnologiesData(BaseModel):
@@ -319,19 +313,6 @@ class ATSScore(BaseModel):
 
 
 # ============================================================================
-# Review Agent Models
-# ============================================================================
-
-class ReviewResult(BaseModel):
-    """Result of review agent"""
-    reviewed_resume: str = Field(..., description="Final reviewed resume")
-    validation: ResumeValidation = Field(..., description="Validation results")
-    review_bundle: Optional["ReviewBundle"] = Field(None, description="Structured multi-surface review bundle")
-    changes_made: List[str] = Field(default_factory=list, description="List of changes made during review")
-    final_quality_score: float = Field(..., ge=0, le=100, description="Final quality score 0-100")
-
-
-# ============================================================================
 # Review Bundle Models
 # ============================================================================
 
@@ -417,28 +398,6 @@ class JobStrategyBrief(BaseModel):
     updated_at: Optional[str] = Field(None, description="Update timestamp")
 
 
-class StrategyApprovalDecision(BaseModel):
-    """Recorded user decision for a strategy brief gate."""
-    strategy_brief_id: int = Field(..., description="Persisted strategy brief id")
-    decision: str = Field(..., description="approved|rejected|override_approved")
-    stage: str = Field("strategy", description="Workflow stage for the decision")
-    reason: Optional[str] = Field(None, description="Optional reviewer note")
-    created_at: Optional[str] = Field(None, description="Decision timestamp")
-
-
-class CandidateEvidenceRecord(BaseModel):
-    """One reusable, user-scoped evidence item for tailoring and interview prep."""
-    id: Optional[int] = Field(None, description="Persisted storage id")
-    kind: str = Field(..., description="achievement|case_study|narrative|translation_note|interview_seed")
-    title: str = Field(..., description="Short label for the evidence")
-    content: str = Field(..., description="Detailed evidence content")
-    tags: List[str] = Field(default_factory=list, description="Role/domain tags")
-    source: str = Field("user_manual", description="Where the evidence came from")
-    state: str = Field("confirmed", description="suggested|confirmed")
-    created_at: Optional[str] = Field(None, description="Creation timestamp")
-    updated_at: Optional[str] = Field(None, description="Update timestamp")
-
-
 class ReviewBundle(BaseModel):
     """Structured review surfaces for authenticity, ATS, job match, strategy alignment, and editorial quality"""
     authenticity: ReviewSection
@@ -447,6 +406,3 @@ class ReviewBundle(BaseModel):
     strategy_alignment: ReviewSection
     editorial: ReviewSection
     overall: ReviewOverall
-
-
-ReviewResult.model_rebuild()

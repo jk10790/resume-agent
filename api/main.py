@@ -32,23 +32,19 @@ from resume_agent.services.resume_source import (
 )
 from resume_agent.services.llm_service import LLMService, get_llm_service
 from resume_agent.storage.google_docs import read_google_doc, read_resume_file, write_to_google_doc
-from resume_agent.storage.google_drive_utils import list_google_docs, list_google_folders, get_file_metadata, GOOGLE_DOC_MIME
+from resume_agent.storage.google_drive_utils import list_google_folders, get_file_metadata, GOOGLE_DOC_MIME
 from resume_agent.storage.user_context import reset_current_user, set_current_user
 from resume_agent.storage.user_store import (
     add_job_strategy_event_for_user,
     find_job_strategy_brief_for_user,
     get_improved_resume_for_user,
     get_job_strategy_brief_for_user,
-    get_user_evidence_records,
-    get_quality_report_for_user,
     get_user_by_id,
     get_user_skill_records,
     list_job_strategy_briefs_for_user,
     list_job_strategy_events_for_user,
     replace_user_skill_records,
-    replace_user_evidence_records,
     save_improved_resume_for_user,
-    save_quality_report_for_user,
     update_job_strategy_brief_status_for_user,
 )
 from resume_agent.review.bundle_builder import build_review_bundle
@@ -955,22 +951,6 @@ async def analyze_resume_quality(request: QualityAnalysisRequest, http_request: 
             ] if quality_report.questions else []
         }
 
-        # Cache the quality report for future tailoring decisions
-        cache_doc_id = request.resume_doc_id or "latest"
-        report_payload = {
-            "overall_score": quality_report.overall_score,
-            "ats_score": quality_report.ats_score,
-            "metrics_count": quality_report.metrics_count,
-            "improvement_priority": quality_report.improvement_priority,
-            "estimated_impact": quality_report.estimated_impact
-        }
-        try:
-            local_user = get_local_user_from_request(http_request)
-            save_quality_report_for_user(int(local_user["id"]), cache_doc_id, report_payload)
-        except HTTPException:
-            from resume_agent.storage.user_memory import save_quality_report
-            save_quality_report(doc_id=cache_doc_id, report=report_payload)
-        
         # Optionally improve (using user answers if provided), with auto-retry if score didn't improve
         if request.improve:
             min_improvement = 3  # Retry if score didn't go up by at least this much

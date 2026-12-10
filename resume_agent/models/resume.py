@@ -2,7 +2,7 @@
 Data models for resume agent using Pydantic for type safety and validation.
 """
 
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from datetime import datetime
 from enum import Enum
@@ -95,22 +95,3 @@ class FitEvaluation(BaseModel):
             ])
         lines.append("=" * 60)
         return "\n".join(lines)
-
-
-class Application(BaseModel):
-    """Job application tracking model"""
-    id: Optional[int] = Field(None, description="Database ID")
-    job_title: str = Field(..., description="Job title")
-    company: str = Field(..., description="Company name")
-    job_url: Optional[str] = Field(None, description="Job listing URL")
-    status: ApplicationStatus = Field(default=ApplicationStatus.PREPARED)
-    fit_score: Optional[int] = Field(None, ge=1, le=10, description="Fit score")
-    resume_doc_id: Optional[str] = Field(None, description="Google Docs resume ID")
-    cover_letter_doc_id: Optional[str] = Field(None, description="Google Docs cover letter ID")
-    notes: Optional[str] = Field(None, description="User notes")
-    interview_date: Optional[datetime] = Field(None, description="Interview date")
-    application_date: datetime = Field(default_factory=datetime.now)
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: datetime = Field(default_factory=datetime.now)
-    
-    model_config = ConfigDict(use_enum_values=True)

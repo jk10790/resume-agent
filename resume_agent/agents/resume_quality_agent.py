@@ -776,49 +776,6 @@ Example answers:
         
         return companies[:5]  # Limit to 5 most recent
     
-    def _calculate_research_based_score(
-        self, ats_score: int, metrics_count: int, issues: List[QualityIssue], resume_text: str
-    ) -> int:
-        """
-        Calculate score using research-backed weights.
-        
-        Weights based on research:
-        - ATS compatibility: 20% (75% rejection rate)
-        - Quantified achievements: 25% (40% hireability increase)
-        - Action verbs: 15%
-        - Structure: 15%
-        - Relevance/Content: 15%
-        - Formatting: 10%
-        """
-        # Base score from ATS compatibility (20% weight)
-        score = ats_score * 0.20
-        
-        # Metrics score (25% weight) - based on count
-        word_count = len(resume_text.split())
-        expected_metrics = max(3, word_count // 150)
-        metrics_ratio = min(1.0, metrics_count / expected_metrics)
-        score += metrics_ratio * 25
-        
-        # Deduct for issues by category
-        category_deductions = {
-            QualityCategory.ATS: 5,
-            QualityCategory.METRICS: 4,
-            QualityCategory.ACTION_VERBS: 3,
-            QualityCategory.STRUCTURE: 4,
-            QualityCategory.CONTENT: 3,
-            QualityCategory.FORMATTING: 2,
-        }
-        
-        for issue in issues:
-            severity_multiplier = 1.5 if issue.severity == IssueSeverity.HIGH else (1.0 if issue.severity == IssueSeverity.MEDIUM else 0.5)
-            deduction = category_deductions.get(issue.category, 2) * severity_multiplier
-            score -= deduction
-        
-        # Base points for having content
-        score += 50  # Base 50 points for having a resume
-        
-        return max(0, min(100, int(score)))
-    
     def _prioritize_by_impact(self, issues: List[QualityIssue]) -> List[str]:
         """
         Prioritize improvements based on research impact.
@@ -1170,80 +1127,6 @@ Example answers:
         
         return issues
     
-    def _analyze_content_llm(self, resume_text: str) -> List[QualityIssue]:
-        """Weak verbs, vagueness, passive voice. Prompt lives in the task library."""
-        return self._issues_from_task(
-            "quality.content", QualityCategory.CONTENT, resume_text, keep_example=True
-        )
-
-    def _analyze_impact(self, resume_text: str) -> List[QualityIssue]:
-        """Achievements too vague to show impact.
-
-        This analyzer used to open with "Check for bullet points without
-        numbers/percentages" and illustrate the fix with an invented
-        "Reduced latency from Xms to Yms" -- which is where fabricated metrics
-        entered resumes. It now asks for a concrete outcome instead.
-        """
-        return self._issues_from_task("quality.impact", QualityCategory.IMPACT, resume_text)
-
-    def _issues_from_task(
-        self,
-        task_id: str,
-        category: "QualityCategory",
-        resume_text: str,
-        *,
-        keep_example: bool = False,
-    ) -> List[QualityIssue]:
-        """Run one analysis task and map its findings onto QualityIssues."""
-        try:
-            data = self.llm_service.run_task(task_id, resume_excerpt=resume_text[:3000])
-        except Exception as e:
-            logger.error(f"Quality analysis '{task_id}' failed: {e}")
-            return []
-
-        findings = data.get("issues") if isinstance(data, dict) else None
-        if not isinstance(findings, list):
-            return []
-
-        issues: List[QualityIssue] = []
-        for item in findings:
-            if not isinstance(item, dict):
-                continue
-            severity = str(item.get("severity", "medium")).upper()
-            issues.append(
-                QualityIssue(
-                    category=category,
-                    severity=IssueSeverity[severity] if severity in IssueSeverity.__members__ else IssueSeverity.MEDIUM,
-                    section=item.get("section", "General"),
-                    issue=item.get("issue", ""),
-                    suggestion=item.get("suggestion", ""),
-                    example=item.get("example") if keep_example else None,
-                )
-            )
-        return issues
-
-    def _calculate_score(self, issues: List[QualityIssue], resume_text: str) -> int:
-        """Calculate overall quality score based on issues found"""
-        # Start with base score
-        score = 85
-        
-        # Deduct for issues
-        for issue in issues:
-            if issue.severity == IssueSeverity.HIGH:
-                score -= 10
-            elif issue.severity == IssueSeverity.MEDIUM:
-                score -= 5
-            else:
-                score -= 2
-        
-        # Bonus for length
-        word_count = len(resume_text.split())
-        if 400 <= word_count <= 800:
-            score += 5
-        
-        # Ensure score is in range
-        return max(0, min(100, score))
-    
     def _identify_strengths(self, resume_text: str) -> List[str]:
         """Identify resume strengths"""
         strengths = []
@@ -1264,40 +1147,6 @@ Example answers:
             strengths.append("Has a dedicated skills section")
         
         return strengths
-    
-    def _prioritize_improvements(self, issues: List[QualityIssue]) -> List[str]:
-        """Prioritize which improvements to make first"""
-        priorities = []
-        
-        # High severity first
-        high_issues = [i for i in issues if i.severity == IssueSeverity.HIGH]
-        if high_issues:
-            categories = set(i.category.value for i in high_issues)
-            for cat in categories:
-                priorities.append(f"Fix {cat} issues (HIGH priority)")
-        
-        # Structure issues are important
-        structure_issues = [i for i in issues if i.category == QualityCategory.STRUCTURE]
-        if structure_issues and "Fix structure issues (HIGH priority)" not in priorities:
-            priorities.append("Improve resume structure")
-        
-        # Impact/metrics are very valuable
-        impact_issues = [i for i in issues if i.category == QualityCategory.IMPACT]
-        if impact_issues:
-            priorities.append("Add metrics and quantify achievements")
-        
-        return priorities[:5]  # Top 5 priorities
-    
-    def _estimate_impact(self, current_score: int, issues: List[QualityIssue]) -> str:
-        """Estimate the impact of fixing issues"""
-        high_count = sum(1 for i in issues if i.severity == IssueSeverity.HIGH)
-        
-        if current_score >= 80:
-            return "Your resume is already strong. Minor improvements possible."
-        elif current_score >= 60:
-            return f"Fixing {high_count} high-priority issues could significantly improve your response rate."
-        else:
-            return f"Your resume needs work. Addressing these issues could dramatically improve your job search success."
     
     def _apply_improvements_with_context(
         self,
@@ -1527,42 +1376,6 @@ Example answers:
         for source, target in replacements.items():
             updated = re.sub(rf"\b{re.escape(source)}\b", target, updated, flags=re.IGNORECASE)
         return self._normalize_resume_layout(updated)
-
-    def _split_long_bullets(self, resume_text: str) -> str:
-        lines = resume_text.splitlines()
-        updated_lines: List[str] = []
-        changed = False
-
-        for line in lines:
-            stripped = line.strip()
-            bullet_match = re.match(r"^(\s*[-•*]\s+)(.+)$", line)
-            if not bullet_match:
-                updated_lines.append(line)
-                continue
-
-            prefix, content = bullet_match.groups()
-            if len(stripped.split()) <= 35:
-                updated_lines.append(line)
-                continue
-
-            separators = list(re.finditer(r",\s+|;\s+|\s+and\s+", content))
-            if not separators:
-                updated_lines.append(line)
-                continue
-
-            midpoint = len(content) / 2
-            split_match = min(separators, key=lambda match: abs(match.start() - midpoint))
-            first = content[:split_match.start()].strip(" ,;")
-            second = content[split_match.end():].strip(" ,;")
-            if len(first.split()) < 6 or len(second.split()) < 6:
-                updated_lines.append(line)
-                continue
-
-            updated_lines.append(f"{prefix}{first}")
-            updated_lines.append(f"{prefix}{second[:1].upper()}{second[1:]}")
-            changed = True
-
-        return self._normalize_resume_layout("\n".join(updated_lines)) if changed else resume_text
 
     def _split_long_entries_in_document(
         self,
@@ -1823,15 +1636,6 @@ Example answers:
             logger.warning(f"Verbatim cleanup failed: {e}")
             return candidate_resume
     
-    def _apply_improvements(
-        self,
-        resume_text: str,
-        issues: List[QualityIssue]
-    ) -> Tuple[str, List[str]]:
-        """Legacy method - calls new method without user context"""
-        improved, changes, _ = self._apply_improvements_with_context(resume_text, issues, {})
-        return improved, changes
-
     def _remove_unverified_metrics(self, resume_text: str, metrics: List[str]) -> str:
         """Remove or soften metrics that were not verified."""
         if not metrics:

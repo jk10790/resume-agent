@@ -17,7 +17,6 @@ from ..config import settings
 from ..storage.cache_store import get_cache_store
 from ..storage.user_store import get_db_connection
 from ..storage.user_store import (
-    get_discovery_user_preferences_for_user,
     get_discovered_role_for_user,
     link_discovered_role_strategy_brief_for_user,
     list_discovered_role_feedback_for_user,
@@ -27,7 +26,6 @@ from ..storage.user_store import (
     record_role_sighting,
     save_discovered_role_fit_for_user,
     save_or_merge_discovered_role_for_user,
-    save_discovery_user_preferences_for_user,
     set_role_freshness,
     set_role_triage,
     update_discovered_role_inbox_state_for_user,
@@ -161,27 +159,6 @@ class DiscoverRolesService:
             "reason": reason,
         }
 
-    def get_preferences(self, user_id: int) -> dict[str, Any]:
-        return get_discovery_user_preferences_for_user(user_id)
-
-    def save_preferences(self, user_id: int, defaults: dict[str, Any]) -> dict[str, Any]:
-        normalized = DiscoverSearchCriteria(
-            search_intent=defaults.get("search_intent", ""),
-            role_families=defaults.get("role_families") or [],
-            seniority=defaults.get("seniority", "any"),
-            remote_modes=defaults.get("remote_modes") or [],
-            include_locations=defaults.get("include_locations") or [],
-            exclude_locations=defaults.get("exclude_locations") or [],
-            must_have_keywords=defaults.get("must_have_keywords") or [],
-            avoid_keywords=defaults.get("avoid_keywords") or [],
-            company_tags=defaults.get("company_tags") or [],
-            prefer_visa_sponsorship=bool(defaults.get("prefer_visa_sponsorship")),
-            page_size=defaults.get("page_size", settings.discover_max_display_results),
-            refresh=False,
-        ).normalized()
-        normalized.pop("refresh", None)
-        return save_discovery_user_preferences_for_user(user_id, normalized)
-
     def ensure_available(self) -> None:
         if not settings.discover_enabled or not self.provider:
             raise DiscoverConfigError(DISCOVER_STATUS_REASONS["provider_missing"])
@@ -284,7 +261,6 @@ class DiscoverRolesService:
             "discover_structured_posting",
             cache_key,
             payload,
-            source_hash=payload.get("raw_text_hash"),
             expires_at=self._expiry(ttl_hours),
         )
         canonical_cache_key = self._structured_cache_key(payload["canonical_url"])
@@ -293,7 +269,6 @@ class DiscoverRolesService:
                 "discover_structured_posting",
                 canonical_cache_key,
                 payload,
-                source_hash=payload.get("raw_text_hash"),
                 expires_at=self._expiry(ttl_hours),
             )
         return payload
@@ -384,7 +359,6 @@ class DiscoverRolesService:
                 "discover_structured_posting",
                 cache_key,
                 payload,
-                source_hash=raw_text_hash,
                 expires_at=self._expiry(settings.discover_posting_recent_ttl_hours),
             )
             return payload
@@ -734,8 +708,6 @@ class DiscoverRolesService:
                         "discover_llm_enrichment",
                         self._enrichment_cache_key(raw_text_hash),
                         payload,
-                        source_hash=raw_text_hash,
-                        prompt_version=DISCOVERY_PROMPT_VERSION,
                     )
                 enriched.append({**role, **payload})
 

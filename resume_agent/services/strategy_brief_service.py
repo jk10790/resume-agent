@@ -54,11 +54,6 @@ class StrategyBriefService:
             for record in (profile_context.confirmed_metric_records if profile_context else [])[:15]
             if record.get("raw")
         ) or "None confirmed"
-        confirmed_evidence = " | ".join(
-            f"{record.get('kind', 'evidence')}: {record.get('title', '')} - {record.get('content', '')}"
-            for record in (profile_context.confirmed_evidence_records if profile_context else [])[:10]
-            if record.get("title") and record.get("content")
-        ) or "None confirmed"
         target_preferences = normalize_target_archetype_preferences(
             profile_context.target_archetype_preferences if profile_context else []
         )
@@ -91,7 +86,6 @@ class StrategyBriefService:
             jd_excerpt=analyzed_jd.raw_text[:3500],
             confirmed_skills=confirmed_skills,
             confirmed_metrics=confirmed_metrics,
-            confirmed_evidence=confirmed_evidence,
             target_preferences=target_preferences_summary,
             detected_archetype=detected_archetype,
         )
@@ -294,11 +288,6 @@ class StrategyBriefService:
                 record.get("raw", "")
                 for record in (profile_context.confirmed_metric_records if profile_context else [])[:12]
                 if record.get("raw")
-            ) or "None",
-            confirmed_evidence=" | ".join(
-                f"{record.get('kind', 'evidence')}: {record.get('title', '')} - {record.get('content', '')}"
-                for record in (profile_context.confirmed_evidence_records if profile_context else [])[:8]
-                if record.get("title") and record.get("content")
             ) or "None",
         )
         if not isinstance(payload, dict):

@@ -1455,7 +1455,7 @@ def test_ingest_posting_reports_a_blocked_fetch(monkeypatch):
     assert "out of scope" in result
 
 
-def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_sighting(monkeypatch):
+def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_sighting(monkeypatch, list_role_sightings):
     # WP2 gap 1: `_stub_from_extracted` (job_api_provider.py) already carries a schema.org JSON-LD
     # `identifier` as `stub["req_id"]` -- the bug was that `ingest_posting` hardcoded `req_id=None`
     # on both the saved role and the `record_role_sighting` call, throwing the extraction away.
@@ -1484,7 +1484,7 @@ def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_si
     # The `role_sightings` row -- not `discovered_roles` itself, which has no req_id column at
     # all -- is where a freshness sweep actually reads req_id from (see freshness.py); this is
     # the end-to-end effect the fix must produce, not merely a dict key returning correctly.
-    sightings = user_store_module.list_role_sightings(role_id)
+    sightings = list_role_sightings(role_id)
     assert sightings, "expected a role_sightings row for this ingest"
     assert sightings[-1]["req_id"] == "REQ-4821"
     assert sightings[-1]["source"] == "session_ingest"
@@ -1718,7 +1718,7 @@ def test_ingest_jobs_refuses_a_dice_job_whose_summary_is_too_short_and_says_the_
     assert "ingest_posting(https://www.dice.com/job-detail/" not in result
 
 
-def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(monkeypatch):
+def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(monkeypatch, list_role_sightings):
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
     hydrated_body = _posting_body("Own the platform. ", min_chars=1200)
     _dice_fetch(monkeypatch, body=hydrated_body)
@@ -1739,7 +1739,7 @@ def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(
     assert saved["raw_text"] != _dice_summary()
     assert "truncated preview only" not in result
 
-    sightings = user_store_module.list_role_sightings(role_id)
+    sightings = list_role_sightings(role_id)
     assert sightings[-1]["source"] == "session_ingest_dice"
     assert sightings[-1]["req_id"] == "dice-guid-999"
 

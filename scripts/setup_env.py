@@ -69,16 +69,6 @@ def setup_env_from_user_input():
     print(f"✅ Found resume doc '{file_name}' → {file_id}")
     update_env("RESUME_DOC_ID", file_id)
 
-    # LangChain API key (optional)
-    api_key = input("🔐 Enter your LangChain API key (or press Enter to skip): ").strip()
-    if api_key:
-        update_env("LANGCHAIN_API_KEY", api_key)
-
-    # Tracing opt-out
-    disable_tracing = input("🚫 Disable LangSmith tracing? (y/n): ").strip().lower()
-    if disable_tracing == "y":
-        update_env("LANGCHAIN_TRACING_V2", "false")
-
     # Ollama model
     ollama_model = input("🤖 Enter the Ollama model to use [default: llama2]: ").strip()
     update_env("OLLAMA_MODEL", ollama_model or "llama2")

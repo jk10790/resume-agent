@@ -1,3 +1,5 @@
+import uuid
+
 from resume_agent.storage.cache_store import SQLiteCacheStore
 from resume_agent.utils.agent_cache import AgentCache
 
@@ -10,8 +12,6 @@ def test_sqlite_cache_store_put_get_and_namespace_delete():
         "test_namespace",
         "entry1",
         {"value": 123},
-        source_hash="source-a",
-        schema_version="schema-v1",
     )
 
     assert store.get("test_namespace", "entry1") == {"value": 123}
@@ -22,10 +22,10 @@ def test_sqlite_cache_store_put_get_and_namespace_delete():
 
 def test_agent_cache_round_trip():
     cache = AgentCache()
-    cache.clear_cache()
 
-    resume_text = "Jane Doe\nPython AWS"
-    jd_text = "Need Python and AWS"
+    nonce = uuid.uuid4().hex
+    resume_text = f"Jane Doe\nPython AWS {nonce}"
+    jd_text = f"Need Python and AWS {nonce}"
     parsed = {"all_skills": ["Python", "AWS"]}
     analyzed = {"required_skills": ["Python", "AWS"]}
 
@@ -40,10 +40,9 @@ def test_agent_cache_round_trip():
 
 def test_agent_cache_uses_source_cache_key_for_parsed_resume():
     cache = AgentCache()
-    cache.clear_cache()
 
     parsed = {"all_skills": ["Python"]}
-    source_cache_key = "drive:doc_123:application/vnd.google-apps.document:2026-04-15T10:00:00Z"
+    source_cache_key = f"drive:doc_{uuid.uuid4().hex}:application/vnd.google-apps.document:2026-04-15T10:00:00Z"
 
     cache.set_parsed_resume("Original resume text", parsed, source_cache_key=source_cache_key)
 

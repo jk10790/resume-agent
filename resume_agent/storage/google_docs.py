@@ -18,14 +18,6 @@ def get_services():
         fix_instructions="Open the Resume Agent web app and sign in with Google.",
     )
 
-def get_folder_id_by_name(drive_service, folder_name, parent_id=None):
-    query = f"name = '{folder_name}' and mimeType = 'application/vnd.google-apps.folder'"
-    if parent_id:
-        query += f" and '{parent_id}' in parents"
-    results = drive_service.files().list(q=query, fields="files(id, name)").execute()
-    files = results.get("files", [])
-    return files[0]["id"] if files else None
-
 def create_folder(drive_service, folder_name, parent_id=None):
     metadata = {
         'name': folder_name,
@@ -35,18 +27,6 @@ def create_folder(drive_service, folder_name, parent_id=None):
         metadata['parents'] = [parent_id]
     folder = drive_service.files().create(body=metadata, fields='id').execute()
     return folder['id']
-
-def get_or_create_folder(drive_service, name, parent_id=None):
-    folder_id = get_folder_id_by_name(drive_service, name, parent_id)
-    if folder_id:
-        return folder_id
-    return create_folder(drive_service, name, parent_id)
-
-def get_file_id_by_name(drive_service, name, parent_id):
-    query = f"name = '{name}' and '{parent_id}' in parents and mimeType='application/vnd.google-apps.document'"
-    results = drive_service.files().list(q=query, fields="files(id, name)").execute()
-    files = results.get("files", [])
-    return files[0]["id"] if files else None
 
 def read_google_doc(docs_service, doc_id):
     """Read content from Google Doc with error handling"""
@@ -127,11 +107,6 @@ def create_google_doc_in_folder(drive_service, folder_id: str, name: str, conten
     write_to_google_doc(doc_id, content, docs_service=docs_service)
     return doc_id
 
-
-def copy_google_doc(drive_service, source_doc_id, new_name, parent_id):
-    body = {'name': new_name, 'parents': [parent_id]}
-    copied = drive_service.files().copy(fileId=source_doc_id, body=body).execute()
-    return copied['id']
 
 def write_to_google_doc(doc_id, content, docs_service=None):
     """

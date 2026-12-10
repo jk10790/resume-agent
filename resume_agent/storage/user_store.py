@@ -89,20 +89,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS user_quality_reports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            doc_id TEXT NOT NULL,
-            report_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(user_id, doc_id),
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        )
-        """
-    )
-    conn.execute(
-        """
         CREATE TABLE IF NOT EXISTS user_metric_inventory (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -164,23 +150,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             FOREIGN KEY(user_id) REFERENCES users(id),
             FOREIGN KEY(strategy_brief_id) REFERENCES job_strategy_briefs(id)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_evidence_inventory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            kind TEXT NOT NULL,
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            tags_json TEXT DEFAULT '[]',
-            source TEXT DEFAULT 'user_manual',
-            state TEXT DEFAULT 'confirmed',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id)
         )
         """
     )
@@ -280,17 +249,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             FOREIGN KEY(user_id) REFERENCES users(id),
             FOREIGN KEY(discovered_role_id) REFERENCES discovered_roles(id)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS discovery_user_preferences (
-            user_id INTEGER PRIMARY KEY,
-            defaults_json TEXT NOT NULL DEFAULT '{}',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id)
         )
         """
     )
@@ -396,11 +354,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_skills_user_id ON user_skill_inventory(user_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_metrics_user_id ON user_metric_inventory(user_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_quality_reports_user_doc ON user_quality_reports(user_id, doc_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_improved_resumes_user_doc ON user_improved_resumes(user_id, doc_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_strategy_briefs_user_job ON job_strategy_briefs(user_id, company, job_title)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_strategy_events_brief ON job_strategy_events(strategy_brief_id, created_at)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_evidence_user_state ON user_evidence_inventory(user_id, state, kind)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_target_archetypes_user ON user_target_archetypes(user_id, tier)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_user_state ON discovered_roles(user_id, inbox_state)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_discovered_roles_user_rank ON discovered_roles(user_id, rank_score DESC)")
@@ -755,47 +711,6 @@ def replace_user_metric_records(
     finally:
         conn.close()
     return get_user_metric_records(user_id, state=state)
-
-
-def save_quality_report_for_user(user_id: int, doc_id: Optional[str], report: Dict[str, Any]) -> Dict[str, Any]:
-    key = doc_id or "latest"
-    now = _utcnow()
-    payload = json.dumps(report)
-    conn = get_db_connection()
-    try:
-        for row_key in {key, "latest"}:
-            conn.execute(
-                """
-                INSERT INTO user_quality_reports (user_id, doc_id, report_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, doc_id)
-                DO UPDATE SET report_json = excluded.report_json, updated_at = excluded.updated_at
-                """,
-                (user_id, row_key, payload, now, now),
-            )
-        conn.commit()
-        return {"report": report, "doc_id": doc_id, "updated_at": now}
-    finally:
-        conn.close()
-
-
-def get_quality_report_for_user(user_id: int, doc_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    key = doc_id or "latest"
-    conn = get_db_connection()
-    try:
-        row = conn.execute(
-            "SELECT report_json, updated_at FROM user_quality_reports WHERE user_id = ? AND doc_id = ?",
-            (user_id, key),
-        ).fetchone()
-        if not row:
-            return None
-        return {
-            "report": json.loads(row["report_json"]),
-            "doc_id": doc_id,
-            "updated_at": row["updated_at"],
-        }
-    finally:
-        conn.close()
 
 
 def save_improved_resume_for_user(
@@ -1268,43 +1183,6 @@ def link_discovered_role_strategy_brief_for_user(user_id: int, role_id: int, str
         conn.close()
 
 
-def get_discovery_user_preferences_for_user(user_id: int) -> Dict[str, Any]:
-    conn = get_db_connection()
-    try:
-        row = conn.execute(
-            "SELECT defaults_json, created_at, updated_at FROM discovery_user_preferences WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        if not row:
-            return {"defaults": {}, "created_at": None, "updated_at": None}
-        return {
-            "defaults": _json_loads(row["defaults_json"], {}),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-    finally:
-        conn.close()
-
-
-def save_discovery_user_preferences_for_user(user_id: int, defaults: Dict[str, Any]) -> Dict[str, Any]:
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        conn.execute(
-            """
-            INSERT INTO discovery_user_preferences (user_id, defaults_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET defaults_json = excluded.defaults_json, updated_at = excluded.updated_at
-            """,
-            (user_id, json.dumps(defaults or {}), now, now),
-        )
-        conn.commit()
-        return get_discovery_user_preferences_for_user(user_id)
-    finally:
-        conn.close()
-
-
 def save_job_strategy_brief_for_user(
     user_id: int,
     brief: Dict[str, Any],
@@ -1498,96 +1376,6 @@ def list_job_strategy_events_for_user(user_id: int, strategy_brief_id: int) -> L
                 "event_type": row["event_type"],
                 "payload": json.loads(row["event_payload_json"] or "{}"),
                 "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
-    finally:
-        conn.close()
-
-
-def replace_user_evidence_records(
-    user_id: int,
-    records: Sequence[Dict[str, Any]],
-    *,
-    state: str = "confirmed",
-    source: str = "user_manual",
-) -> List[Dict[str, Any]]:
-    now = _utcnow()
-    conn = get_db_connection()
-    try:
-        conn.execute(
-            "DELETE FROM user_evidence_inventory WHERE user_id = ? AND state = ?",
-            (user_id, state),
-        )
-        prepared = []
-        for record in records:
-            kind = str(record.get("kind") or "").strip()
-            title = str(record.get("title") or "").strip()
-            content = str(record.get("content") or "").strip()
-            if not kind or not title or not content:
-                continue
-            tags = [str(tag).strip() for tag in record.get("tags", []) if str(tag).strip()]
-            prepared.append(
-                (
-                    user_id,
-                    kind,
-                    title,
-                    content,
-                    json.dumps(tags),
-                    str(record.get("source") or source),
-                    state,
-                    now,
-                    now,
-                )
-            )
-        conn.executemany(
-            """
-            INSERT INTO user_evidence_inventory (
-                user_id, kind, title, content, tags_json, source, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            prepared,
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return get_user_evidence_records(user_id, state=state)
-
-
-def get_user_evidence_records(user_id: int, *, state: Optional[str] = None) -> List[Dict[str, Any]]:
-    conn = get_db_connection()
-    try:
-        if state is None:
-            rows = conn.execute(
-                """
-                SELECT id, kind, title, content, tags_json, source, state, created_at, updated_at
-                FROM user_evidence_inventory
-                WHERE user_id = ?
-                ORDER BY updated_at DESC, id DESC
-                """,
-                (user_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, kind, title, content, tags_json, source, state, created_at, updated_at
-                FROM user_evidence_inventory
-                WHERE user_id = ? AND state = ?
-                ORDER BY updated_at DESC, id DESC
-                """,
-                (user_id, state),
-            ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "kind": row["kind"],
-                "title": row["title"],
-                "content": row["content"],
-                "tags": json.loads(row["tags_json"] or "[]"),
-                "source": row["source"],
-                "state": row["state"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
             }
             for row in rows
         ]
@@ -2142,21 +1930,8 @@ def record_role_sighting(
         conn.close()
 
 
-def list_role_sightings(role_id: int) -> List[Dict[str, Any]]:
-    """Return every sighting for a role, oldest first."""
-    conn = get_db_connection()
-    try:
-        rows = conn.execute(
-            "SELECT * FROM role_sightings WHERE role_id = ? ORDER BY seen_at ASC, id ASC",
-            (role_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        conn.close()
-
-
 def list_sightings_for_roles(role_ids: Sequence[int]) -> Dict[int, List[Dict[str, Any]]]:
-    """Batch form of list_role_sightings, so a freshness sweep over many roles does not
+    """Batch read of sightings, so a freshness sweep over many roles does not
 
     issue one query per role. Every requested id is present in the result, mapped to
     an empty list when it has no sightings.

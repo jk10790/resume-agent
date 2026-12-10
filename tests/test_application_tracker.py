@@ -79,7 +79,10 @@ def test_application_rows_include_linked_strategy_snapshot():
         strategy_brief_id=brief["id"],
     )
 
-    application = application_tracker.get_application(application_id, user_id=user["id"])
+    application = next(
+        (app for app in application_tracker.list_applications(user_id=user["id"]) if app["id"] == application_id),
+        None,
+    )
 
     assert application is not None
     assert application["strategy_brief"]["id"] == brief["id"]

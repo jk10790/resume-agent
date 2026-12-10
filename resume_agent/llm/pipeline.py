@@ -95,18 +95,6 @@ class PipelineRun:
     steps: List[StepRecord] = field(default_factory=list)
     usage: Dict[str, Any] = field(default_factory=dict)
 
-    @property
-    def failed(self) -> bool:
-        return any(record.status == "failed" for record in self.steps)
-
-    @property
-    def cost_usd(self) -> float:
-        return float(self.usage.get("cost_usd") or 0.0)
-
-    def record_for(self, name: str) -> Optional[StepRecord]:
-        return next((record for record in self.steps if record.name == name), None)
-
-
 def _usage_delta(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
     """Difference between two usage snapshots, ignoring non-numeric fields.
 

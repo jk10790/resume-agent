@@ -91,20 +91,13 @@ class SQLiteCacheStore:
         cache_key: str,
         payload: Dict[str, Any],
         *,
-        source_hash: Optional[str] = None,
-        schema_version: str = "v1",
-        prompt_version: str = "v1",
-        policy_version: str = "v1",
-        provider: Optional[str] = None,
-        model: Optional[str] = None,
         expires_at: Optional[str] = None,
     ) -> None:
         """Store `payload` under (namespace, cache_key).
 
-        `source_hash`, `schema_version`, `prompt_version`, `policy_version`,
-        `provider` and `model` are accepted so existing callers keep working,
-        but they are no longer stored: nothing ever read them back. Any
-        invalidation that depends on one of them must put it in `cache_key`.
+        No version or provenance metadata is stored: nothing reads it back.
+        Any invalidation that depends on a schema, prompt, policy, provider or
+        model version must put it in `cache_key`.
         """
         now = _utcnow()
         conn = get_db_connection()

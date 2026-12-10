@@ -66,10 +66,6 @@ class FitContext:
     analyzed_jd: Optional[Any] = None
     evaluation: Optional[Any] = None
 
-    def usage_source(self):
-        return self.services.llm_service
-
-
 @dataclass
 class TailorContext:
     """State carried through the tailoring pipeline."""
@@ -102,10 +98,6 @@ class TailorContext:
     approval_required: bool = False
     approval_status: Optional[str] = None
     approval_stage: Optional[str] = None
-
-    def usage_source(self):
-        return self.services.llm_service
-
 
 @dataclass
 class PipelineServices:
