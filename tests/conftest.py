@@ -55,3 +55,14 @@ def _clear_sqlite_state():
         conn.commit()
     finally:
         conn.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_google_login(monkeypatch, tmp_path):
+    # The MCP server signs in to Google through a browser when a fit/tailor run
+    # needs the resume. Tests must never open a browser or read the real saved
+    # token: behave as the server did before sign-in existed (no services).
+    from resume_agent.agent import google_login
+
+    monkeypatch.setattr(google_login, "TOKEN_PATH", tmp_path / "google_token.json")
+    monkeypatch.setattr(google_login, "get_google_services", lambda *a, **k: None)

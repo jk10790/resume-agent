@@ -79,3 +79,6 @@ tailoring_cache.json
 
 # Derived from DOL PERM disclosure data; regenerate with scripts/build_sponsors.py
 config/sponsors.json
+
+# northstar-jobs MCP Google login (resume_agent/agent/google_login.py)
+.northstar_google_token.json

@@ -98,6 +98,7 @@ from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
 from ..services.llm_service import get_llm_service
 from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
+from . import google_login
 from ..storage.user_store import (
     create_brief_proposal,
     get_company,
@@ -157,6 +158,21 @@ def resolve_user_id() -> int:
         raise UserResolutionError("No signed-in local user. Sign in through the web UI once first.")
     addresses = ", ".join(str(row["email"]) for row in rows)
     raise UserResolutionError(f"Several local users ({addresses}). Set RESUME_AGENT_USER_EMAIL.")
+
+
+def _google_services(user_id: int):
+    """Drive/Docs clients for reading the resume, signing in through the browser if needed.
+
+    A stdio server cannot see the web app's Google session, so it keeps its own
+    login (see `google_login.py`). The first call opens Google's sign-in page and
+    blocks until you finish it; later calls reuse the saved, auto-refreshed token.
+    """
+    row = get_db_connection().execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
+    hint = str(row["email"]) if row and row["email"] else None
+    try:
+        return google_login.get_google_services(interactive=True, login_hint=hint)
+    except google_login.GoogleLoginError as exc:
+        raise ResumeUnavailable(f"Google sign-in needed to read your resume. {exc}", code="no_google_session") from exc
 
 
 def _service() -> DiscoverRolesService:
@@ -1033,7 +1049,7 @@ def fit_prepare(role_id: int) -> str:
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
     try:
-        result = _service().start_role_fit(user_id, role_id)
+        result = _service().start_role_fit(user_id, role_id, google_services=_google_services(user_id))
     except KeyError:
         return f"No role {role_id}."
     except ResumeUnavailable as exc:
@@ -1069,7 +1085,9 @@ def fit_record(role_id: int, run_id: str, token: str, completion: str) -> str:
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
     try:
-        result = _service().continue_role_fit(user_id, role_id, run_id, token, completion)
+        result = _service().continue_role_fit(
+            user_id, role_id, run_id, token, completion, google_services=_google_services(user_id)
+        )
     except KeyError:
         return f"No role {role_id}."
     except (resumable.RunNotFound, resumable.WrongRun, ValueError, PermissionError) as exc:
@@ -2011,8 +2029,8 @@ def tailor_start(role_id: int) -> str:
         local_user_id=user_id,
         discovered_role_id=role_id,
     )
-    services = PipelineServices(llm_service=get_llm_service())
     try:
+        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
         result = resumable.start_tailor(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"
@@ -2069,12 +2087,14 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
         return f"No tailor run {run_id!r}."
 
     pipeline_name = row.get("pipeline") or ""
-    services = PipelineServices(llm_service=get_llm_service())
     try:
+        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
         result = resumable.resume(run_id, token, completion, services)
     except (resumable.RunNotFound, resumable.WrongRun, ValueError) as exc:
         return f"Not recorded: {exc}"
     except CompletionInvalid as exc:
+        return f"Not recorded: {exc}"
+    except ResumeUnavailable as exc:
         return f"Not recorded: {exc}"
 
     if isinstance(result, resumable.Suspended):
@@ -2194,8 +2214,8 @@ def tailor_dry_run(role_id: int) -> str:
         local_user_id=user_id,
         discovered_role_id=role_id,
     )
-    services = PipelineServices(llm_service=get_llm_service())
     try:
+        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
         result = resumable.start_tailor_preview(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"
@@ -2210,7 +2230,53 @@ def tailor_dry_run(role_id: int) -> str:
     return _render_tailor_preview_diff(role_id, result.context)
 
 
+@mcp.tool()
+def google_sign_in(sign_out: bool = False) -> str:
+    """Sign in to Google so fit and tailor runs can read your resume Google Doc.
+
+    Opens Google's sign-in page in your default browser and waits (up to 5
+    minutes) for you to approve read-only Drive/Docs access. The login is saved
+    locally and refreshed automatically, so this is a one-time step -- and
+    `fit_prepare`, `tailor_start` and `tailor_dry_run` trigger it themselves
+    when needed. Call it up front to get sign-in out of the way, or with
+    `sign_out=True` to forget the saved login. If it reports the port is busy,
+    stop the Resume Agent web app for a moment and call again.
+    """
+    if sign_out:
+        return "Signed out of Google." if google_login.sign_out() else "Was not signed in."
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    already = google_login.is_signed_in()
+    try:
+        _google_services(user_id)
+    except ResumeUnavailable as exc:
+        return str(exc)
+    return "Already signed in to Google." if already else "Signed in to Google. Fit and tailor runs can now read your resume."
+
+
+def _move_console_logging_to_stderr() -> None:
+    """stdout is the MCP stdio transport: a log line printed there corrupts the stream.
+
+    `utils/logger.py` logs to stdout (right for the CLI and web app), so when
+    running as an MCP server, point every stdout handler at stderr instead --
+    Claude Code keeps stderr as the server's log.
+    """
+    import logging
+    import sys
+
+    loggers = [logging.getLogger()] + [
+        lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)
+    ]
+    for lg in loggers:
+        for handler in lg.handlers:
+            if isinstance(handler, logging.StreamHandler) and getattr(handler, "stream", None) is sys.stdout:
+                handler.setStream(sys.stderr)
+
+
 def main() -> None:
+    _move_console_logging_to_stderr()
     mcp.run()
 
 

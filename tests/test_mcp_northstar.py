@@ -714,7 +714,7 @@ def test_fit_prepare_persists_directly_on_the_rare_no_suspend_finish(monkeypatch
 
 
 def test_fit_record_reports_the_persisted_score_once_the_run_finishes(monkeypatch):
-    def _continue(user_id, role_id, run_id, token, completion):
+    def _continue(user_id, role_id, run_id, token, completion, **_kwargs):
         assert run_id == "run-abc-123"
         return {
             "evaluation": {
@@ -752,7 +752,7 @@ def test_fit_record_returns_the_next_question_when_the_run_is_not_finished(monke
 
 
 def test_fit_record_surfaces_a_run_id_mismatch(monkeypatch):
-    def _continue(user_id, role_id, run_id, token, completion):
+    def _continue(user_id, role_id, run_id, token, completion, **_kwargs):
         raise resumable.WrongRun(f"prepare_token does not match the pending completion for run {run_id!r}")
 
     monkeypatch.setattr(mcp_discovery, "_service", lambda: _StubService(continue_role_fit=_continue))
