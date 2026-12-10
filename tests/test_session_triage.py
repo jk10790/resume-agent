@@ -1,20 +1,20 @@
 """Session-first fit and triage (WP6, service half).
 
 `evaluate_role_fit` on `DiscoverRolesService` stays the headless path,
-unchanged. `prepare_role_fit` / `record_role_fit` let the same judgement --
-the `fit.evaluate` call -- happen in the caller's own session instead, via the
-`prepare_task` / `accept_completion` protocol WP1a ships
-(`resume_agent/llm/session_executor.py`). `prepare_triage` / `record_triage`
+unchanged. `start_role_fit` / `continue_role_fit` let the same judgement happen
+in the caller's own session instead, via the `prepare_task` /
+`accept_completion` protocol (`resume_agent/llm/session_executor.py`) and the
+resumable spine. `prepare_triage` / `record_triage`
 do the equivalent for `discover.triage`, a batch verdict call that has no
 headless counterpart to stay parallel with.
 
 What each test proves, in the order the plan's Task 4 states its acceptance
 criteria:
 
-- `test_record_role_fit_is_byte_identical_to_evaluate_role_fit`: a fit
-  recorded through `record_role_fit` matches, field for field, one
+- `test_continue_role_fit_is_byte_identical_to_evaluate_role_fit`: a fit
+  recorded through `start_role_fit`/`continue_role_fit` matches, field for field, one
   `evaluate_role_fit` produces for the same role, resume and model answer --
-  both paths run the *real* fit pipeline prefix (resume parse, JD analysis),
+  both paths run the *real* fit pipeline (resume parse, JD analysis),
   not a mocked orchestrator, so this is the actual persisted row, not a
   stand-in for it.
 - `test_missing_confidence_is_accepted_headless_but_rejected_by_the_session_path`:
@@ -35,7 +35,6 @@ import json
 
 import pytest
 
-from resume_agent.config import settings
 from resume_agent.llm.session_executor import CompletionInvalid
 from resume_agent.pipelines import resumable
 from resume_agent.services.discover_roles_service import DiscoverRolesService
@@ -220,102 +219,17 @@ def _stub_resume_loading(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# prepare_role_fit / record_role_fit
+# Strict-key gap: headless vs resumable session path
 # --------------------------------------------------------------------------
 
 
-def test_prepare_role_fit_renders_the_existing_fit_evaluate_task():
-    user = _fit_user("session-fit-prepare")
-    role = _seed_role(user["id"])
-    llm = _session_llm()
-    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm)
-    settings_min = settings.discover_min_extracted_text_chars  # noqa: F841 (documents intent, unused)
-
-    prepared = service.prepare_role_fit(user["id"], role["id"], llm_service=llm)
-
-    assert prepared.task_id == "fit.evaluate"
-    assert prepared.expects_json is True
-    assert "Senior Backend Engineer" not in prepared.system  # system prompt is the rules, not the data
-    # The rendered human message actually carries this role's resume/JD data,
-    # not a placeholder.
-    assert "Kafka" in prepared.human
-    assert prepared.prepare_token
-
-
-def test_prepare_role_fit_raises_key_error_for_unknown_role():
-    user = _fit_user("session-fit-prepare-missing")
-    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=_session_llm())
-
-    with pytest.raises(KeyError):
-        service.prepare_role_fit(user["id"], 987654)
-
-
-def test_prepare_role_fit_rejects_a_role_without_stored_text():
-    from resume_agent.services.resume_source import ResumeUnavailable
-
-    user = _fit_user("session-fit-prepare-empty")
-    role = _seed_role(user["id"], raw_text="")
-    service = DiscoverRolesService(provider=FakeATSProvider(), llm_service=_session_llm())
-
-    with pytest.raises(ResumeUnavailable) as excinfo:
-        service.prepare_role_fit(user["id"], role["id"])
-    assert excinfo.value.code == "no_jd_text"
-
-
-def test_record_role_fit_is_byte_identical_to_evaluate_role_fit():
-    """The plan's Task 4 acceptance criterion, checked directly: run both
-    paths against equivalent roles with the same resume and the same model
-    answer, then compare the stored `discovered_roles` rows field by field.
-    """
-    # Path A -- headless, through the existing, unchanged evaluate_role_fit.
-    user_a = _fit_user("session-fit-identity-headless")
-    role_a = _seed_role(user_a["id"])
-    llm_a = _headless_llm(fit_evaluate_payload=FIT_EVALUATE_JSON)
-    service_a = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm_a)
-
-    result_a = service_a.evaluate_role_fit(user_a["id"], role_a["id"], llm_service=llm_a)
-
-    # Path B -- session, through prepare_role_fit / record_role_fit, fed the
-    # exact same completion text a session would have typed for the same
-    # prompt.
-    user_b = _fit_user("session-fit-identity-session")
-    role_b = _seed_role(user_b["id"])
-    llm_b = _session_llm()
-    service_b = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm_b)
-
-    prepared = service_b.prepare_role_fit(user_b["id"], role_b["id"], llm_service=llm_b)
-    completion = json.dumps(FIT_EVALUATE_JSON)
-    result_b = service_b.record_role_fit(
-        user_b["id"], role_b["id"], prepared.prepare_token, completion, llm_service=llm_b
-    )
-
-    # The two roles are otherwise-equivalent seeds (same resume text, same JD
-    # text, same brand-new user with no confirmed skills or target archetype
-    # preferences), so the fit fields must match exactly. Identity-bearing
-    # fields (id, user_id, timestamps, canonical_url) legitimately differ --
-    # those are not what "byte-identical" means here; the fit judgement is.
-    assert result_a["evaluation"] == result_b["evaluation"]
-    assert result_a["role"]["fit_score"] == result_b["role"]["fit_score"] == 8
-    assert result_a["role"]["fit_should_apply"] == result_b["role"]["fit_should_apply"] is True
-
-    stored_a = user_store.get_discovered_role_for_user(user_a["id"], role_a["id"])
-    stored_b = user_store.get_discovered_role_for_user(user_b["id"], role_b["id"])
-    assert stored_a["fit_score"] == stored_b["fit_score"]
-    assert stored_a["fit_should_apply"] == stored_b["fit_should_apply"]
-    assert stored_a["fit_evaluation"] == stored_b["fit_evaluation"]
-
-    feedback_a = user_store.list_discovered_role_feedback_for_user(user_a["id"], role_a["id"])
-    feedback_b = user_store.list_discovered_role_feedback_for_user(user_b["id"], role_b["id"])
-    assert feedback_a[0]["decision"] == feedback_b[0]["decision"] == "fit_evaluated"
-
-
 def test_missing_confidence_is_accepted_headless_but_rejected_by_the_session_path():
-    """Pins the strict-key gap named in the plan's Task 4 heads-up: a
-    completion missing `confidence` is accepted on the headless path
+    """Pins the strict-key gap: a `fit.evaluate` completion missing
+    `confidence` is accepted on the headless path
     (`FitAnalysisStructured.confidence` defaults to 0.5) but rejected on the
-    session path (`accept_completion` requires every top-level key
-    `fit.evaluate.md`'s declared shape names). Same payload, two different
-    verdicts, by design.
+    live session path (`continue_role_fit` -> `accept_completion` requires
+    every top-level key `fit.evaluate.md`'s declared shape names). Same
+    payload, two different verdicts, by design.
     """
     incomplete = {key: value for key, value in FIT_EVALUATE_JSON.items() if key != "confidence"}
     assert "confidence" not in incomplete
@@ -333,19 +247,29 @@ def test_missing_confidence_is_accepted_headless_but_rejected_by_the_session_pat
     role_session = _seed_role(user["id"])
     llm_b = _session_llm()
     service_b = DiscoverRolesService(provider=FakeATSProvider(), llm_service=llm_b)
-    prepared = service_b.prepare_role_fit(user["id"], role_session["id"], llm_service=llm_b)
+    canned = {"resume.parse": RESUME_PARSE_JSON, "jd.analyze": JD_ANALYZE_JSON}
+    result = service_b.start_role_fit(user["id"], role_session["id"], llm_service=llm_b)
+    # Answer resume.parse / jd.analyze properly; stop at fit.evaluate.
+    while isinstance(result, resumable.Suspended) and result.prepared_task.task_id in canned:
+        task = result.prepared_task
+        result = service_b.continue_role_fit(
+            user["id"], role_session["id"], result.run_id, task.prepare_token,
+            json.dumps(canned[task.task_id]), llm_service=llm_b,
+        )
+    assert isinstance(result, resumable.Suspended)
+    assert result.prepared_task.task_id == "fit.evaluate"
 
     with pytest.raises(CompletionInvalid) as excinfo:
-        service_b.record_role_fit(
-            user["id"], role_session["id"], prepared.prepare_token, json.dumps(incomplete), llm_service=llm_b
+        service_b.continue_role_fit(
+            user["id"], role_session["id"], result.run_id, result.prepared_task.prepare_token,
+            json.dumps(incomplete), llm_service=llm_b,
         )
     assert "confidence" in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------
-# start_role_fit / continue_role_fit -- the resumable-spine replacement for
-# fit_prepare/fit_record used by the northstar-jobs MCP tools (Fix 2). Unlike
-# prepare_role_fit/record_role_fit above, these suspend on EVERY model call
+# start_role_fit / continue_role_fit -- what fit_prepare/fit_record use in the
+# northstar-jobs MCP tools. These suspend on EVERY model call
 # in the fit pipeline in turn (resume.parse, jd.analyze, fit.evaluate), not
 # just the last one -- see resume_agent/pipelines/resumable.py.
 # --------------------------------------------------------------------------
@@ -372,9 +296,8 @@ def _drive_role_fit(service: DiscoverRolesService, user_id: int, role_id: int, r
 
 
 def test_start_role_fit_suspends_on_resume_parse_first_not_fit_evaluate():
-    """The actual defect Fix 2 closes: the OLD `prepare_role_fit` ran
-    resume.parse/jd.analyze headless and only ever asked the session about
-    fit.evaluate. `start_role_fit` must suspend on the very first model call
+    """`start_role_fit` must not run resume.parse/jd.analyze headless; it
+    must suspend on the very first model call
     a fresh run needs, which is resume.parse (or jd.analyze -- see
     `_TapeLLMService`'s own docstring on why call order between the two is
     not guaranteed -- but never fit.evaluate first, since that step has not
@@ -440,9 +363,7 @@ def test_start_role_fit_and_continue_role_fit_reach_every_task_and_persist():
 
 
 def test_continue_role_fit_is_byte_identical_to_evaluate_role_fit():
-    """Fix 2's own acceptance bar, mirrored from
-    `test_record_role_fit_is_byte_identical_to_evaluate_role_fit` above but
-    for the resumable-spine path: the same model answers must produce a
+    """The acceptance bar: the same model answers must produce a
     byte-identical stored row, whether they arrive via `evaluate_role_fit`
     (headless) or via `start_role_fit`/`continue_role_fit` (the resumable
     spine `fit_prepare`/`fit_record` now use).

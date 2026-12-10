@@ -253,8 +253,8 @@ def _prepare_only_llm() -> PrepareOnlyLLMService:
 
 
 def _service() -> DiscoverRolesService:
-    # Prepare-only, not the live service: prepare_role_fit/prepare_triage need
-    # something to call .prepare_task on, and nothing here may call a model.
+    # Prepare-only, not the live service: start_role_fit/continue_role_fit and
+    # prepare_triage need something to call .prepare_task on, and nothing here may call a model.
     # See PrepareOnlyLLMService for why it is also falsy.
     return DiscoverRolesService(llm_service=_prepare_only_llm())
 

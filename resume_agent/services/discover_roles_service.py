@@ -6,12 +6,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import unescape
-from typing import Any, Dict, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 from urllib.parse import urlparse
 import sqlite3
 
 import requests
-from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..config import settings
 from ..storage.cache_store import get_cache_store
@@ -34,7 +33,6 @@ from ..utils.logger import logger
 from .discovery.ats_provider import ATSAPIProvider
 from .discovery.freshness import compute_freshness_for_roles
 from .discovery.posting_extractor import (
-    ExtractedPosting,
     extract_posting_from_html,
     normalize_url,
     relative_posted_label,
@@ -1092,278 +1090,18 @@ class DiscoverRolesService:
         record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
         return {"role": updated, "evaluation": evaluation}
 
-    # -- Session-first fit (WP6): prepare_role_fit / record_role_fit --------
+    # -- Genuinely keyless fit: start_role_fit / continue_role_fit --
     #
-    # `evaluate_role_fit` above is untouched and stays the headless path. These
-    # two exist beside it so the *judgement* step -- rendering `fit.evaluate`
-    # and reading its answer -- can happen in the user's own Claude session
-    # instead of a hosted provider, per WP1a's prepare/record protocol
-    # (resume_agent/llm/session_executor.py). Everything upstream of that one
-    # judgement call (loading the resume, parsing it, analysing the JD) stays
-    # exactly as it is today: WP6 is scoped to moving judgement into the
-    # session, not to sessionizing resume parsing or JD analysis, and the
-    # resumable multi-step pipeline that *would* sessionize those too
-    # (resume_agent/pipelines/resumable.py, WP1b) is a separate, already-built
-    # mechanism this service does not reach into here -- these two methods are
-    # the narrower, single-task convenience matching `evaluate_role_fit`'s own
-    # shape, for exactly the case the discovery UI has: one role, one verdict.
-
-    def _fit_understanding_context(
-        self,
-        user_id: int,
-        role: dict[str, Any],
-        role_id: int,
-        *,
-        google_services=None,
-        resume_doc_id: str | None = None,
-        preferred_resume_doc_id: str | None = None,
-        llm_service=None,
-    ):
-        """Everything `fit.evaluate` needs, short of the judgement call itself.
-
-        Runs the identical `FitRequest` / pipeline-prefix `evaluate_role_fit`
-        runs through `ResumeOrchestrator.evaluate_fit` -- `load_profile`,
-        `load_resume`, `understand_inputs` -- stopped one step short of
-        `evaluate_fit` (the step that actually renders `fit.evaluate` and asks
-        a provider). Shared by `prepare_role_fit` and `record_role_fit` so
-        `record_role_fit` can rebuild the exact `analyzed_jd` /
-        `profile_context` that `apply_target_alignment` needs without a second
-        real model call: `ResumeParserAgent.parse` and `JDAnalyzerAgent.analyze`
-        are cached at the agent level on their own inputs
-        (resume_agent/utils/agent_cache.py), so replaying this prefix a second
-        time for the same role and resume is a cache hit, not a second spend.
-        """
-        from ..pipelines.context import FitContext, FitRequest, PipelineServices
-        from ..pipelines.definitions import FIT_STEPS, build_fit_pipeline
-        from .resume_source import ResumeUnavailable, normalize_doc_ids
-
-        jd_text = (role.get("raw_text") or "").strip()
-        if not jd_text:
-            raise ResumeUnavailable(
-                "This role has no stored job description text to evaluate. Open the posting instead.",
-                code="no_jd_text",
-            )
-
-        doc_ids = normalize_doc_ids([resume_doc_id, preferred_resume_doc_id, settings.resume_doc_id])
-        request = FitRequest(
-            jd_text=jd_text,
-            company=role.get("company") or "",
-            job_title=role.get("job_title") or "",
-            job_url=role.get("apply_url") or role.get("canonical_url"),
-            resume_doc_id=doc_ids[0] if doc_ids else None,
-            local_user_id=user_id,
-            discovered_role_id=role_id,
-        )
-        services = PipelineServices(llm_service=llm_service or self.llm_service, google_services=google_services)
-        context = FitContext(request=request, services=services)
-        # FIT_STEPS is ("load_profile", "load_resume", "understand_inputs",
-        # "evaluate_fit"); everything but the last is the deterministic prefix.
-        build_fit_pipeline().run(context, usage_source=services.llm_service, only=FIT_STEPS[:-1])
-        return context
-
-    def prepare_role_fit(
-        self,
-        user_id: int,
-        role_id: int,
-        *,
-        google_services=None,
-        resume_doc_id: str | None = None,
-        preferred_resume_doc_id: str | None = None,
-        llm_service=None,
-    ) -> PreparedTask:
-        """Render `fit.evaluate` for the session's own model to answer (WP6).
-
-        Same task, same inputs `evaluate_role_fit` builds via
-        `FitEvaluatorAgent._analyze_fit` -- the local skill-overlap computation
-        and prompt variables here are byte-for-byte the same code
-        (`_case_insensitive_skill_match`/`_summarize` are imported from
-        `fit_evaluator_agent.py`, not re-implemented), so the session sees
-        exactly the prompt `run_task` would have sent. Pair with
-        `record_role_fit`, which writes the session's answer through the
-        identical persistence path `evaluate_role_fit` uses.
-
-        NOT fully session-first, and worth knowing before relying on it as
-        the keyless path: `_fit_understanding_context` runs the pipeline's
-        `understand_inputs` step, which makes two real headless model calls
-        (`resume.parse`, `jd.analyze`) via `ResumeParserAgent`/`JDAnalyzerAgent`
-        before this method ever renders `fit.evaluate` -- see this method's
-        docstring on `_fit_understanding_context` for why that scope line was
-        drawn deliberately for WP6. With no API key configured and no Ollama
-        reachable, those two calls fail and this method never gets as far as
-        preparing anything. A genuinely keyless fit evaluation -- every model
-        call, including resume parsing and JD analysis, answered by the
-        session -- goes through `resume_agent.pipelines.resumable.start_fit`
-        instead, which suspends on all three calls in turn. Closing that gap
-        for this entry point is tracked separately, not fixed here.
-        """
-        from ..agents.fit_evaluator_agent import _case_insensitive_skill_match, _summarize
-
-        role = get_discovered_role_for_user(user_id, role_id)
-        if not role:
-            raise KeyError("Role not found")
-
-        context = self._fit_understanding_context(
-            user_id,
-            role,
-            role_id,
-            google_services=google_services,
-            resume_doc_id=resume_doc_id,
-            preferred_resume_doc_id=preferred_resume_doc_id,
-            llm_service=llm_service,
-        )
-        parsed_resume = context.parsed_resume
-        analyzed_jd = context.analyzed_jd
-
-        resume_skills = set(parsed_resume.all_skills)
-        resume_skills.update(context.services.confirmed_skills)
-        matching_skills, missing_required = _case_insensitive_skill_match(
-            resume_skills, set(analyzed_jd.required_skills)
-        )
-
-        raw_text = parsed_resume.raw_text or ""
-        education = ", ".join(
-            f"{entry.get('degree', '')} in {entry.get('field', '')}"
-            for entry in (parsed_resume.education or [])[:2]
-        )
-
-        service = llm_service or self.llm_service
-        return service.prepare_task(
-            "fit.evaluate",
-            resume_excerpt=raw_text[:6000] + ("\n[resume truncated]" if len(raw_text) > 6000 else ""),
-            skills_summary=_summarize(parsed_resume.all_skills, 20),
-            skills_count=len(parsed_resume.all_skills),
-            experience_years=parsed_resume.total_years_experience or "Not explicitly stated",
-            job_titles=", ".join(parsed_resume.job_titles[:3]),
-            education=education,
-            required_skills=_summarize(analyzed_jd.required_skills, 15),
-            preferred_skills=", ".join(analyzed_jd.preferred_skills[:10]),
-            required_experience_years=analyzed_jd.required_experience_years or "Not specified",
-            matching_summary=", ".join(matching_skills[:10]) or "None",
-            missing_summary=", ".join(missing_required[:10]) or "None",
-        )
-
-    def record_role_fit(
-        self,
-        user_id: int,
-        role_id: int,
-        prepare_token: str,
-        completion: str,
-        *,
-        google_services=None,
-        resume_doc_id: str | None = None,
-        preferred_resume_doc_id: str | None = None,
-        llm_service=None,
-    ) -> dict[str, Any]:
-        """Validate the session's `fit.evaluate` answer and persist it exactly as `evaluate_role_fit` would.
-
-        `google_services` / `resume_doc_id` / `preferred_resume_doc_id` /
-        `llm_service` are accepted here too, beyond the plan's minimal
-        `(user_id, role_id, prepare_token, completion)` signature, because
-        `apply_target_alignment` needs the same `profile_context` and
-        `analyzed_jd` `prepare_role_fit` built -- and which resume was read is
-        what determines those. Their defaults match `evaluate_role_fit`'s, so
-        a caller that passes the same arguments to both calls (the normal
-        case: one call renders the prompt, the next records the answer, for
-        the same role and resume) needs neither and gets back the exact
-        result `evaluate_role_fit` would have produced.
-
-        Acceptance criterion (WP6): the row this writes is byte-identical to
-        one `evaluate_role_fit` produces for the same role, resume and model
-        answer. See `tests/test_session_triage.py`.
-        """
-        from ..models.agent_models import FitAnalysisStructured
-        from ..models.resume import FitEvaluation
-        from ..pipelines import serialize_evaluation
-        from ..services.archetype_strategy import apply_target_alignment, detect_job_archetype
-
-        # `accept_completion` enforces every top-level key `fit.evaluate.md`'s
-        # schema declares (fit_score, should_apply, confidence, recommendations,
-        # matching_areas, missing_areas) before this method ever sees the
-        # payload -- stricter than the headless path below, where
-        # `FitAnalysisStructured`'s pydantic defaults (e.g. `confidence: 0.5`)
-        # would silently fill in a key Ollama forgot. That gap is intentional
-        # (see docs/northstar_implementation_plan.md's Task 4 heads-up) and is
-        # pinned by `tests/test_session_triage.py`, not accidental leniency.
-        payload = accept_completion(prepare_token, completion)
-        structured = FitAnalysisStructured.model_validate(payload)
-
-        role = get_discovered_role_for_user(user_id, role_id)
-        if not role:
-            raise KeyError("Role not found")
-
-        context = self._fit_understanding_context(
-            user_id,
-            role,
-            role_id,
-            google_services=google_services,
-            resume_doc_id=resume_doc_id,
-            preferred_resume_doc_id=preferred_resume_doc_id,
-            llm_service=llm_service,
-        )
-
-        # Mirrors steps.evaluate_fit() exactly, down to the [:8] truncation and
-        # the reasoning suffix, so a target-alignment adjustment lands the same
-        # way on both paths.
-        evaluation = FitEvaluation(
-            score=structured.fit_score,
-            should_apply=structured.should_apply,
-            confidence=structured.confidence,
-            matching_areas=structured.matching_areas,
-            missing_areas=structured.missing_areas,
-            recommendations=structured.recommendations,
-        )
-
-        preferences = getattr(context.profile_context, "target_archetype_preferences", None)
-        if preferences:
-            evaluation, alignment = apply_target_alignment(
-                evaluation,
-                archetype=detect_job_archetype(context.analyzed_jd),
-                preferences=preferences,
-            )
-            evaluation = FitEvaluation(
-                score=evaluation.score,
-                should_apply=evaluation.should_apply,
-                confidence=evaluation.confidence,
-                matching_areas=evaluation.matching_areas,
-                missing_areas=evaluation.missing_areas,
-                recommendations=evaluation.recommendations[:8],
-                reasoning=f"{evaluation.reasoning or ''} Target alignment: {alignment}.".strip(),
-            )
-
-        evaluation_dict = serialize_evaluation(evaluation)
-        updated = save_discovered_role_fit_for_user(user_id, role_id, evaluation_dict)
-        record_discovered_role_feedback_for_user(user_id, role_id, "fit_evaluated", [], None)
-        return {"role": updated, "evaluation": evaluation_dict}
-
-    # -- Genuinely keyless fit (WP2 fix #2): start_role_fit / continue_role_fit --
-    #
-    # `prepare_role_fit`/`record_role_fit` above are left exactly as they
-    # were: `test_prepare_role_fit_cannot_complete_keyless`
-    # (tests/test_northstar_e2e.py) pins that `prepare_role_fit` still fails
-    # with no API key and no Ollama, because `_fit_understanding_context`
-    # makes two REAL headless `run_task` calls (resume.parse, jd.analyze)
-    # before `fit.evaluate` is ever rendered for the session. These two
-    # methods are the actually-keyless replacement the MCP `fit_prepare`/
-    # `fit_record` tools use instead: they drive the SAME `build_fit_pipeline()`
-    # (`resume_agent/pipelines/definitions.py`) through the resumable spine
-    # (`resume_agent/pipelines/resumable.py`, WP1b), which suspends on EVERY
-    # model call in turn -- resume.parse and jd.analyze included, not just
-    # fit.evaluate. That is why this is a multi-turn exchange: a single
-    # `fit_prepare` call may not reach `fit.evaluate` at all; it may instead
-    # hand back a `resume.parse` or `jd.analyze` question first, tied
-    # together across calls by the `run_id` `resumable.start_fit` mints.
-    #
-    # `evaluate_role_fit` is untouched. Both paths run the identical pipeline
-    # (`ResumeOrchestrator.evaluate_fit` calls the same `build_fit_pipeline()`
-    # -- see `pipelines/orchestrator.py`), so the same sequence of model
-    # answers produces the same `FitEvaluation`; on completion this persists
-    # through the identical `save_discovered_role_fit_for_user` +
-    # `record_discovered_role_feedback_for_user` calls `record_role_fit`
-    # uses above, which is what makes a fit recorded this way byte-identical
-    # to one from `evaluate_role_fit`/`record_role_fit` for the same answers
-    # (see tests/test_session_triage.py::test_record_role_fit_is_byte_identical_to_evaluate_role_fit,
-    # which this does not touch, and the mirroring proof in
-    # tests/test_northstar_e2e.py for the resumable spine itself).
+    # The MCP `fit_prepare`/`fit_record` tools use these. They drive the same
+    # `build_fit_pipeline()` `evaluate_role_fit` runs (via
+    # `ResumeOrchestrator.evaluate_fit`) through the resumable spine
+    # (`resume_agent/pipelines/resumable.py`), which suspends on EVERY model
+    # call in turn -- resume.parse and jd.analyze included, not just
+    # fit.evaluate -- so a single `fit_prepare` call may hand back a
+    # `resume.parse` or `jd.analyze` question first, tied together across calls
+    # by the `run_id` `resumable.start_fit` mints. The same answers produce the
+    # same stored row as `evaluate_role_fit`; pinned by
+    # tests/test_session_triage.py::test_continue_role_fit_is_byte_identical_to_evaluate_role_fit.
 
     def start_role_fit(
         self,
@@ -1377,7 +1115,7 @@ class DiscoverRolesService:
     ):
         """Begin a resumable, genuinely keyless fit run for one discovered role.
 
-        Builds the same `FitRequest` `_fit_understanding_context` builds, then
+        Builds the same `FitRequest` `evaluate_role_fit` builds, then
         hands it to `resumable.start_fit` instead of running any pipeline
         step directly -- `start_fit` suspends on the FIRST model call it
         cannot answer from an (empty, for a brand-new run) tape, which is
@@ -1435,7 +1173,7 @@ class DiscoverRolesService:
         return result
 
     def _persist_role_fit_result(self, user_id: int, role_id: int, result) -> dict[str, Any]:
-        """Write a `resumable.Finished` fit run through the same calls `record_role_fit` uses."""
+        """Persist a `resumable.Finished` fit run: save the evaluation and log `fit_evaluated` feedback."""
         from ..pipelines import serialize_evaluation
 
         evaluation_dict = serialize_evaluation(result.context.evaluation)
@@ -1463,7 +1201,7 @@ class DiscoverRolesService:
         needs another completion (the caller should render that exactly as
         `start_role_fit`'s own `Suspended` and keep going), or the persisted
         `{"role": ..., "evaluation": ...}` dict -- the same shape
-        `record_role_fit` returns -- once `resumable.resume` reaches
+        `evaluate_role_fit` returns -- once `resumable.resume` reaches
         `resumable.Finished`.
         """
         from ..pipelines import resumable

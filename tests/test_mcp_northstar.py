@@ -1223,8 +1223,8 @@ def test_prepare_only_and_real_provider_services_never_share_an_enrichment_cache
 
 
 def test_fit_prepare_returns_the_first_prepared_task_and_a_run_id(monkeypatch):
-    # Fix 2: fit_prepare now routes through DiscoverRolesService.start_role_fit
-    # (the resumable spine), not prepare_role_fit -- and the FIRST question
+    # fit_prepare routes through DiscoverRolesService.start_role_fit
+    # (the resumable spine) -- and the FIRST question
     # back may be resume.parse, not fit.evaluate, since that is whatever the
     # (empty, for a fresh run) tape suspends on first.
     prepared = _prepared(200, task_id="resume.parse")

@@ -172,12 +172,6 @@ What is deliberately not done, and what exists but is not wired. Where a test
 pins an entry, it is named, and the entry claims no more than that test checks.
 Entries that name no test (scheduled sweeps, browser deep links) are unpinned.
 
-- **`prepare_role_fit` cannot run without an API key.** It must run
-  `resume.parse` and `jd.analyze` itself before it can render `fit.evaluate`.
-  The keyless route is `resumable.start_fit`, which suspends on all three; the
-  MCP tools use it. `test_northstar_e2e.py::test_prepare_role_fit_cannot_complete_keyless`
-  pins only the failure of `prepare_role_fit` without keys; the keyless route is
-  covered by a separate narrative test, not by this one.
 - **Indeed results are all refused.** Indeed returns markdown with no job body,
   and a bodyless stub passes the exclusion filters vacuously — no text looks
   the same as no blockers. `ingest_jobs` refuses it and points at `company_add`.

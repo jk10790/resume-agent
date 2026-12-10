@@ -30,18 +30,10 @@ Keylessness is enforced structurally, not by convention:
   retrieval) with `llm_service=None`, so role enrichment takes the
   deterministic fallback path and no model is asked anything.
 
-What this test found, and what it does *not* paper over:
-
-`DiscoverRolesService.prepare_role_fit` cannot complete keyless. Its own
-docstring says so: `_fit_understanding_context` runs the pipeline's
-`understand_inputs` step, which calls `services.llm_service.run_task(...)`
-for `resume.parse` and `jd.analyze` -- real, blocking provider invocations,
-not `prepare_task` renders -- before `fit.evaluate` is ever prepared for the
-session to answer. `test_prepare_role_fit_cannot_complete_keyless` pins that
-failure directly, against the real (settings-driven, keyless) `LLMService`,
-with the network cut. The keyless path for a full fit evaluation is
-`resume_agent.pipelines.resumable.start_fit`, which suspends on all three
-calls in turn and is what the narrative test below actually drives.
+The keyless path for a full fit evaluation is
+`resume_agent.pipelines.resumable.start_fit`, which suspends on all three model
+calls (resume.parse, jd.analyze, fit.evaluate) in turn; the narrative test and
+`test_fit_prepare_and_fit_record_complete_keyless_through_the_mcp_tools` drive it.
 """
 
 from __future__ import annotations
@@ -55,7 +47,6 @@ import pytest
 
 from resume_agent.agent import mcp_discovery
 from resume_agent.config import settings
-from resume_agent.llm.pipeline import PipelineError
 from resume_agent.pipelines import resumable
 from resume_agent.pipelines.context import FitRequest, PipelineServices, TailorRequest
 from resume_agent.services.discover_roles_service import DiscoverRolesService, DiscoverSearchCriteria
@@ -334,10 +325,9 @@ def _keyless_llm_service() -> LLMService:
     which only builds a `langchain_ollama.OllamaLLM` object). Everywhere this
     test uses it for `prepare_task` (rendering only, never `.invoke()`), it
     genuinely makes no network call, key or not. The one place this test
-    calls something that *would* invoke it for real (`prepare_role_fit`) is
-    exactly the gap being pinned, and the blocked socket is what turns that
-    into an assertable failure instead of a hang against a maybe-absent
-    local Ollama daemon.
+    calls only `prepare_task`; the blocked socket turns any accidental
+    real invocation into an assertable failure instead of a hang against a
+    maybe-absent local Ollama daemon.
     """
     return LLMService()
 
@@ -430,23 +420,8 @@ def test_northstar_workflow_completes_with_no_hosted_key(keyless_settings):
 
         # -- 3. Fit -----------------------------------------------------
         #
-        # 3a. The gap: `prepare_role_fit` cannot complete keyless. Its own
-        # docstring says why -- `_fit_understanding_context` makes two real
-        # `run_task` calls (resume.parse, jd.analyze) before `fit.evaluate`
-        # is ever prepared for the session. With the hosted keys unset and
-        # the network cut (standing in for "no Ollama reachable" -- the
-        # exact condition the docstring names), those calls fail and this
-        # method never gets as far as preparing anything. Pinned directly,
-        # not inferred, so a future change to that scope line shows up here.
-        fit_service = DiscoverRolesService(provider=FakeATSProvider([]), llm_service=keyless_llm)
-        with pytest.raises(PipelineError) as excinfo:
-            fit_service.prepare_role_fit(user["id"], role_id, llm_service=keyless_llm)
-        assert excinfo.value.step == "understand_inputs"
-        assert isinstance(excinfo.value.__cause__, LLMError)
-
-        # 3b. The path that actually works keyless: the resumable spine.
-        # Every completion -- including resume.parse and jd.analyze, the
-        # two `prepare_role_fit` cannot get past -- is supplied by the
+        # 3. The keyless fit path: the resumable spine. Every completion
+        # -- resume.parse, jd.analyze and fit.evaluate -- is supplied by the
         # session, driven through `resumable.start_fit`/`resume`. Tied to
         # the exact role search found and triage approved, not a bare fixture.
         fit_request = FitRequest(
@@ -549,35 +524,6 @@ def test_search_makes_no_network_call_and_no_model_call(keyless_settings):
     assert len(result["roles"]) == 1
 
 
-def test_prepare_role_fit_cannot_complete_keyless(keyless_settings):
-    """The gap, isolated: with hosted keys unset and no network, `prepare_role_fit`
-    fails before it ever renders `fit.evaluate` for the session -- exactly what
-    its own docstring says, and exactly why the narrative test above uses
-    `resumable.start_fit` for the actually-keyless fit path instead.
-    """
-    user = _user("northstar-fit-gap")
-    service = DiscoverRolesService(provider=FakeATSProvider([]))
-    role = user_store.save_or_merge_discovered_role_for_user(
-        user["id"],
-        {
-            "canonical_url": "https://boards.example.com/fit-gap/1",
-            "source_urls": ["https://boards.example.com/fit-gap/1"],
-            "source_domain": "boards.example.com",
-            "company": "Acme Corp",
-            "job_title": "Staff Backend Engineer",
-            "raw_text": JD_TEXT,
-        },
-    )
-    keyless_llm = _keyless_llm_service()
-
-    with patch("socket.socket", side_effect=_blow_up_on_socket):
-        with pytest.raises(PipelineError) as excinfo:
-            service.prepare_role_fit(user["id"], role["id"], llm_service=keyless_llm)
-
-    assert excinfo.value.step == "understand_inputs"
-    assert isinstance(excinfo.value.__cause__, LLMError)
-
-
 def test_resumable_fit_and_tailor_never_invoke_a_real_provider(keyless_settings):
     """A second, narrower proof that the resumable spine's `LLMService` is
     never actually invoked: wrap its `.provider.invoke` so a call to it (as
@@ -612,9 +558,7 @@ def test_fit_prepare_and_fit_record_complete_keyless_through_the_mcp_tools(keyle
     genuinely unset and the network cut, the same no-key/no-socket proof
     the rest of this file holds every other stage of the workflow to.
 
-    Before this fix, `fit_prepare` called `DiscoverRolesService.prepare_role_fit`,
-    which `test_prepare_role_fit_cannot_complete_keyless` above pins as
-    unable to get past `understand_inputs` keyless. This drives the actual
+    This drives the actual
     tool a session calls, exactly as a session would -- reading the task_id
     and run_id off each response and calling `fit_record` back -- and shows
     it now reaches a persisted verdict instead of raising.
@@ -672,7 +616,7 @@ def test_fit_prepare_and_fit_record_complete_keyless_through_the_mcp_tools(keyle
     assert "should_apply=True" in response
 
     # Mechanism check, not just a plausible-looking string: the same
-    # persistence calls `record_role_fit`/`evaluate_role_fit` use actually
+    # persistence calls `evaluate_role_fit` uses actually
     # ran, and the stored row shows it.
     stored = user_store.get_discovered_role_for_user(user["id"], role["id"])
     assert stored["fit_score"] == FIT_EVALUATE_JSON["fit_score"]
