@@ -36,7 +36,6 @@ class Settings(BaseSettings):
     
     google_folder_id: Optional[str] = Field(None, validation_alias=AliasChoices('GOOGLE_FOLDER_ID'))
     resume_doc_id: Optional[str] = Field(None, validation_alias=AliasChoices('RESUME_DOC_ID'))
-    langchain_api_key: Optional[str] = Field(None, validation_alias=AliasChoices('LANGCHAIN_API_KEY'))
     
     # LLM Provider Configuration
     llm_provider: str = Field("ollama", validation_alias=AliasChoices('LLM_PROVIDER'))  # ollama, groq, openai, anthropic
@@ -258,5 +257,4 @@ except (PermissionError, OSError, FileNotFoundError) as e:
 # Backward compatibility - export as module-level variables
 GOOGLE_FOLDER_ID = settings.google_folder_id
 RESUME_DOC_ID = settings.resume_doc_id
-LANGCHAIN_API_KEY = settings.langchain_api_key
 OLLAMA_MODEL = settings.ollama_model

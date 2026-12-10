@@ -26,8 +26,8 @@ def test_imports():
         from resume_agent.utils import logger, JDCache
         print("  ✅ utils import")
         
-        from resume_agent.agents.fit_evaluator import evaluate_resume_fit
-        from resume_agent.agents.resume_tailor import tailor_resume_for_job
+        from resume_agent.agents.fit_evaluator_agent import FitEvaluatorAgent
+        from resume_agent.agents.resume_tailor_agent import ResumeTailorAgent
         from resume_agent.agents.jd_extractor import extract_clean_jd
         print("  ✅ agents import")
         
@@ -46,7 +46,7 @@ def test_config():
         
         print(f"  ✅ Settings loaded")
         print(f"  ✅ Project root: {PROJECT_ROOT}")
-        print(f"  ✅ Ollama model: {settings.ollama_model}")
+        print(f"  ✅ LLM provider: {settings.llm_provider}")
         print(f"  ✅ Application DB path: {settings.resolved_application_db_path}")
         print(f"  ✅ Memory file path: {settings.resolved_memory_file}")
         
@@ -109,8 +109,8 @@ def test_services():
         from resume_agent.config import settings
         
         # Test LLMService initialization
-        llm_service = LLMService(settings.ollama_model)
-        assert llm_service.model_name == settings.ollama_model
+        llm_service = LLMService()
+        assert llm_service.provider_type == settings.llm_provider
         print("  ✅ LLMService initializes")
         
         # Test ResumeVersionService initialization

@@ -11,9 +11,28 @@ from resume_agent.services.discovery.company_resolver import (
     candidate_tokens,
     export_catalog_to_yaml,
     resolve_company,
-    seed_companies_from_catalog,
 )
 from resume_agent.storage import user_store
+
+
+def _seed_from_catalog(catalog=None) -> None:
+    """Populate `companies` from the catalog YAML, the way a seeding step would.
+
+    The service function that did this had no production caller; the export
+    round-trip still needs a populated table, so the tests do it themselves.
+    """
+    catalog = catalog or company_resolver.load_source_catalog()
+    for company in catalog.tracked_companies:
+        user_store.upsert_company(
+            company.name,
+            provider=company.provider,
+            careers_url=company.careers_url,
+            api_url=company.api_url,
+            tags=company.tags,
+            sponsorship_policy=company.sponsorship_policy,
+            enabled=company.enabled,
+            added_by="catalog",
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -179,38 +198,6 @@ def test_resolve_company_from_unrecognized_url_writes_no_row_and_no_network_call
     assert result.attempts[0].ok is False
 
 
-def test_seeding_from_catalog_is_idempotent():
-    """Acceptance criterion: seeding is idempotent -- the same row count after
-    one run as after two, never doubled. Uses the real
-    config/discovery_sources.yml (no network involved; `load_source_catalog`
-    only reads the local YAML file).
-
-    The plan document states this catalog holds "304 companies" and expects
-    seeding to leave 304 rows. As of this catalog it actually holds 304
-    *entries* but only 303 case-insensitively distinct *names*: "Wayve" (line
-    215) and "wayve" (line 770) are the same company typed twice under
-    different casing. `upsert_company` matches names case-insensitively by
-    design (see its docstring in user_store.py), so seeding correctly
-    collapses them into one row -- that is the idempotency guarantee working
-    as intended, not a bug in this function. The expected count is therefore
-    computed from the catalog's own case-insensitively-distinct names rather
-    than hardcoded to 304, so this test asserts the actual property that
-    matters (running it twice never doubles the table) instead of a number
-    that depends on a YAML data-quality issue outside this file's ownership.
-    A separate task has been flagged to dedupe the "wayve" entry.
-    """
-    catalog = company_resolver.load_source_catalog()
-    expected_distinct = len({company.name.strip().lower() for company in catalog.tracked_companies})
-
-    first = seed_companies_from_catalog(catalog)
-    assert first["total"] == len(catalog.tracked_companies)
-    assert len(user_store.list_companies()) == expected_distinct
-
-    second = seed_companies_from_catalog(catalog)
-    assert second["inserted"] == 0
-    assert len(user_store.list_companies()) == expected_distinct
-
-
 def test_seeding_never_downgrades_a_session_added_company(monkeypatch):
     """`upsert_company` only ever raises `added_by` toward 'session' -- seeding
     (added_by='catalog') must not be able to clobber a company a session
@@ -225,7 +212,7 @@ def test_seeding_never_downgrades_a_session_added_company(monkeypatch):
     resolve_company("Capital One", added_by="session")
     assert user_store.get_company("Capital One")["added_by"] == "session"
 
-    seed_companies_from_catalog()
+    _seed_from_catalog()
 
     assert user_store.get_company("Capital One")["added_by"] == "session"
 
@@ -236,13 +223,13 @@ def test_export_catalog_round_trips(tmp_path: Path):
     """
     catalog = company_resolver.load_source_catalog()
     expected_distinct = len({company.name.strip().lower() for company in catalog.tracked_companies})
-    seed_companies_from_catalog(catalog)
+    _seed_from_catalog(catalog)
 
     first_path = tmp_path / "export_1.yml"
     export_catalog_to_yaml(first_path)
 
     exported = yaml.safe_load(first_path.read_text())
-    # See test_seeding_from_catalog_is_idempotent: the source catalog has one
+    # The source catalog has one
     # case-only duplicate name ("Wayve" / "wayve"), so the distinct company
     # count is 303, not the 304 raw entries in the YAML.
     assert len(exported["tracked_companies"]) == expected_distinct
@@ -253,7 +240,7 @@ def test_export_catalog_round_trips(tmp_path: Path):
 
     # Re-seed from the same source catalog. This must be a no-op on the table
     # (idempotency, tested separately above) so the second export matches.
-    seed_companies_from_catalog(catalog)
+    _seed_from_catalog(catalog)
 
     second_path = tmp_path / "export_2.yml"
     export_catalog_to_yaml(second_path)

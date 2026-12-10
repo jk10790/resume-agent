@@ -57,8 +57,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             preferred_resume_doc_id TEXT,
             preferred_resume_name TEXT,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            last_login_at TEXT
+            updated_at TEXT NOT NULL
         )
         """
     )
@@ -81,7 +80,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             state TEXT DEFAULT 'confirmed',
             source TEXT DEFAULT 'user_manual',
             confidence REAL DEFAULT 1.0,
-            evidence_snippet TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(user_id, canonical_name, state),
@@ -206,18 +204,15 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             canonical_url TEXT NOT NULL,
-            source_urls_json TEXT NOT NULL DEFAULT '[]',
             source_domain TEXT NOT NULL,
             company TEXT NOT NULL,
             job_title TEXT NOT NULL,
             matched_title_variant TEXT,
             location TEXT,
             remote_mode TEXT NOT NULL DEFAULT 'unknown',
-            employment_type TEXT NOT NULL DEFAULT 'unknown',
             apply_url TEXT,
             posted_at TEXT,
             posted_label TEXT,
-            date_confidence TEXT NOT NULL DEFAULT 'unknown',
             archetype TEXT NOT NULL DEFAULT 'unknown',
             extraction_confidence REAL NOT NULL DEFAULT 0.0,
             raw_text TEXT NOT NULL DEFAULT '',
@@ -241,8 +236,6 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             opened_strategy_brief_id INTEGER,
             first_seen_at TEXT NOT NULL,
             last_seen_at TEXT NOT NULL,
-            last_scraped_at TEXT,
-            last_ranked_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(user_id, canonical_url),
@@ -343,10 +336,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             api_url TEXT,
             tags_json TEXT NOT NULL DEFAULT '[]',
             sponsorship_policy TEXT NOT NULL DEFAULT 'unknown',
-            cap_exempt INTEGER,
             added_by TEXT NOT NULL DEFAULT 'catalog',
-            added_at TEXT NOT NULL,
-            last_polled_at TEXT
+            added_at TEXT NOT NULL
         )
         """
     )
@@ -437,18 +428,18 @@ def upsert_google_user(*, google_sub: str, email: str, name: Optional[str], pict
             conn.execute(
                 """
                 UPDATE users
-                SET email = ?, name = ?, picture_url = ?, updated_at = ?, last_login_at = ?
+                SET email = ?, name = ?, picture_url = ?, updated_at = ?
                 WHERE google_sub = ?
                 """,
-                (email, name, picture_url, now, now, google_sub),
+                (email, name, picture_url, now, google_sub),
             )
         else:
             conn.execute(
                 """
-                INSERT INTO users (google_sub, email, name, picture_url, created_at, updated_at, last_login_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users (google_sub, email, name, picture_url, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (google_sub, email, name, picture_url, now, now, now),
+                (google_sub, email, name, picture_url, now, now),
             )
         conn.commit()
         updated = conn.execute("SELECT * FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
@@ -514,7 +505,7 @@ def get_user_skill_records(user_id: int, state: Optional[str] = None) -> List[Di
         if state is None:
             rows = conn.execute(
                 """
-                SELECT display_name, canonical_name, category, state, source, confidence, evidence_snippet
+                SELECT display_name, canonical_name, category, state, source, confidence
                 FROM user_skill_inventory
                 WHERE user_id = ?
                 ORDER BY state, LOWER(display_name)
@@ -524,7 +515,7 @@ def get_user_skill_records(user_id: int, state: Optional[str] = None) -> List[Di
         else:
             rows = conn.execute(
                 """
-                SELECT display_name, canonical_name, category, state, source, confidence, evidence_snippet
+                SELECT display_name, canonical_name, category, state, source, confidence
                 FROM user_skill_inventory
                 WHERE user_id = ? AND state = ?
                 ORDER BY LOWER(display_name)
@@ -539,7 +530,6 @@ def get_user_skill_records(user_id: int, state: Optional[str] = None) -> List[Di
                 "state": row["state"],
                 "source": row["source"],
                 "confidence": row["confidence"],
-                "evidence_snippet": row["evidence_snippet"],
             }
             for row in rows
         ]
@@ -651,7 +641,7 @@ def replace_user_skill_records(
     source: str,
 ) -> List[Dict[str, Any]]:
     now = _utcnow()
-    prepared: List[tuple[str, str, str, str, float, Optional[str]]] = []
+    prepared: List[tuple[str, str, str, str, float]] = []
     seen = set()
     for record in records:
         canonical_name, display_name = _normalize_skill(str(record.get("name", "")))
@@ -665,7 +655,6 @@ def replace_user_skill_records(
                 str(record.get("category") or "general"),
                 str(record.get("source") or source),
                 float(record.get("confidence") or 0.5),
-                record.get("evidence_snippet"),
             )
         )
 
@@ -678,12 +667,12 @@ def replace_user_skill_records(
         conn.executemany(
             """
             INSERT INTO user_skill_inventory (
-                user_id, canonical_name, display_name, category, state, source, confidence, evidence_snippet, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                user_id, canonical_name, display_name, category, state, source, confidence, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
-                (user_id, canonical, display, category, state, item_source, confidence, evidence, now, now)
-                for canonical, display, category, item_source, confidence, evidence in prepared
+                (user_id, canonical, display, category, state, item_source, confidence, now, now)
+                for canonical, display, category, item_source, confidence in prepared
             ],
         )
         conn.commit()
@@ -809,24 +798,6 @@ def get_quality_report_for_user(user_id: int, doc_id: Optional[str] = None) -> O
         conn.close()
 
 
-def clear_quality_report_for_user(user_id: int, doc_id: Optional[str] = None) -> None:
-    conn = get_db_connection()
-    try:
-        if doc_id:
-            conn.execute(
-                "DELETE FROM user_quality_reports WHERE user_id = ? AND doc_id IN (?, 'latest')",
-                (user_id, doc_id),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM user_quality_reports WHERE user_id = ?",
-                (user_id,),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def save_improved_resume_for_user(
     user_id: int,
     resume_text: str,
@@ -926,19 +897,19 @@ DISCOVERED_ROLE_SORTS = {"default", "fit"}
 # whole posting body, and shipping it for every row makes a list response that renders
 # only short_tldr many megabytes wide. The detail endpoint serves the body instead.
 DISCOVERED_ROLE_LIST_COLUMNS = (
-    "id, user_id, canonical_url, source_urls_json, source_domain, company, job_title, "
-    "matched_title_variant, location, remote_mode, employment_type, apply_url, posted_at, "
-    "posted_label, date_confidence, archetype, extraction_confidence, raw_text_hash, "
+    "id, user_id, canonical_url, source_domain, company, job_title, "
+    "matched_title_variant, location, remote_mode, apply_url, posted_at, "
+    "posted_label, archetype, extraction_confidence, raw_text_hash, "
     "short_tldr, matched_filters_json, possible_blockers_json, compensation, fit_score, "
-    "fit_should_apply, fit_evaluated_at, rank_score, inbox_state, opened_in_tailor_at, "
-    "opened_strategy_brief_id, first_seen_at, last_seen_at, last_scraped_at, last_ranked_at, "
+    "fit_should_apply, fit_evaluated_at, rank_score, triage_verdict, triage_reason, "
+    "inbox_state, opened_in_tailor_at, "
+    "opened_strategy_brief_id, first_seen_at, last_seen_at, "
     "created_at, updated_at"
 )
 
 
 def _normalize_discovered_role_row(row: sqlite3.Row) -> Dict[str, Any]:
     payload = dict(row)
-    payload["source_urls"] = _json_loads(payload.pop("source_urls_json", "[]"), [])
     payload["matched_filters"] = _json_loads(payload.pop("matched_filters_json", "[]"), [])
     payload["possible_blockers"] = _json_loads(payload.pop("possible_blockers_json", "[]"), [])
     if "fit_evaluation_json" in payload:
@@ -960,10 +931,6 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
     if not canonical_url:
         raise ValueError("canonical_url is required")
 
-    source_urls = sorted({str(url).strip() for url in (role_payload.get("source_urls") or []) if str(url).strip()})
-    if canonical_url not in source_urls:
-        source_urls.append(canonical_url)
-
     raw_text = str(role_payload.get("raw_text") or "")
     raw_text_hash = role_payload.get("raw_text_hash") or (sha256(raw_text.encode("utf-8")).hexdigest() if raw_text else None)
 
@@ -971,7 +938,7 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
     try:
         existing = conn.execute(
             """
-            SELECT id, inbox_state, source_urls_json, first_seen_at, opened_in_tailor_at, opened_strategy_brief_id
+            SELECT id, inbox_state, opened_in_tailor_at, opened_strategy_brief_id
             FROM discovered_roles
             WHERE user_id = ? AND canonical_url = ?
             """,
@@ -979,36 +946,27 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
         ).fetchone()
 
         if existing:
-            merged_source_urls = sorted(
-                {
-                    *(_json_loads(existing["source_urls_json"], []) or []),
-                    *source_urls,
-                }
-            )
             conn.execute(
                 """
                 UPDATE discovered_roles
-                SET source_urls_json = ?, source_domain = ?, company = ?, job_title = ?, matched_title_variant = ?,
-                    location = ?, remote_mode = ?, employment_type = ?, apply_url = ?, posted_at = ?, posted_label = ?,
-                    date_confidence = ?, archetype = ?, extraction_confidence = ?, raw_text = ?, raw_text_hash = ?,
+                SET source_domain = ?, company = ?, job_title = ?, matched_title_variant = ?,
+                    location = ?, remote_mode = ?, apply_url = ?, posted_at = ?, posted_label = ?,
+                    archetype = ?, extraction_confidence = ?, raw_text = ?, raw_text_hash = ?,
                     short_tldr = ?, matched_filters_json = ?, possible_blockers_json = ?, rank_score = ?,
                     compensation = ?,
-                    last_seen_at = ?, last_scraped_at = ?, last_ranked_at = ?, updated_at = ?
+                    last_seen_at = ?, updated_at = ?
                 WHERE id = ? AND user_id = ?
                 """,
                 (
-                    _json_dumps(merged_source_urls),
                     str(role_payload.get("source_domain") or ""),
                     str(role_payload.get("company") or ""),
                     str(role_payload.get("job_title") or ""),
                     role_payload.get("matched_title_variant"),
                     role_payload.get("location"),
                     str(role_payload.get("remote_mode") or "unknown"),
-                    str(role_payload.get("employment_type") or "unknown"),
                     role_payload.get("apply_url"),
                     role_payload.get("posted_at"),
                     role_payload.get("posted_label"),
-                    str(role_payload.get("date_confidence") or "unknown"),
                     str(role_payload.get("archetype") or "unknown"),
                     float(role_payload.get("extraction_confidence") or 0.0),
                     raw_text,
@@ -1019,8 +977,6 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
                     float(role_payload.get("rank_score") or 0.0),
                     role_payload.get("compensation"),
                     now,
-                    role_payload.get("last_scraped_at") or now,
-                    role_payload.get("last_ranked_at") or now,
                     now,
                     existing["id"],
                     user_id,
@@ -1031,28 +987,25 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
             cursor = conn.execute(
                 """
                 INSERT INTO discovered_roles (
-                    user_id, canonical_url, source_urls_json, source_domain, company, job_title, matched_title_variant,
-                    location, remote_mode, employment_type, apply_url, posted_at, posted_label, date_confidence,
+                    user_id, canonical_url, source_domain, company, job_title, matched_title_variant,
+                    location, remote_mode, apply_url, posted_at, posted_label,
                     archetype, extraction_confidence, raw_text, raw_text_hash, short_tldr, matched_filters_json,
                     possible_blockers_json, rank_score, compensation, inbox_state, opened_in_tailor_at, opened_strategy_brief_id,
-                    first_seen_at, last_seen_at, last_scraped_at, last_ranked_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', NULL, NULL, ?, ?, ?, ?, ?, ?)
+                    first_seen_at, last_seen_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', NULL, NULL, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
                     canonical_url,
-                    _json_dumps(source_urls),
                     str(role_payload.get("source_domain") or ""),
                     str(role_payload.get("company") or ""),
                     str(role_payload.get("job_title") or ""),
                     role_payload.get("matched_title_variant"),
                     role_payload.get("location"),
                     str(role_payload.get("remote_mode") or "unknown"),
-                    str(role_payload.get("employment_type") or "unknown"),
                     role_payload.get("apply_url"),
                     role_payload.get("posted_at"),
                     role_payload.get("posted_label"),
-                    str(role_payload.get("date_confidence") or "unknown"),
                     str(role_payload.get("archetype") or "unknown"),
                     float(role_payload.get("extraction_confidence") or 0.0),
                     raw_text,
@@ -1064,8 +1017,6 @@ def save_or_merge_discovered_role_for_user(user_id: int, role_payload: Dict[str,
                     role_payload.get("compensation"),
                     now,
                     now,
-                    role_payload.get("last_scraped_at") or now,
-                    role_payload.get("last_ranked_at") or now,
                     now,
                     now,
                 ),
@@ -1943,8 +1894,6 @@ def _normalize_company_row(row: sqlite3.Row) -> Dict[str, Any]:
     payload = dict(row)
     payload["tags"] = _json_loads(payload.pop("tags_json", "[]"), [])
     payload["enabled"] = bool(payload.get("enabled"))
-    if payload.get("cap_exempt") is not None:
-        payload["cap_exempt"] = bool(payload["cap_exempt"])
     return payload
 
 
@@ -1956,7 +1905,6 @@ def upsert_company(
     api_url: Optional[str] = None,
     tags: Optional[Sequence[str]] = None,
     sponsorship_policy: Optional[str] = None,
-    cap_exempt: Optional[bool] = None,
     enabled: Optional[bool] = None,
     added_by: str = "catalog",
 ) -> Dict[str, Any]:
@@ -1994,9 +1942,6 @@ def upsert_company(
             if sponsorship_policy is not None:
                 updates.append("sponsorship_policy = ?")
                 params.append(sponsorship_policy)
-            if cap_exempt is not None:
-                updates.append("cap_exempt = ?")
-                params.append(int(bool(cap_exempt)))
             if enabled is not None:
                 updates.append("enabled = ?")
                 params.append(int(bool(enabled)))
@@ -2015,8 +1960,8 @@ def upsert_company(
                 """
                 INSERT INTO companies (
                     name, enabled, provider, careers_url, api_url, tags_json,
-                    sponsorship_policy, cap_exempt, added_by, added_at, last_polled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    sponsorship_policy, added_by, added_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_name,
@@ -2026,7 +1971,6 @@ def upsert_company(
                     api_url,
                     _json_dumps(list(tags) if tags is not None else []),
                     sponsorship_policy or "unknown",
-                    int(bool(cap_exempt)) if cap_exempt is not None else None,
                     added_by,
                     now,
                 ),
@@ -2067,19 +2011,6 @@ def list_companies(*, enabled: Optional[bool] = None, added_by: Optional[str] = 
             params,
         ).fetchall()
         return [_normalize_company_row(row) for row in rows]
-    finally:
-        conn.close()
-
-
-def set_company_polled(name: str, when: Optional[str] = None) -> None:
-    timestamp = when or _utcnow()
-    conn = get_db_connection()
-    try:
-        conn.execute(
-            "UPDATE companies SET last_polled_at = ? WHERE LOWER(name) = LOWER(?)",
-            (timestamp, (name or "").strip()),
-        )
-        conn.commit()
     finally:
         conn.close()
 
@@ -2432,31 +2363,5 @@ def update_pipeline_run(run_id: str, **fields: Any) -> Dict[str, Any]:
         conn.commit()
         row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
         return _normalize_pipeline_run_row(row)
-    finally:
-        conn.close()
-
-
-def list_pipeline_runs(
-    user_id: Optional[int] = None,
-    *,
-    status: Optional[str] = None,
-    limit: int = 50,
-) -> List[Dict[str, Any]]:
-    clauses: List[str] = []
-    params: List[Any] = []
-    if user_id is not None:
-        clauses.append("user_id = ?")
-        params.append(user_id)
-    if status is not None:
-        clauses.append("status = ?")
-        params.append(status)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    conn = get_db_connection()
-    try:
-        rows = conn.execute(
-            f"SELECT * FROM pipeline_runs {where} ORDER BY created_at DESC, id DESC LIMIT ?",
-            (*params, max(1, int(limit or 50))),
-        ).fetchall()
-        return [_normalize_pipeline_run_row(row) for row in rows]
     finally:
         conn.close()

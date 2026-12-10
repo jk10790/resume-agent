@@ -10,7 +10,6 @@ from .user_store import (
     get_user_metric_records,
     add_user_skill,
     get_improved_resume_for_user,
-    get_quality_report_for_user,
     get_user_skills,
     migrate_legacy_skills_to_user,
     remove_user_skill,
@@ -318,18 +317,6 @@ def save_quality_report(doc_id: str, report: dict):
     memory["quality_reports"]["latest"] = memory["quality_reports"][key]
     save_memory(memory)
     return memory["quality_reports"][key]
-
-
-def get_quality_report(doc_id: str = None) -> dict:
-    """Get cached resume quality report."""
-    user_id = get_current_user_id()
-    if user_id:
-        return get_quality_report_for_user(user_id, doc_id)
-    memory = load_memory()
-    quality_reports = memory.get("quality_reports", {})
-    if doc_id:
-        return quality_reports.get(doc_id)
-    return quality_reports.get("latest")
 
 
 def clear_quality_report(doc_id: str = None):

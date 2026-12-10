@@ -36,7 +36,6 @@ from resume_agent.storage.google_drive_utils import list_google_docs, list_googl
 from resume_agent.storage.user_context import reset_current_user, set_current_user
 from resume_agent.storage.user_store import (
     add_job_strategy_event_for_user,
-    clear_improved_resume_for_user,
     find_job_strategy_brief_for_user,
     get_improved_resume_for_user,
     get_job_strategy_brief_for_user,
@@ -1110,22 +1109,6 @@ async def get_cached_improved_resume(http_request: Request, doc_id: Optional[str
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/api/cached-improved-resume")
-async def clear_cached_improved_resume(http_request: Request, doc_id: Optional[str] = None):
-    """Clear cached improved resume(s)"""
-    try:
-        try:
-            local_user = get_local_user_from_request(http_request)
-            clear_improved_resume_for_user(int(local_user["id"]), doc_id)
-        except HTTPException:
-            from resume_agent.storage.user_memory import clear_improved_resume
-            clear_improved_resume(doc_id)
-        return {"success": True}
-    except Exception as e:
-        logger.error(f"Error clearing cached resume: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 def convert_markdown_to_docs_requests(text: str):
     """
     Convert markdown text to Google Docs API requests.
@@ -1315,55 +1298,6 @@ async def get_resume_content(doc_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"Error fetching resume {doc_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/resume/extract-skills")
-async def extract_skills_from_resume(request: Request):
-    """Extract skills from a resume document"""
-    try:
-        body = await request.json()
-        resume_text = body.get('resume_text', '').strip()
-        doc_id = extract_google_doc_id(body.get('doc_id'))  # Optional: if provided, fetch from Google Docs
-        
-        if not resume_text and not doc_id:
-            raise HTTPException(status_code=400, detail="Either resume_text or doc_id is required")
-        
-        # If doc_id provided, fetch resume content (Google Doc or PDF)
-        if doc_id and not resume_text:
-            google_services = get_google_services_from_request(request)
-            if not google_services:
-                raise HTTPException(status_code=401, detail="Google services not available. Please authenticate with Google.")
-            drive_service, docs_service = google_services
-            resume_text = read_resume_file(drive_service, docs_service, doc_id)
-        
-        if not resume_text:
-            raise HTTPException(status_code=400, detail="Resume text is empty")
-        
-        # Extract skills using LLM
-        llm_service = get_llm_service()
-        from resume_agent.agents.skill_extractor import extract_skills_from_resume, extract_experience_info
-        
-        skills_result = extract_skills_from_resume(llm_service, resume_text)
-        experience_result = extract_experience_info(llm_service, resume_text)
-        
-        # Store extracted skills in user memory (but don't confirm yet - user needs to review)
-        from resume_agent.storage.user_memory import load_memory, save_memory
-        memory = load_memory()
-        memory["extracted_skills"] = skills_result["all_skills"]
-        memory["extracted_experience"] = experience_result
-        save_memory(memory)
-        
-        return {
-            "success": True,
-            "skills": skills_result,
-            "experience": experience_result,
-            "message": "Skills extracted successfully. Please review and confirm."
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error extracting skills: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1836,174 +1770,6 @@ async def update_approval_draft(request: ApprovalDraftUpdateRequest, http_reques
         logger.error(f"Error updating approval draft: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
-
-# ============================================================================
-# Prompt Learning & Feedback Endpoints
-# ============================================================================
-
-class FeedbackRequest(BaseModel):
-    """Request to submit feedback for prompt learning"""
-    feedback_text: str
-    feedback_type: str  # 'formatting', 'content', 'style', 'structure', etc.
-    context: Optional[Dict[str, Any]] = None  # Resume content, job description, etc.
-    suggested_improvement: Optional[str] = None
-
-
-class LearningApprovalRequest(BaseModel):
-    """Request to approve feedback for learning"""
-    feedback_id: str
-    approve: bool
-
-
-class PromptUpdateRequest(BaseModel):
-    """Request to update prompt based on approved feedback"""
-    feedback_ids: List[str]
-    prompt_section: str = "system"  # 'system' or 'human'
-
-
-@app.post("/api/feedback")
-async def submit_feedback(request: FeedbackRequest):
-    """Submit feedback about resume tailoring output"""
-    try:
-        # Validate input
-        if not request.feedback_text or not request.feedback_text.strip():
-            raise HTTPException(status_code=400, detail="feedback_text cannot be empty")
-        
-        if len(request.feedback_text) > 10000:
-            raise HTTPException(status_code=400, detail="feedback_text too long (max 10KB)")
-        
-        # Validate feedback_type
-        valid_types = ['formatting', 'content', 'style', 'structure', 'other']
-        if request.feedback_type not in valid_types:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid feedback_type. Must be one of: {', '.join(valid_types)}"
-            )
-        
-        # Sanitize context (limit size)
-        context = request.context or {}
-        if isinstance(context, dict):
-            # Limit context size
-            import json
-            context_json = json.dumps(context)
-            if len(context_json.encode('utf-8')) > 10 * 1024:  # 10KB limit
-                context = {"note": "Context too large, storing only metadata"}
-        
-        from resume_agent.prompts.feedback_learner import FeedbackLearner
-        
-        feedback_learner = FeedbackLearner()
-        feedback_id = feedback_learner.add_feedback(
-            feedback_text=request.feedback_text.strip(),
-            feedback_type=request.feedback_type,
-            context=context,
-            suggested_improvement=request.suggested_improvement.strip() if request.suggested_improvement else None
-        )
-        
-        return {
-            "success": True,
-            "feedback_id": feedback_id,
-            "message": "Feedback submitted successfully"
-        }
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error(f"Error submitting feedback: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/feedback/approve")
-async def approve_feedback_for_learning(request: LearningApprovalRequest):
-    """Approve or reject feedback for prompt learning"""
-    try:
-        from resume_agent.prompts.feedback_learner import FeedbackLearner
-        
-        feedback_learner = FeedbackLearner()
-        
-        if request.approve:
-            success = feedback_learner.approve_feedback_for_learning(request.feedback_id)
-            if success:
-                return {
-                    "success": True,
-                    "message": "Feedback approved for learning"
-                }
-            else:
-                raise HTTPException(status_code=404, detail="Feedback not found")
-        else:
-            return {
-                "success": True,
-                "message": "Feedback not approved for learning"
-            }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error approving feedback: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/feedback/opportunities")
-async def get_learning_opportunities():
-    """Get feedback entries that could be incorporated into prompts"""
-    try:
-        from resume_agent.prompts.feedback_learner import FeedbackLearner
-        
-        feedback_learner = FeedbackLearner()
-        opportunities = feedback_learner.get_pending_learning_opportunities()
-        
-        return {
-            "success": True,
-            "opportunities": opportunities
-        }
-    except Exception as e:
-        logger.error(f"Error getting learning opportunities: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/feedback/suggestions")
-async def get_prompt_suggestions():
-    """Get AI-suggested prompt improvements based on feedback patterns"""
-    try:
-        from resume_agent.prompts.prompt_updater import PromptUpdater
-        
-        updater = PromptUpdater()
-        suggestions = updater.suggest_prompt_improvements()
-        
-        return {
-            "success": True,
-            "suggestions": suggestions
-        }
-    except Exception as e:
-        logger.error(f"Error getting prompt suggestions: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/prompts/update")
-async def update_prompt_from_feedback(request: PromptUpdateRequest):
-    """Update prompt template based on approved feedback (requires confirmation)"""
-    try:
-        from resume_agent.prompts.prompt_updater import PromptUpdater
-        
-        updater = PromptUpdater()
-        new_version = updater.update_prompt_from_feedback(
-            feedback_ids=request.feedback_ids,
-            prompt_section=request.prompt_section,
-            ask_confirmation=False  # Confirmation handled by frontend
-        )
-        
-        if new_version:
-            return {
-                "success": True,
-                "message": "Prompt updated successfully",
-                "new_version": new_version
-            }
-        else:
-            raise HTTPException(status_code=400, detail="Failed to update prompt")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error updating prompt: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 # Google OAuth, user skills, logout, and auth status are in api.routers.auth

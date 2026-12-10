@@ -9,15 +9,10 @@ import secrets
 
 from resume_agent.config import settings
 from resume_agent.agents.skill_recommender import infer_role_tags, suggest_as_you_type
-from resume_agent.storage.cache_store import get_cache_store
 from resume_agent.storage.user_store import (
-    add_user_skill as add_user_skill_record,
     get_user_by_id,
-    get_user_evidence_records,
     get_user_skills as get_user_skills_for_user,
     get_user_target_archetypes,
-    remove_user_skill as remove_user_skill_for_user,
-    replace_user_evidence_records,
     replace_user_skills,
     replace_user_target_archetypes,
     set_user_preferred_resume,
@@ -379,36 +374,6 @@ async def get_user_metrics(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/user/metrics")
-async def replace_user_metrics(request: Request):
-    """Replace user's confirmed metrics inventory from explicit user-confirmed values."""
-    try:
-        local_user = get_local_user(request)
-        body = await request.json()
-        metrics = body.get("metrics", [])
-        if not isinstance(metrics, list):
-            raise HTTPException(status_code=400, detail="metrics must be a list")
-
-        from resume_agent.storage.user_store import replace_user_metric_records
-
-        saved = replace_user_metric_records(
-            local_user["id"],
-            metrics,
-            state="confirmed",
-            source="user_confirmed",
-        )
-        return {
-            "success": True,
-            "metrics": saved,
-            "message": "Verified metrics updated successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error replacing user metrics: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.post("/user/metrics/import")
 async def import_user_metrics(request: Request):
     """Parse freeform metric text and merge it into the confirmed metrics inventory."""
@@ -460,135 +425,6 @@ async def import_user_metrics(request: Request):
         raise
     except Exception as e:
         logger.error(f"Error importing user metrics: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/user/evidence")
-async def get_user_evidence(request: Request):
-    """Get user's reusable confirmed evidence inventory."""
-    try:
-        local_user = get_local_user(request)
-        return {"evidence": get_user_evidence_records(local_user["id"], state="confirmed")}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting user evidence: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/user/evidence")
-async def replace_user_evidence(request: Request):
-    """Replace user's reusable confirmed evidence inventory."""
-    try:
-        local_user = get_local_user(request)
-        body = await request.json()
-        evidence = body.get("evidence", [])
-        if not isinstance(evidence, list):
-            raise HTTPException(status_code=400, detail="evidence must be a list")
-        saved = replace_user_evidence_records(
-            local_user["id"],
-            evidence,
-            state="confirmed",
-            source="user_confirmed",
-        )
-        return {
-            "success": True,
-            "evidence": saved,
-            "message": "Evidence inventory updated successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error replacing user evidence: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/cache/flush")
-async def flush_local_cache(request: Request):
-    """Flush cache namespaces in the local SQLite cache store."""
-    try:
-        get_local_user(request)
-        body = await request.json()
-        namespace = (body.get("namespace") or "").strip()
-        cache_store = get_cache_store()
-
-        namespace_map = {
-            "parsed-artifacts": ["parsed_resume", "analyzed_jd"],
-            "jd-artifacts": ["analyzed_jd"],
-            "tailoring-drafts": ["tailored_resume", "tailoring_pattern"],
-            "reviews": ["llm_response"],
-            "llm": ["llm_response"],
-            "all": ["parsed_resume", "analyzed_jd", "tailored_resume", "tailoring_pattern", "llm_response"],
-        }
-        target_namespaces = namespace_map.get(namespace)
-        if not target_namespaces:
-            raise HTTPException(status_code=400, detail="Unknown namespace. Use parsed-artifacts, jd-artifacts, tailoring-drafts, reviews, llm, or all.")
-
-        for item in target_namespaces:
-            cache_store.delete_namespace(item)
-
-        return {
-            "success": True,
-            "flushed_namespaces": target_namespaces,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error flushing cache: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/user/skills")
-async def add_user_skill(request: Request):
-    """Add a skill to user's confirmed skills list"""
-    try:
-        local_user = get_local_user(request)
-        body = await request.json()
-        skill = body.get('skill', '').strip()
-        
-        if not skill:
-            raise HTTPException(status_code=400, detail="skill is required")
-        
-        add_user_skill_record(local_user["id"], skill, state="confirmed", source="user_manual")
-        skills = get_user_skills_for_user(local_user["id"], state="confirmed")
-        
-        return {
-            "success": True,
-            "skill": skill,
-            "skills": skills,
-            "message": f"Skill '{skill}' added successfully"
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error adding user skill: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.delete("/user/skills/{skill}")
-async def remove_user_skill(skill: str, request: Request):
-    """Remove a skill from user's confirmed skills list"""
-    try:
-        local_user = get_local_user(request)
-        removed = remove_user_skill_for_user(local_user["id"], skill, state="confirmed")
-        skills = get_user_skills_for_user(local_user["id"], state="confirmed")
-        
-        if removed:
-            return {
-                "success": True,
-                "skill": skill,
-                "skills": skills,
-                "message": f"Skill '{skill}' removed successfully"
-            }
-        else:
-            return {
-                "success": False,
-                "skill": skill,
-                "skills": skills,
-                "message": f"Skill '{skill}' not found"
-            }
-    except Exception as e:
-        logger.error(f"Error removing user skill: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -304,16 +304,6 @@ def test_list_companies_filters_by_enabled_and_added_by():
     assert session_only == {name_a}
 
 
-def test_set_company_polled_updates_timestamp():
-    name = _uniq("PollCo")
-    company = user_store.upsert_company(name)
-    assert company["last_polled_at"] is None
-
-    user_store.set_company_polled(name, when="2026-05-01T00:00:00+00:00")
-    reloaded = user_store.get_company(name)
-    assert reloaded["last_polled_at"] == "2026-05-01T00:00:00+00:00"
-
-
 def test_list_company_evidence_marks_old_row_stale_but_returns_it():
     name = _uniq("EvidenceCo")
     company = user_store.upsert_company(name)
@@ -565,6 +555,36 @@ def test_set_role_triage_stores_verdict_reason_and_quote():
     assert reloaded["triage_quote"] == quote
 
 
+def test_triage_verdict_appears_in_list_output():
+    # discover_list / discover_search render list_discovered_roles_for_user rows;
+    # a verdict that never reaches those rows never reaches the user.
+    from resume_agent.agent.tool_rendering import role_line
+
+    user = _make_user("triage-in-list")
+    role = _make_role(user["id"], _uniq("https://boards.example.com/triage-list"))
+    user_store.set_role_triage(user["id"], role["id"], "core", "Owns the pipeline.", quote="own it", brief_version=3)
+
+    listed = user_store.list_discovered_roles_for_user(user["id"])
+    row = next(r for r in listed if r["id"] == role["id"])
+    assert row["triage_verdict"] == "core"
+    assert row["triage_reason"] == "Owns the pipeline."
+    assert "triage core" in role_line(row)
+
+
+def test_role_detail_renders_triage_quote_and_brief_version():
+    from resume_agent.agent.tool_rendering import render_role_detail
+
+    user = _make_user("triage-detail")
+    role = _make_role(user["id"], _uniq("https://boards.example.com/triage-detail"))
+    quote = "You will own our Kafka-based event pipeline end to end."
+    user_store.set_role_triage(user["id"], role["id"], "core", "Owns the pipeline.", quote=quote, brief_version=4)
+
+    stored = user_store.get_discovered_role_for_user(user["id"], role["id"])
+    rendered = render_role_detail(stored)
+    assert quote in rendered
+    assert "brief v4" in rendered or "brief_version: 4" in rendered
+
+
 def test_set_role_triage_quote_round_trips_byte_identical_with_special_characters():
     # A quote containing a double-quote and a "]" is exactly the case a
     # bracketed-suffix encoding inside triage_reason would have mangled.
@@ -641,12 +661,6 @@ def test_pipeline_run_create_get_update_list_round_trip():
     assert updated["completed_steps"] == ["parse_resume", "analyze_jd"]
     assert updated["pending_task"] is None
 
-    listed = user_store.list_pipeline_runs(user["id"])
-    assert any(r["run_id"] == run_id for r in listed)
-
-    status_filtered = user_store.list_pipeline_runs(user["id"], status="running")
-    assert all(r["status"] == "running" for r in status_filtered)
-    assert any(r["run_id"] == run_id for r in status_filtered)
 
 
 def test_update_pipeline_run_unknown_field_raises():

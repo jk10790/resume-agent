@@ -2,13 +2,11 @@
 
 This is the importable service behind two scripts that used to be run by hand
 (`scripts/resolve_company_boards.py`, `scripts/harvest_ats_companies.py`) and
-behind the `company_add` MCP tool (WP2). It answers three questions:
+behind the `company_add` MCP tool (WP2). It answers two questions:
 
 1. Given a bare company name or a careers URL, is there a public ATS board for
    it? (`resolve_company`)
-2. Is the `companies` table caught up with `config/discovery_sources.yml`?
-   (`seed_companies_from_catalog`)
-3. Can the `companies` table be written back out in the YAML's own format, so
+2. Can the `companies` table be written back out in the YAML's own format, so
    the catalog stays reviewable in a diff? (`export_catalog_to_yaml`)
 
 No credentialed scraping happens here. Every probe below is a plain GET against
@@ -28,7 +26,7 @@ import requests
 import yaml
 
 from ...config import settings
-from ...storage.user_store import get_company, list_companies, upsert_company
+from ...storage.user_store import list_companies, upsert_company
 from ...utils.logger import logger
 from .ats_provider import detect_api
 from .source_catalog import SourceCatalog, TrackedCompany, load_source_catalog
@@ -277,49 +275,13 @@ def resolve_company(
     return ResolutionResult(resolved=False, name=raw, attempts=attempts)
 
 
-def seed_companies_from_catalog(catalog: Optional[SourceCatalog] = None) -> dict[str, int]:
-    """Seed the `companies` table from `config/discovery_sources.yml`.
-
-    Idempotent by construction: `upsert_company` inserts only when a name is
-    not already present (case-insensitively), and on an existing name only
-    updates the fields given -- so calling this any number of times against an
-    unchanged catalog leaves the same row count, it does not duplicate rows.
-
-    NOT wired into application startup. That decision belongs to whichever
-    work package owns the startup path (outside WP4's file ownership) -- this
-    function is provided so that wiring is a one-line call away, not a design
-    decision. Call it explicitly (a CLI entry point, a migration, a future
-    startup hook) when you want the table caught up.
-    """
-    catalog = catalog or load_source_catalog()
-    inserted = 0
-    updated = 0
-    for company in catalog.tracked_companies:
-        existing = get_company(company.name)
-        upsert_company(
-            company.name,
-            provider=company.provider,
-            careers_url=company.careers_url,
-            api_url=company.api_url,
-            tags=company.tags,
-            sponsorship_policy=company.sponsorship_policy,
-            enabled=company.enabled,
-            added_by="catalog",
-        )
-        if existing is None:
-            inserted += 1
-        else:
-            updated += 1
-    return {"inserted": inserted, "updated": updated, "total": len(catalog.tracked_companies)}
-
-
 def _to_yaml_entry(company: dict[str, Any]) -> dict[str, Any]:
     """One `companies` row, shaped exactly like a `tracked_companies` entry.
 
     Field set and order matches `source_catalog._load_company`'s expectations
     (and the hand-authored YAML's own order) so a round-tripped file loads
     identically to a hand-edited one. Bookkeeping columns the YAML has never
-    carried (added_by, added_at, last_polled_at, cap_exempt, id) are dropped.
+    carried (added_by, added_at, id) are dropped.
     """
     return {
         "name": company["name"],

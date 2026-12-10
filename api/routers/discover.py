@@ -65,10 +65,6 @@ class DiscoverDismissRequest(BaseModel):
     comment: Optional[str] = None
 
 
-class DiscoveryPreferencesRequest(BaseModel):
-    defaults: dict = Field(default_factory=dict)
-
-
 def _service() -> DiscoverRolesService:
     llm_service = None
     if settings.discover_llm_enrichment_provider != "none":
@@ -82,18 +78,6 @@ def _service() -> DiscoverRolesService:
 @router.get("/status")
 async def discover_status():
     return _service().get_status()
-
-
-@router.get("/preferences")
-async def discover_preferences(request: Request):
-    local_user = get_local_user(request)
-    return _service().get_preferences(local_user["id"])
-
-
-@router.post("/preferences")
-async def save_discover_preferences(payload: DiscoveryPreferencesRequest, request: Request):
-    local_user = get_local_user(request)
-    return _service().save_preferences(local_user["id"], payload.defaults)
 
 
 @router.get("/analytics")

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import ResumeComparison, { diffLines } from './ResumeComparison'
-import FeedbackLearner from './FeedbackLearner'
 import './TailorResume.css'
 
 const ARCHETYPE_OPTIONS = [
@@ -4672,17 +4671,6 @@ function TailorResume({
                 )}
               </div>
               
-              {/* Feedback Learner Component */}
-              <div style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px solid #eee' }}>
-                <FeedbackLearner
-                  resumeContent={result.tailored_resume}
-                  jobDescription={jdText}
-                  onFeedbackSubmitted={() => {
-                    // Reload or refresh if needed
-                    console.log('Feedback submitted')
-                  }}
-                />
-              </div>
             </div>
           )}
 

@@ -19,7 +19,6 @@ An AI-powered resume tailoring and job application assistant that helps you:
 - **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 - **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 - **Prompt library** – one Markdown file per LLM task, each declaring its model tier ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-- **Prompt learning** – Improve prompts from user feedback (see [Prompt learning](#prompt-learning) below)
 
 ## Quick Start
 
@@ -27,7 +26,7 @@ An AI-powered resume tailoring and job application assistant that helps you:
 
 ### Prerequisites
 
-- Python 3.8+
+- Python 3.10+
 - An LLM provider: **Ollama**, **Groq**, **OpenAI**, or **Anthropic**
 - Google account (Drive + Docs) for resume storage
 - Node.js for the React frontend (if using Web UI)
@@ -86,7 +85,7 @@ So: **better LLM → better understanding and more reliable edits**; the app sup
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **Drive API** and **Docs API**.
 2. Create **OAuth 2.0** credentials (Web application).
-3. Add redirect URI: `http://localhost:8001/api/auth/google/callback`.
+3. Add redirect URI: `http://localhost:8000/api/auth/google/callback`.
 4. In **OAuth consent screen**, add scopes: `drive`, `documents`, `userinfo.email`, `userinfo.profile`. Add test users if the app is in Testing mode.
 5. In `.env`:
    ```env
@@ -97,7 +96,13 @@ So: **better LLM → better understanding and more reliable edits**; the app sup
 
 No `credentials.json` or manual doc IDs needed for the Web UI.
 
-**Legacy (CLI / file-based):** Use a Desktop OAuth client, download `credentials.json` to the project root, set `GOOGLE_FOLDER_ID` and `RESUME_DOC_ID` in `.env`, and run `python -m resume_agent.storage.google_auth` to authenticate.
+Google Drive and Docs are available only through the web app's Google sign-in. The CLI cannot use file-based Google auth.
+
+### Interactive env setup (optional)
+
+```bash
+make setup    # runs scripts/setup_env.py
+```
 
 ### Validate setup
 
@@ -116,23 +121,16 @@ make ui
 ```
 
 Then open **http://localhost:3000**.  
-To run them separately: `make api` (port 8001) and `make frontend` (port 3000).
+To run them separately: `make api` (port 8000) and `make frontend` (port 3000).
 
 **Alternative UI:**  
 - CLI only: see below.
 
 ### Command line
 
+The CLI only reads the application tracker. The `evaluate`, `tailor` and `apply` subcommands exist but exit immediately with "Google Drive/Docs are available only via the web app"; use the web UI for those.
+
 ```bash
-# Evaluate fit for a job
-python main.py evaluate --url <job_listing_url>
-
-# Tailor resume and optionally track
-python main.py tailor --url <job_listing_url> --company "Company" --title "Job Title" --track
-
-# Full flow: evaluate + tailor + track
-python main.py apply --url <job_listing_url> --company "Company" --title "Job Title"
-
 # List / search / stats
 python main.py list
 python main.py stats
@@ -152,9 +150,8 @@ python main.py search "company name"
 
 **Google (optional for Web UI)**  
 - `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`  
-- `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8001/api/auth/google/callback`)  
-- `SESSION_SECRET_KEY`  
-- Legacy: `GOOGLE_FOLDER_ID`, `RESUME_DOC_ID`
+- `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8000/api/auth/google/callback`)  
+- `SESSION_SECRET_KEY`
 
 **Discover roles** (optional)
 - `DISCOVER_ENABLED` – `true`/`false` (default `false`)
@@ -192,12 +189,7 @@ pytest tests/ -v
 - `make test` – all tests  
 - `make test-integration` – E2E with real APIs  
 - `make test-frontend-playwright` – React Playwright (checks that servers are up)  
-- `make test-backend-api`, `make test-cache`, `make test-workflow` – specific suites  
-
-## Prompt learning
-
-The app can learn from feedback to improve prompts. After tailoring, users can submit feedback (e.g. formatting, content, style). If approved for learning, the system can suggest prompt updates.  
-API: `POST /api/feedback`, `POST /api/feedback/approve`, `GET /api/feedback/opportunities`, `GET /api/feedback/suggestions`, `POST /api/prompts/update`. Feedback is stored under `data/`; prompt backups are kept before updates.
+- `make test-backend-api` – backend API integration suite  
 
 ## Project structure
 
@@ -205,18 +197,23 @@ API: `POST /api/feedback`, `POST /api/feedback/approve`, `GET /api/feedback/oppo
 resume-agent/
 ├── api/                    # FastAPI app
 │   ├── main.py
-│   └── routers/            # health, auth, applications, google_drive
+│   └── routers/            # health, auth, applications, google_drive, discover
 ├── resume_agent/
-│   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, quality
+│   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, quality, ATS scorer
 │   ├── agent/              # mcp_discovery.py (northstar-jobs MCP server), google_login.py
+│   ├── models/             # Pydantic models
 │   ├── llm/                # Task registry, pipeline engine, session executor
 │   ├── prompts/library/    # One Markdown file per LLM task (tier declared in frontmatter)
 │   ├── pipelines/          # Fit/tailor/publish, session suspend/resume (resumable.py)
 │   ├── validation/         # Deterministic grounding rules
+│   ├── review/, skills/    # Review bundles, ATS parsing, skill helpers
 │   ├── services/           # LLM, brief, discovery (services/discovery/)
 │   ├── storage/, tracking/, utils/, config.py
 ├── docs/ARCHITECTURE.md    # The design doc
 ├── frontend/                # React (Vite) UI
+├── chrome_extension/        # Fit evaluation from any job page
+├── config/                  # discovery_sources.yml (tracked company catalog)
+├── scripts/                 # setup_env, build_sponsors, prune_discovery_cache, run_resume_agent
 ├── tests/
 ├── main.py                 # CLI entry
 ├── validate_app.py
@@ -227,7 +224,7 @@ resume-agent/
 ## Troubleshooting
 
 **Google OAuth**  
-- *redirect_uri_mismatch* – Use exactly `http://localhost:8001/api/auth/google/callback` in Cloud Console and `.env`.  
+- *redirect_uri_mismatch* – Use exactly `http://localhost:8000/api/auth/google/callback` in Cloud Console and `.env`.  
 - *Access blocked / invalid request* – Add test users in OAuth consent screen; add required scopes.  
 - *deleted_client* – Remove `token.json` and re-run file-based auth if using legacy flow.
 
@@ -240,4 +237,4 @@ resume-agent/
 
 ## License
 
-[Add your license here]
+MIT

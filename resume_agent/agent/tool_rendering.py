@@ -200,6 +200,9 @@ def render_role_detail(
         ("state", role.get("inbox_state")),
         ("rank_score", role.get("rank_score")),
         ("triage", role.get("triage_verdict")),
+        ("triage_reason", role.get("triage_reason")),
+        ("triage_quote", role.get("triage_quote")),
+        ("triage_brief", f"brief v{role.get('brief_version')}" if role.get("brief_version") is not None else None),
         ("blockers", ", ".join(str(item) for item in (role.get("possible_blockers") or []))),
     ]
     head = "\n".join(f"{name}: {value}" for name, value in fields if value not in (None, ""))

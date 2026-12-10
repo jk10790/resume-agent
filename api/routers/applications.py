@@ -62,26 +62,6 @@ async def get_application_patterns(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/{app_id}")
-async def get_application_by_id(app_id: int, request: Request):
-    """Get a specific application by ID."""
-    try:
-        from resume_agent.tracking.application_tracker import get_application
-        local_user = ensure_local_user_session(request)
-        local_user_id = local_user.get("id") if local_user else None
-
-        app = get_application(app_id, user_id=local_user_id)
-        if not app:
-            raise HTTPException(status_code=404, detail="Application not found")
-
-        return app
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting application: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.put("/{app_id}/status")
 async def update_application_status_endpoint(app_id: int, payload: ApplicationStatusUpdateRequest, request: Request):
     """Update application status."""

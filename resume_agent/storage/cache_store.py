@@ -17,12 +17,6 @@ def _initialize_cache_schema() -> None:
                 namespace TEXT NOT NULL,
                 cache_key TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                source_hash TEXT,
-                schema_version TEXT DEFAULT 'v1',
-                prompt_version TEXT DEFAULT 'v1',
-                policy_version TEXT DEFAULT 'v1',
-                provider TEXT,
-                model TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 last_used_at TEXT NOT NULL,
@@ -32,7 +26,6 @@ def _initialize_cache_schema() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_namespace ON cache_entries(namespace)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_source_hash ON cache_entries(source_hash)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_expires_at ON cache_entries(expires_at)")
         conn.commit()
     finally:
@@ -106,25 +99,25 @@ class SQLiteCacheStore:
         model: Optional[str] = None,
         expires_at: Optional[str] = None,
     ) -> None:
+        """Store `payload` under (namespace, cache_key).
+
+        `source_hash`, `schema_version`, `prompt_version`, `policy_version`,
+        `provider` and `model` are accepted so existing callers keep working,
+        but they are no longer stored: nothing ever read them back. Any
+        invalidation that depends on one of them must put it in `cache_key`.
+        """
         now = _utcnow()
         conn = get_db_connection()
         try:
             conn.execute(
                 """
                 INSERT INTO cache_entries (
-                    namespace, cache_key, payload_json, source_hash, schema_version,
-                    prompt_version, policy_version, provider, model, created_at,
+                    namespace, cache_key, payload_json, created_at,
                     updated_at, last_used_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(namespace, cache_key)
                 DO UPDATE SET
                     payload_json = excluded.payload_json,
-                    source_hash = excluded.source_hash,
-                    schema_version = excluded.schema_version,
-                    prompt_version = excluded.prompt_version,
-                    policy_version = excluded.policy_version,
-                    provider = excluded.provider,
-                    model = excluded.model,
                     updated_at = excluded.updated_at,
                     last_used_at = excluded.last_used_at,
                     expires_at = excluded.expires_at
@@ -133,12 +126,6 @@ class SQLiteCacheStore:
                     namespace,
                     cache_key,
                     json.dumps(payload),
-                    source_hash,
-                    schema_version,
-                    prompt_version,
-                    policy_version,
-                    provider,
-                    model,
                     now,
                     now,
                     now,
@@ -197,14 +184,6 @@ class SQLiteCacheStore:
         conn = get_db_connection()
         try:
             conn.execute("DELETE FROM cache_entries WHERE namespace = ?", (namespace,))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def invalidate_by_source_hash(self, source_hash: str) -> None:
-        conn = get_db_connection()
-        try:
-            conn.execute("DELETE FROM cache_entries WHERE source_hash = ?", (source_hash,))
             conn.commit()
         finally:
             conn.close()

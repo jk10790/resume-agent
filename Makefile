@@ -1,6 +1,6 @@
 # Makefile for common tasks
 
-.PHONY: help install test lint format clean setup ui api frontend dev export-catalog
+.PHONY: help install test test-integration test-frontend-playwright test-backend-api test-all lint format clean setup ui api frontend dev stop export-catalog
 
 PYTHON ?= $(shell if [ -x "./.venv/bin/python" ]; then printf '%s' "./.venv/bin/python"; else command -v python; fi)
 
@@ -60,14 +60,6 @@ test-frontend-playwright:
 test-backend-api:
 	@echo "Running backend API integration tests"
 	pytest tests/test_backend_api_integration.py -v
-
-test-cache:
-	@echo "Running cache system tests"
-	pytest tests/test_cache_integration.py -v
-
-test-workflow:
-	@echo "Running workflow integration tests"
-	pytest tests/test_workflow_integration.py -v
 
 test-all:
 	pytest -v
