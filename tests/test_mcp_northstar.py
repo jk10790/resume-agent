@@ -24,8 +24,10 @@ import requests
 
 from resume_agent.agent import mcp_discovery, tool_rendering
 from resume_agent.config import settings
+from resume_agent.llm import session_executor
 from resume_agent.llm.session_executor import CompletionInvalid, PreparedTask
 from resume_agent.pipelines import resumable
+from resume_agent.services import llm_service as llm_service_module
 from resume_agent.services.discover_roles_service import DiscoverRolesService
 from resume_agent.services.discovery.company_resolver import ResolutionAttempt, ResolutionResult
 from resume_agent.services.discovery.ats_provider import blocking_body_matches
@@ -50,6 +52,21 @@ def _fixed_user(monkeypatch):
     """Every tool starts by resolving a user; none of these tests care how."""
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: 4242)
     return 4242
+
+
+@pytest.fixture(autouse=True)
+def _no_model_provider(monkeypatch):
+    """No tool in this module may build a provider, not merely avoid calling one.
+
+    Building is enough to break a session: the taut provider raises when its
+    package or its upstream key is missing.
+    """
+
+    def _refuse(*args, **kwargs):
+        raise AssertionError("an MCP tool built a model provider")
+
+    monkeypatch.setattr(llm_service_module, "_default_llm_service", None)
+    monkeypatch.setattr(llm_service_module, "create_provider", _refuse)
 
 
 class _StubService:
@@ -100,18 +117,9 @@ class _StubBriefService:
         return {"version": version, "accepted_at": "2026-01-01T00:00:00Z"}
 
 
-class _RaisingLLMService:
-    """`get_llm_service()` stand-in that fails the test if anything calls into it.
-
-    Used to assert "no model call" mechanically (compare_roles), not just
-    by eyeballing the output shape.
-    """
-
-    def prepare_task(self, *args, **kwargs):
-        raise AssertionError("a model-facing prepare_task call was made where none should happen")
-
-    def run_task(self, *args, **kwargs):
-        raise AssertionError("a model-facing run_task call was made where none should happen")
+def _raise_on_prepare_task(*args, **kwargs):
+    """`prepare_task` stand-in for tests where no prompt may be prepared at all."""
+    raise AssertionError("a model-facing prepare_task call was made where none should happen")
 
 
 def _next_offset(rendered: str, marker: str = "offset=") -> int:
@@ -301,7 +309,7 @@ def test_prepare_only_llm_service_refuses_every_completion_path_and_is_falsy():
     directly: the three completion entry points raise, `prepare_task` still
     works, and it is falsy -- which is what makes `_enrich_roles`'
     `if not self.llm_service` guard take the free path."""
-    wrapper = mcp_discovery.PrepareOnlyLLMService(_real_llm_service_for_prepare_only())
+    wrapper = mcp_discovery.PrepareOnlyLLMService()
 
     assert not wrapper, "a truthy wrapper would send _enrich_roles down the model path"
     for call in (
@@ -316,6 +324,20 @@ def test_prepare_only_llm_service_refuses_every_completion_path_and_is_falsy():
     assert prepared.task_id == "discover.enrich"
 
 
+def test_session_services_are_built_without_a_model_provider():
+    """`_no_model_provider` (autouse) raises if building these reaches one."""
+    assert isinstance(mcp_discovery._service().llm_service, mcp_discovery.PrepareOnlyLLMService)
+    assert isinstance(mcp_discovery._brief_service().llm_service, mcp_discovery.PrepareOnlyLLMService)
+
+
+def test_orchestrator_keeps_the_falsy_prepare_only_service():
+    """`llm_service or get_llm_service()` would swap the guard for a live, billed service."""
+    from resume_agent.pipelines import ResumeOrchestrator
+
+    guard = mcp_discovery.PrepareOnlyLLMService()
+    assert ResumeOrchestrator(llm_service=guard).services.llm_service is guard
+
+
 def test_discover_search_enriches_a_sweep_with_zero_model_calls(monkeypatch):
     """The assertion that would have caught P1: drive `discover_search` with a
     stubbed provider over a service whose `run_task` raises, and prove the
@@ -324,7 +346,7 @@ def test_discover_search_enriches_a_sweep_with_zero_model_calls(monkeypatch):
     user = _brief_user("p1-no-model-sweep")
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     monkeypatch.setattr(settings, "discover_enabled", True)
-    probe = _real_brief_service(monkeypatch)  # run_task on it fails the test
+    probe = _real_brief_service(monkeypatch)
 
     provider = _FakeATSProvider([_ats_stub("https://acme.example.com/jobs/p1-1")])
     # The module's own wiring, not a hand-built service: `_prepare_only_llm()`
@@ -466,8 +488,8 @@ def test_compare_roles_never_calls_a_model(monkeypatch):
         lambda: _StubService(get_role_detail=lambda user_id, role_id: roles.get(role_id)),
     )
     # If compare_roles reaches for a model anywhere, this raises and fails the test.
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: (_ for _ in ()).throw(
-        AssertionError("compare_roles must never construct an LLM service")
+    monkeypatch.setattr(mcp_discovery, "prepare_task", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("compare_roles must never prepare a prompt")
     ))
 
     rendered = mcp_discovery.compare_roles([1, 2, 3])
@@ -643,11 +665,11 @@ def test_triage_record_surfaces_completion_invalid(monkeypatch):
 
 
 class _PrepareOnlyProbe:
-    """A real `prepare_task`, and a `run_task` that fails the test if reached.
+    """The real `prepare_task`, recording which tasks were rendered.
 
-    `prepare_task` delegates to a genuine `LLMService` so the rendered prompt
-    is the real `brief.propose_diff` from the prompt library, not a fake --
-    the whole point of asserting the dismissals appear in it.
+    The rendered prompt is the real `brief.propose_diff` from the prompt
+    library, not a fake -- the whole point of asserting the dismissals appear
+    in it. `run_task` needs no probe: the wrapper under test refuses it.
     """
 
     def __init__(self):
@@ -655,17 +677,55 @@ class _PrepareOnlyProbe:
 
     def prepare_task(self, task_id, **variables):
         self.prepared.append(task_id)
-        return _real_llm_service_for_prepare_only().prepare_task(task_id, **variables)
-
-    def run_task(self, task_id, **variables):
-        raise AssertionError(f"run_task({task_id!r}) -- this backend must never call a model")
+        return session_executor.prepare_task(task_id, **variables)
 
 
 def _real_brief_service(monkeypatch) -> _PrepareOnlyProbe:
-    """The module's OWN `_brief_service()`, with only the llm_service replaced."""
+    """The module's OWN `_brief_service()`, with only prompt rendering observed."""
     probe = _PrepareOnlyProbe()
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: probe)
+    monkeypatch.setattr(mcp_discovery, "prepare_task", probe.prepare_task)
     return probe
+
+
+# A brief.compile answer the session would give, hand-built to the schema in
+# resume_agent/prompts/library/brief.compile.md. The hard-filter clause text is
+# what a rejected role must cite.
+LEVEL_CLAUSE = "level.floor: staff, ladder: ic -- reject management titles and lateral Senior moves"
+COMPILED_ANSWER = {
+    "role_families": ["software_engineering"],
+    "seniority": "staff",
+    "title_positive": ["staff", "principal"],
+    "title_negative": ["manager", "director"],
+    "remote_modes": ["remote"],
+    "include_locations": [],
+    "exclude_locations": [],
+    "must_have_keywords": [],
+    "avoid_keywords": [],
+    "hard_filters": [{"clause": LEVEL_CLAUSE, "test": "reject management titles"}],
+    "scoring_emphasis": [],
+    "research_questions": [],
+    "core_domain": "distributed systems",
+    "centrality_test": "distributed systems is the product",
+    "unresolved_tensions": [],
+}
+
+
+def _compile_draft(version: int, answer: dict | None = None) -> str:
+    """Drive the real compile pair for `version`: prepare, answer, record."""
+    prepared = mcp_discovery.brief_compile_prepare(version=version)
+    match = re.search(r"prepare_token: (\S+)", prepared)
+    assert match, f"brief_compile_prepare did not render a prompt: {prepared!r}"
+    return mcp_discovery.brief_compile_record(
+        token=match.group(1), completion=json.dumps(answer or COMPILED_ANSWER), version=version
+    )
+
+
+def _author_compile_accept(body_yaml: str, version: int = 1) -> None:
+    """The only legal route to an active brief: author, compile, accept."""
+    mcp_discovery.brief_author(body_yaml=body_yaml)
+    _compile_draft(version)
+    result = mcp_discovery.brief_accept(version=version)
+    assert f"brief v{version} is now active" in result, result
 
 
 def _dismissed_role(user_id: int, reason: str, *, company: str, title: str, slug: str) -> int:
@@ -740,8 +800,8 @@ def test_brief_propose_edit_refuses_below_three_matching_dismissals_and_calls_no
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     probe = _real_brief_service(monkeypatch)
 
-    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept("level:\n  floor: staff\n")
+    probe.prepared.clear()  # setup rendered brief.compile; only what the test drives is observed
 
     _dismissed_role(user["id"], "onsite only", company="A Co", title="Eng", slug="thr-2-a")
     _dismissed_role(user["id"], "onsite only", company="B Co", title="Eng", slug="thr-2-b")
@@ -770,8 +830,8 @@ def test_brief_propose_edit_at_three_matching_dismissals_renders_the_prompt_quot
     probe = _real_brief_service(monkeypatch)
 
     original_yaml = "level:\n  floor: staff\n"
-    mcp_discovery.brief_author(body_yaml=original_yaml)
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept(original_yaml)
+    probe.prepared.clear()  # setup rendered brief.compile; only what the test drives is observed
 
     for index, company in enumerate(("Acme", "Widget Co", "Globex")):
         _dismissed_role(
@@ -804,8 +864,7 @@ def test_brief_propose_edit_record_stores_the_quoted_dismissals_as_evidence(monk
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     _real_brief_service(monkeypatch)
 
-    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept("level:\n  floor: staff\n")
     for index, company in enumerate(("Acme", "Widget Co", "Globex")):
         _dismissed_role(user["id"], "onsite only", company=company, title="Staff Engineer", slug=f"ev-{index}")
 
@@ -849,8 +908,7 @@ def test_brief_propose_edit_record_refuses_a_proposal_that_quotes_nothing(monkey
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     _real_brief_service(monkeypatch)
 
-    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept("level:\n  floor: staff\n")
     for index in range(3):
         _dismissed_role(user["id"], "onsite only", company=f"Co{index}", title="Eng", slug=f"noev-{index}")
 
@@ -871,8 +929,7 @@ def test_brief_propose_edit_record_accepts_a_declined_proposal_without_writing(m
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     _real_brief_service(monkeypatch)
 
-    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept("level:\n  floor: staff\n")
     for index in range(3):
         _dismissed_role(user["id"], "onsite only", company=f"Co{index}", title="Eng", slug=f"decl-{index}")
 
@@ -903,6 +960,7 @@ def test_brief_propose_adopt_accept_closes_the_loop_end_to_end(monkeypatch):
     original_yaml = "level:\n  floor: staff\ndomain:\n  core: distributed systems\n"
     author_result = mcp_discovery.brief_author(body_yaml=original_yaml)
     v1 = _extract_int(author_result, r"saved as v(\d+)")
+    _compile_draft(v1)
     accept_v1 = mcp_discovery.brief_accept(version=v1)
     assert f"brief v{v1} is now active" in accept_v1
 
@@ -962,6 +1020,7 @@ def test_brief_propose_adopt_accept_closes_the_loop_end_to_end(monkeypatch):
     # explicit brief_accept.
     assert user_store_module.get_active_brief(user["id"])["version"] == v1
 
+    _compile_draft(v2)
     final_accept = mcp_discovery.brief_accept(version=v2)
     assert f"brief v{v2} is now active" in final_accept
     final_active = user_store_module.get_active_brief(user["id"])
@@ -985,8 +1044,7 @@ def test_brief_list_proposals_filters_by_status(monkeypatch):
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     _real_brief_service(monkeypatch)
 
-    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
-    mcp_discovery.brief_accept(version=1)
+    _author_compile_accept("level:\n  floor: staff\n")
     for index in range(3):
         _dismissed_role(user["id"], "too junior", company=f"Co{index}", title="Eng", slug=f"list-{index}")
     prepared = mcp_discovery.brief_propose_edit()
@@ -1010,6 +1068,153 @@ def test_brief_list_proposals_filters_by_status(monkeypatch):
     accepted_after = mcp_discovery.brief_list_proposals(status="accepted")
     assert f"[{proposal_id}]" in accepted_after
     assert "status=accepted" in accepted_after
+
+
+# ---------------------------------------------------------------------------
+# The compile step is wired into the path a user actually takes.
+#
+# The bug these pin: `brief_author` -> `brief_accept` activated a brief whose
+# `derived_criteria` was empty, so `get_active_compiled` returned None and
+# `discover_search` never filtered. Every test here drives the MCP tool
+# functions themselves, not BriefService, and the last one runs the real
+# search path -- a test that stopped at `get_active_compiled() is not None`
+# would pass while the compiled brief still never reached the filter.
+# ---------------------------------------------------------------------------
+
+BRIEF_BODY = "level:\n  floor: staff\n  ladder: ic\ndomain:\n  core: distributed systems\n"
+
+
+def test_brief_accept_refuses_an_uncompiled_draft_and_it_does_not_become_active(monkeypatch):
+    user = _brief_user("compile-gap-refused")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    # No prior brief: the refused draft must leave nothing active at all.
+    mcp_discovery.brief_author(body_yaml=BRIEF_BODY)
+    refused = mcp_discovery.brief_accept(version=1)
+
+    assert refused.startswith("Not accepted")
+    assert "brief_compile_prepare(version=1)" in refused
+    assert user_store_module.get_active_brief(user["id"]) is None
+    assert user_store_module.get_brief_version(user["id"], 1)["accepted_at"] is None
+
+    # With an older brief active: the uncompiled newer draft must not replace it.
+    _compile_draft(1)
+    assert "brief v1 is now active" in mcp_discovery.brief_accept(version=1)
+    mcp_discovery.brief_author(body_yaml=BRIEF_BODY + "scope:\n  signals: [rfc]\n")
+    refused_v2 = mcp_discovery.brief_accept(version=2)
+
+    assert refused_v2.startswith("Not accepted")
+    assert user_store_module.get_active_brief(user["id"])["version"] == 1
+    assert user_store_module.get_brief_version(user["id"], 2)["accepted_at"] is None
+
+
+def test_brief_compile_prepare_refuses_an_accepted_version(monkeypatch):
+    user = _brief_user("compile-accepted-immutable")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+    _author_compile_accept(BRIEF_BODY)
+
+    result = mcp_discovery.brief_compile_prepare(version=1)
+
+    assert result.startswith("Not compiled")
+    assert "immutable" in result
+    assert "prepare_token" not in result
+
+
+def test_author_compile_accept_chain_yields_an_active_compiled_brief(monkeypatch):
+    user = _brief_user("compile-chain")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    probe = _real_brief_service(monkeypatch)
+
+    authored = mcp_discovery.brief_author(body_yaml=BRIEF_BODY)
+    assert "brief_compile_prepare(version=1)" in authored
+
+    prepared = mcp_discovery.brief_compile_prepare(version=1)
+    assert probe.prepared == ["brief.compile"]
+    assert BRIEF_BODY.strip() in prepared
+    assert "brief_compile_record(token=" in prepared and "version=1" in prepared
+    token = re.search(r"prepare_token: (\S+)", prepared).group(1)
+
+    recorded = mcp_discovery.brief_compile_record(
+        token=token, completion=json.dumps(COMPILED_ANSWER), version=1
+    )
+    # The user can read the compiled rules back before accepting.
+    assert "1 hard filter(s)" in recorded
+    assert LEVEL_CLAUSE in recorded
+    assert "brief_accept(version=1)" in recorded
+    assert user_store_module.get_active_brief(user["id"]) is None, "recording must not activate"
+
+    assert "brief v1 is now active" in mcp_discovery.brief_accept(version=1)
+
+    compiled = mcp_discovery._brief_service().get_active_compiled(user["id"])
+    assert compiled is not None
+    assert compiled.seniority == "staff"
+    assert [entry["clause"] for entry in compiled.hard_filters] == [LEVEL_CLAUSE]
+    assert compiled.title_negative == ["manager", "director"]
+
+
+def test_brief_compile_record_rejects_a_bad_completion_and_stores_nothing(monkeypatch):
+    user = _brief_user("compile-bad-completion")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+    mcp_discovery.brief_author(body_yaml=BRIEF_BODY)
+    prepared = mcp_discovery.brief_compile_prepare(version=1)
+    token = re.search(r"prepare_token: (\S+)", prepared).group(1)
+
+    incomplete = {k: v for k, v in COMPILED_ANSWER.items() if k != "hard_filters"}
+    result = mcp_discovery.brief_compile_record(token=token, completion=json.dumps(incomplete), version=1)
+
+    assert result.startswith("Not compiled")
+    assert "hard_filters" in result
+    assert not user_store_module.get_brief_version(user["id"], 1)["derived_criteria"]
+
+
+def test_discover_search_drops_a_role_the_accepted_brief_excludes_and_cites_the_clause(monkeypatch):
+    """The anti-vacuity test: the compiled brief must reach the sweep's filter.
+
+    Authored and accepted ONLY through the MCP tools, then searched through the
+    real `discover_search` -> `_brief_service().get_active_compiled` ->
+    `DiscoverRolesService.search_roles` -> `filter_roles` path. The manager
+    role breaks the brief's title_negative / level clause, so it must be gone
+    and the warning must quote the clause; the staff role is the control.
+    """
+    user = _brief_user("compile-reaches-filter")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    monkeypatch.setattr(settings, "discover_enabled", True)
+    _real_brief_service(monkeypatch)
+    _author_compile_accept(BRIEF_BODY)
+
+    provider = _FakeATSProvider(
+        [
+            _ats_stub("https://acme.example.com/jobs/cf-staff", title="Staff Backend Engineer", company="KeepCo"),
+            _ats_stub("https://acme.example.com/jobs/cf-mgr", title="Engineering Manager, Platform", company="DropCo"),
+        ]
+    )
+    service = DiscoverRolesService(llm_service=mcp_discovery._prepare_only_llm(), provider=provider)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: service)
+
+    result = mcp_discovery.discover_search(
+        search_intent="compile reaches the filter", role_families=["software_engineering"]
+    )
+
+    assert provider.calls == 1, "the sweep must really have run"
+    assert "KeepCo" in result
+    assert "DropCo" not in result and "Engineering Manager" not in result
+    assert "Dropped 1 by your brief" in result
+    assert LEVEL_CLAUSE in result
+
+
+def test_prepare_only_and_real_provider_services_never_share_an_enrichment_cache_key():
+    """A fallback enrichment written on the MCP path must not be readable by a
+    headless run as if a model produced it: the keys must not collide."""
+    from types import SimpleNamespace
+
+    posting_hash = "same-posting-hash"
+    prepare_only = DiscoverRolesService(llm_service=mcp_discovery._prepare_only_llm())
+    real = DiscoverRolesService(llm_service=SimpleNamespace(provider_name="anthropic", model_name="claude-x"))
+
+    assert prepare_only._enrichment_cache_key(posting_hash) != real._enrichment_cache_key(posting_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -1613,8 +1818,8 @@ def test_company_add_reports_success(monkeypatch):
 
 
 def test_web_research_without_urls_explains_the_division_of_labour_and_calls_no_model(monkeypatch):
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: (_ for _ in ()).throw(
-        AssertionError("must not build an LLM service before urls are supplied")
+    monkeypatch.setattr(mcp_discovery, "prepare_task", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("must not prepare a prompt before urls are supplied")
     ))
 
     result = mcp_discovery.web_research("do they allow Claude Code in interviews?", budget=3)
@@ -1640,7 +1845,7 @@ def test_web_research_fetches_given_urls_and_prepares_company_evidence(monkeypat
             captured["kwargs"] = kwargs
             return _prepared(200, task_id=task_id)
 
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: _FakeLLM())
+    monkeypatch.setattr(mcp_discovery, "prepare_task", _FakeLLM().prepare_task)
 
     result = mcp_discovery.web_research(
         "do they allow Claude Code in interviews?",
@@ -1864,8 +2069,8 @@ def test_web_research_surfaces_already_recorded_evidence_before_any_fetching(mon
     monkeypatch.setattr(mcp_discovery, "fetch_posting_html", _must_not_fetch)
     monkeypatch.setattr(
         mcp_discovery,
-        "get_llm_service",
-        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+        "prepare_task",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not prepare a prompt before urls are supplied")),
     )
 
     result = mcp_discovery.web_research(question, budget=3, company="Recall Co")
@@ -1906,7 +2111,7 @@ def test_web_research_shows_a_stale_hit_rather_than_suppressing_it(monkeypatch):
             captured["task_id"] = task_id
             return _prepared(200, task_id=task_id)
 
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: _FakeLLM())
+    monkeypatch.setattr(mcp_discovery, "prepare_task", _FakeLLM().prepare_task)
 
     result = mcp_discovery.web_research(
         question,
@@ -1935,8 +2140,8 @@ def test_web_research_ignores_evidence_recorded_for_a_different_question(monkeyp
 
     monkeypatch.setattr(
         mcp_discovery,
-        "get_llm_service",
-        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+        "prepare_task",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not prepare a prompt before urls are supplied")),
     )
 
     result = mcp_discovery.web_research(
@@ -1962,8 +2167,8 @@ def test_web_research_matches_a_rephrasing_of_the_same_question_and_prints_what_
 
     monkeypatch.setattr(
         mcp_discovery,
-        "get_llm_service",
-        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+        "prepare_task",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not prepare a prompt before urls are supplied")),
     )
 
     result = mcp_discovery.web_research(
@@ -1985,7 +2190,7 @@ def test_web_research_matches_a_rephrasing_of_the_same_question_and_prints_what_
 
 
 class _CapturingLLM:
-    """`get_llm_service()` stand-in that records every `prepare_task` call and answers with a stub."""
+    """Records every `prepare_task` call and answers with a stub."""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -2019,7 +2224,7 @@ def test_plan_search_never_calls_a_model_when_discovery_is_disabled(monkeypatch)
         "_service",
         lambda: _StubService(get_status=lambda: {"enabled": False, "provider": None, "reason": "no catalog configured"}),
     )
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: _RaisingLLMService())
+    monkeypatch.setattr(mcp_discovery, "prepare_task", _raise_on_prepare_task)
 
     result = mcp_discovery.plan_search("find staff roles")
 
@@ -2040,7 +2245,7 @@ def test_plan_search_renders_the_search_plan_task_with_the_mechanical_facts(monk
         },
     )
     fake_llm = _CapturingLLM()
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: fake_llm)
+    monkeypatch.setattr(mcp_discovery, "prepare_task", fake_llm.prepare_task)
 
     result = mcp_discovery.plan_search("find staff roles")
 
@@ -2061,7 +2266,7 @@ def test_plan_search_actually_renders_the_prompt_librarys_search_plan_rules(monk
     # End-to-end proof that closes the actual gap: the real search.plan.md file on disk -- not a
     # mock -- gets loaded and rendered, RULES text and all, rather than sitting unread as it did
     # before (`plan_search` used to just build a Python string and tell the session to go read
-    # this file itself). No get_llm_service monkeypatch here on purpose.
+    # this file itself). No prepare_task monkeypatch here on purpose.
     _stub_plan_dependencies(monkeypatch)
 
     result = mcp_discovery.plan_search("find staff roles")
@@ -2638,7 +2843,6 @@ def test_tailor_dry_run_surfaces_resume_unavailable(monkeypatch):
 # anything past it.
 # ---------------------------------------------------------------------------
 
-from resume_agent.services.llm_service import LLMService  # noqa: E402
 from resume_agent.storage.cache_store import get_cache_store  # noqa: E402
 
 _PREVIEW_RESUME_TEXT = (
@@ -2745,11 +2949,6 @@ def _drive_tailor_tool(first_result: str, *, requested: list | None = None) -> s
     return result
 
 
-def _real_llm_service_for_prepare_only() -> LLMService:
-    """A network-free `LLMService` -- used only for `prepare_task`, never `.invoke()`."""
-    return LLMService(provider_type="openai", model_name="dummy", api_key="x")
-
-
 def test_tailor_dry_run_runs_a_real_preview_via_suspend_resume_and_writes_nothing(monkeypatch):
     """The coordinator's fix, proven end to end: `tailor_dry_run` drives a REAL
     tailoring pass (resume.parse -> jd.analyze -> fit.evaluate -> tailor.medium)
@@ -2766,7 +2965,6 @@ def test_tailor_dry_run_runs_a_real_preview_via_suspend_resume_and_writes_nothin
         "resume_agent.services.resume_source.resume_source_cache_key", lambda *a, **k: "preview-test-cache-key"
     )
     monkeypatch.setattr("resume_agent.services.profile_context_service.load_profile_context", lambda user_id: None)
-    monkeypatch.setattr(mcp_discovery, "get_llm_service", _real_llm_service_for_prepare_only)
 
     role = _role(
         7,

@@ -436,12 +436,9 @@ class LLMService:
         the rendered messages and a signed `prepare_token` that ties a later
         completion back to this exact rendering.
         """
-        from ..llm.tasks import get_task
-        from ..llm.session_executor import build_prepared_task
+        from ..llm.session_executor import prepare_task
 
-        task = get_task(task_id)
-        messages = task.render(**variables)
-        return build_prepared_task(task, messages)
+        return prepare_task(task_id, **variables)
 
     def invoke_structured(
         self,

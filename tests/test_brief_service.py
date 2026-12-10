@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from resume_agent.llm.session_executor import build_prepared_task
+from resume_agent.llm.session_executor import CompletionInvalid, build_prepared_task
 from resume_agent.llm.tasks import get_task
 from resume_agent.services.brief_service import (
     BriefError,
@@ -58,6 +58,24 @@ class FakeLLMService:
         task = get_task(task_id)
         messages = task.render(**variables)
         return build_prepared_task(task, messages)
+
+
+def _compile(payload: Dict[str, Any] = None, body_yaml: str = None):
+    """Compile through the surviving session path: save, prepare, answer, record.
+
+    Returns the `CompiledBrief` `record_compiled_brief` produced -- the same
+    object a real search later reads back via `get_active_compiled`. There is
+    no headless compile to shortcut through any more.
+    """
+    body_yaml = BRIEF_YAML if body_yaml is None else body_yaml
+    user = _make_user()
+    service = BriefService(FakeLLMService())
+    saved = service.save_new_version(user["id"], body_yaml)
+    prepared = service.prepare_compile_brief(body_yaml)
+    answer = COMPILE_PAYLOAD if payload is None else payload
+    return service.record_compiled_brief(
+        prepared.prepare_token, json.dumps(answer), user_id=user["id"], version=saved["version"]
+    )["compiled"]
 
 
 # ---------------------------------------------------------------------------
@@ -201,16 +219,7 @@ LOCATION_CLAUSE = COMPILE_PAYLOAD["hard_filters"][2]["clause"]
 
 
 def test_compiling_the_northstar_brief_rejects_senior_and_manager_accepts_staff():
-    llm = FakeLLMService()
-    llm.run_task.return_value = COMPILE_PAYLOAD
-    service = BriefService(llm)
-
-    compiled = service.compile_brief(BRIEF_YAML)
-
-    llm.run_task.assert_called_once()
-    call_args = llm.run_task.call_args
-    assert call_args.args[0] == "brief.compile"
-    assert call_args.kwargs["brief_yaml"] == BRIEF_YAML
+    compiled = _compile()
 
     senior_verdict = evaluate_hard_filters(compiled, SENIOR_ROLE)
     manager_verdict = evaluate_hard_filters(compiled, MANAGER_ROLE)
@@ -240,10 +249,7 @@ def test_compiling_the_northstar_brief_rejects_senior_and_manager_accepts_staff(
 
 
 def test_a_role_rejected_by_location_cites_the_location_clause_not_the_level_clause():
-    llm = FakeLLMService()
-    llm.run_task.return_value = COMPILE_PAYLOAD
-    service = BriefService(llm)
-    compiled = service.compile_brief(BRIEF_YAML)
+    compiled = _compile()
 
     verdict = evaluate_hard_filters(compiled, OUT_OF_ZONE_STAFF_ROLE)
 
@@ -254,10 +260,7 @@ def test_a_role_rejected_by_location_cites_the_location_clause_not_the_level_cla
 
 
 def test_filter_roles_batches_the_same_roles_with_correct_clause_per_rejection():
-    llm = FakeLLMService()
-    llm.run_task.return_value = COMPILE_PAYLOAD
-    service = BriefService(llm)
-    compiled = service.compile_brief(BRIEF_YAML)
+    compiled = _compile()
 
     result = filter_roles(compiled, [SENIOR_ROLE, MANAGER_ROLE, STAFF_ROLE, OUT_OF_ZONE_STAFF_ROLE])
 
@@ -273,10 +276,7 @@ def test_filter_roles_batches_the_same_roles_with_correct_clause_per_rejection()
 def test_compiled_brief_builds_a_discover_search_criteria_from_the_compiled_fields():
     from resume_agent.services.discover_roles_service import DiscoverSearchCriteria
 
-    llm = FakeLLMService()
-    llm.run_task.return_value = COMPILE_PAYLOAD
-    service = BriefService(llm)
-    compiled = service.compile_brief(BRIEF_YAML)
+    compiled = _compile()
 
     criteria = compiled.build_search_criteria()
 
@@ -300,36 +300,36 @@ def test_malformed_yaml_raises_before_spending_a_completion():
     service = BriefService(llm)
 
     with pytest.raises(BriefError, match="not valid YAML"):
-        service.compile_brief("level: {floor: staff")  # unclosed flow mapping
+        service.prepare_compile_brief("level: {floor: staff")  # unclosed flow mapping
 
-    llm.run_task.assert_not_called()
+    assert llm.prepare_task_calls == []
 
 
 def test_non_mapping_yaml_raises_a_clear_error():
     service = BriefService(FakeLLMService())
 
     with pytest.raises(BriefError, match="mapping"):
-        service.compile_brief("- just\n- a\n- list\n")
+        service.prepare_compile_brief("- just\n- a\n- list\n")
 
 
 def test_compile_response_missing_a_required_key_raises_naming_it():
-    llm = FakeLLMService()
     incomplete = dict(COMPILE_PAYLOAD)
     del incomplete["hard_filters"]
-    llm.run_task.return_value = incomplete
-    service = BriefService(llm)
+
+    # Refused at the completion boundary (the task schema), before anything is
+    # persisted -- and again by the service's own payload check if it got past.
+    with pytest.raises(CompletionInvalid, match="hard_filters"):
+        _compile(incomplete)
+
+    from resume_agent.services import brief_service as bs
 
     with pytest.raises(BriefError, match="hard_filters"):
-        service.compile_brief(BRIEF_YAML)
+        bs._compiled_brief_from_payload(incomplete)
 
 
 def test_compile_response_that_is_not_an_object_raises():
-    llm = FakeLLMService()
-    llm.run_task.return_value = ["not", "an", "object"]
-    service = BriefService(llm)
-
-    with pytest.raises(BriefError):
-        service.compile_brief(BRIEF_YAML)
+    with pytest.raises(Exception):
+        _compile(["not", "an", "object"])
 
 
 # ---------------------------------------------------------------------------
@@ -396,14 +396,7 @@ def test_rejecting_a_proposal_never_creates_a_new_version():
 
 def test_dismissal_flow_never_reaches_save_brief_even_when_a_proposal_is_raised():
     user = _make_user()
-    llm = FakeLLMService()
-    llm.run_task.return_value = {
-        "has_proposal": True,
-        "diff_yaml": "domain:\n  avoid: [fintech]\n",
-        "rationale": "Three dismissals cited fintech domain mismatch.",
-        "evidence": [{"role": "A — SWE", "reason": "fintech domain", "dismissed_at": "2026-08-01"}],
-    }
-    service = BriefService(llm)
+    service = BriefService(FakeLLMService())
 
     # Create the brief row with the real save_brief *before* patching it --
     # the dismissal-handling path itself must never call save_brief.
@@ -414,11 +407,23 @@ def test_dismissal_flow_never_reaches_save_brief_even_when_a_proposal_is_raised(
         {"company": "B", "title": "SWE II", "reason": "fintech domain mismatch", "dismissed_at": "2026-08-02"},
         {"company": "C", "title": "Backend Eng", "reason": "fintech domain mismatch", "dismissed_at": "2026-08-03"},
     ]
+    completion = json.dumps(
+        {
+            "has_proposal": True,
+            "diff_yaml": "domain:\n  avoid: [fintech]\n",
+            "rationale": "Three dismissals cited fintech domain mismatch.",
+            "evidence": [{"role": "A — SWE", "reason": "fintech domain", "dismissed_at": "2026-08-01"}],
+        }
+    )
 
     with patch.object(
         user_store, "save_brief", side_effect=AssertionError("save_brief is not reachable from dismissal handling")
     ):
-        proposal = service.propose_brief_edit(user["id"], v1["id"], BRIEF_YAML, dismissals)
+        prepared = service.prepare_propose_brief_edit(BRIEF_YAML, dismissals)
+        assert prepared is not None
+        proposal = service.record_brief_edit_proposal(
+            prepared.prepare_token, completion, user_id=user["id"], brief_id=v1["id"]
+        )
 
     assert proposal is not None
     assert proposal["status"] == "proposed"
@@ -430,11 +435,8 @@ def test_dismissal_flow_never_reaches_save_brief_even_when_a_proposal_is_raised(
 
 
 def test_dismissal_flow_below_threshold_makes_no_write_either():
-    user = _make_user()
     llm = FakeLLMService()
-    llm.run_task.return_value = {"has_proposal": True, "diff_yaml": "x: 1\n", "rationale": "r", "evidence": []}
     service = BriefService(llm)
-    v1 = service.save_new_version(user["id"], BRIEF_YAML)
 
     dismissals = [
         {"company": "A", "title": "SWE", "reason": "fintech domain mismatch"},
@@ -444,29 +446,15 @@ def test_dismissal_flow_below_threshold_makes_no_write_either():
     with patch.object(user_store, "save_brief", side_effect=AssertionError("must not run")), patch.object(
         user_store, "create_brief_proposal", side_effect=AssertionError("must not run below threshold")
     ):
-        result = service.propose_brief_edit(user["id"], v1["id"], BRIEF_YAML, dismissals)
+        result = service.prepare_propose_brief_edit(BRIEF_YAML, dismissals)
 
     assert result is None
+    assert llm.prepare_task_calls == []
 
 
 # ---------------------------------------------------------------------------
 # Acceptance criterion 4: fewer than three dismissals -> no proposal, no call
 # ---------------------------------------------------------------------------
-
-
-def test_two_matching_dismissals_makes_no_model_call_headless():
-    llm = FakeLLMService()
-    llm.run_task.side_effect = AssertionError("run_task must not be called below the dismissal threshold")
-    service = BriefService(llm)
-
-    dismissals = [
-        {"company": "A", "title": "SWE", "reason": "fintech domain mismatch"},
-        {"company": "B", "title": "SWE II", "reason": "fintech domain mismatch"},
-    ]
-
-    result = service.propose_brief_edit(user_id=1, brief_id=1, body_yaml=BRIEF_YAML, dismissals=dismissals)
-
-    assert result is None
 
 
 def test_two_matching_dismissals_makes_no_model_call_session_path():
@@ -486,7 +474,6 @@ def test_two_matching_dismissals_makes_no_model_call_session_path():
 
 def test_three_dismissals_with_different_reasons_do_not_qualify():
     llm = FakeLLMService()
-    llm.run_task.side_effect = AssertionError("run_task must not be called; no single reason reached threshold")
     service = BriefService(llm)
 
     dismissals = [
@@ -495,9 +482,8 @@ def test_three_dismissals_with_different_reasons_do_not_qualify():
         {"company": "C", "title": "Backend Eng", "reason": "no visa sponsorship"},
     ]
 
-    result = service.propose_brief_edit(user_id=1, brief_id=1, body_yaml=BRIEF_YAML, dismissals=dismissals)
-
-    assert result is None
+    assert service.prepare_propose_brief_edit(BRIEF_YAML, dismissals) is None
+    assert llm.prepare_task_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -1082,9 +1068,7 @@ def test_the_users_own_brief_shape_admits_an_onsite_role_in_its_onsite_ok_list()
     This is the exact case that was broken, so it is the one that must not
     silently regress.
     """
-    llm = FakeLLMService()
-    llm.run_task.return_value = COMPILE_PAYLOAD
-    compiled = BriefService(llm).compile_brief(BRIEF_YAML)
+    compiled = _compile()
 
     # The compiled criteria themselves must honour the allowance (rule 8), or
     # no amount of evaluator robustness helps.

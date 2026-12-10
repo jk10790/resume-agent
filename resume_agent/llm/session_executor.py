@@ -8,9 +8,9 @@ model a question mid-tool-call) is not implemented by Claude Code, and the
 completion here. Instead the protocol is two calls with the model's own answer
 carried between them by hand:
 
-1. `LLMService.prepare_task` renders a registered task's prompt (reusing the
-   exact rendering `run_task` uses) and returns it as a `PreparedTask`,
-   unsent. Nothing here calls a provider or touches the network.
+1. `prepare_task` renders a registered task's prompt (reusing the exact
+   rendering `run_task` uses) and returns it as a `PreparedTask`, unsent.
+   Nothing here calls a provider, builds one, or touches the network.
 2. The caller's own model reads `system`/`human` and produces an answer.
 3. `accept_completion` validates that answer against the specific preparation
    it claims to complete -- via `prepare_token`, not by trusting the caller's
@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from ..storage.cache_store import get_cache_store
-from .tasks import LLMTask
+from .tasks import LLMTask, get_task
 
 # Namespace inside the shared cache store (resume_agent/storage/cache_store.py)
 # that holds prepare-token records. Reusing that store -- rather than a new
@@ -79,7 +79,7 @@ class PreparedTask:
     """A rendered task, not yet answered.
 
     `system` and `human` are exactly what `run_task` would have sent to a
-    provider -- `LLMService.prepare_task` builds them by calling the same
+    provider -- `prepare_task` builds them by calling the same
     `task.render(**variables)` `run_task` calls, then stops.
     """
 
@@ -243,7 +243,7 @@ def _decode_token(token: str) -> Dict[str, Any]:
 def build_prepared_task(task: LLMTask, messages: List[Any]) -> PreparedTask:
     """Turn an already-rendered task into a `PreparedTask`, minting its token.
 
-    Called by `LLMService.prepare_task` right after `task.render(**variables)`
+    Called by `prepare_task` right after `task.render(**variables)`
     -- the only place a prepare token is minted. `messages` is exactly what
     `LLMTask.render` returned: a `SystemMessage`, optionally followed by a
     `HumanMessage`.
@@ -293,6 +293,20 @@ def build_prepared_task(task: LLMTask, messages: List[Any]) -> PreparedTask:
         schema_hint=schema_hint,
         prepare_token=token,
     )
+
+
+def prepare_task(task_id: str, **variables: Any) -> PreparedTask:
+    """Render a registered task and stop -- for the session, not a provider, to answer.
+
+    Does exactly what `LLMService.run_task` does up to `task.render(**variables)`:
+    same `get_task`, same `render`, same `TaskError` on a missing variable.
+
+    A module function rather than only an `LLMService` method because building
+    an `LLMService` builds its provider, which needs that provider's package
+    and API key. Rendering a prompt needs neither.
+    """
+    task = get_task(task_id)
+    return build_prepared_task(task, task.render(**variables))
 
 
 def accept_completion(prepare_token: str, text: str) -> Any:

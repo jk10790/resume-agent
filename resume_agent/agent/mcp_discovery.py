@@ -73,7 +73,7 @@ import requests
 from mcp.server.fastmcp import FastMCP
 
 from ..config import settings
-from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion
+from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion, prepare_task
 from ..pipelines import resumable
 from ..pipelines.context import PipelineServices, TailorRequest
 from ..pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
@@ -98,7 +98,7 @@ from ..services.discovery.job_api_provider import (
 from ..services.discovery.posting_extractor import normalize_url, relative_posted_label
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
-from ..services.llm_service import extract_json_response, get_llm_service
+from ..services.llm_service import extract_json_response
 from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
 from . import google_login
 from ..storage.user_store import (
@@ -187,7 +187,7 @@ class BackendModelCallRefused(RuntimeError):
 
 
 class PrepareOnlyLLMService:
-    """An `LLMService` with every path that would spend the user's API key removed.
+    """The prompt-rendering half of an `LLMService`, with no provider behind it.
 
     This server's first design rule is that the backend calls no hosted model
     -- judgement happens in the session, through the
@@ -218,19 +218,18 @@ class PrepareOnlyLLMService:
        branch before any of that happens, which is the real requirement:
        zero `run_task` calls and zero cache writes.
 
-    Every other attribute is delegated to the wrapped service unchanged, so
-    `provider_name`/`model_name` (read by `_enrichment_cache_key`) and
-    `usage_snapshot` (read by the pipeline engine) behave exactly as before.
+    It wraps no `LLMService`: building one builds the configured provider, so
+    a missing provider package or API key used to break tools that only ever
+    render a prompt. Readers of the other `LLMService` attributes
+    (`_enrichment_cache_key`, the pipeline engine's `usage_snapshot`) already
+    default when they are absent.
     """
-
-    def __init__(self, inner: Any):
-        self._inner = inner
 
     def __bool__(self) -> bool:
         return False
 
     def prepare_task(self, task_id: str, **variables: Any):
-        return self._inner.prepare_task(task_id, **variables)
+        return prepare_task(task_id, **variables)
 
     def _refuse(self, call: str):
         raise BackendModelCallRefused(
@@ -247,17 +246,10 @@ class PrepareOnlyLLMService:
     def invoke_with_retry(self, *args: Any, **kwargs: Any):
         self._refuse("invoke_with_retry")
 
-    def __getattr__(self, name: str):
-        # Only reached for attributes this class does not define. Private
-        # names are never delegated, so a missing `_inner` cannot recurse.
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return getattr(self._inner, name)
-
 
 def _prepare_only_llm() -> PrepareOnlyLLMService:
     """The only llm_service any tool in this module is allowed to hold."""
-    return PrepareOnlyLLMService(get_llm_service())
+    return PrepareOnlyLLMService()
 
 
 def _service() -> DiscoverRolesService:
@@ -268,10 +260,10 @@ def _service() -> DiscoverRolesService:
 
 
 def _brief_service() -> BriefService:
-    # Prepare-only for the same reason: `BriefService.compile_brief` and
-    # `propose_brief_edit` are its headless (`run_task`) paths, and the tools
-    # here use the session pairs -- `prepare_compile_brief` /
-    # `prepare_propose_brief_edit` and their `record_*` halves -- instead.
+    # Prepare-only for the same reason: the tools here use the session pairs
+    # -- `prepare_compile_brief` / `prepare_propose_brief_edit` and their
+    # `record_*` halves -- and BriefService has no headless (`run_task`)
+    # variant of either to reach for.
     return BriefService(_prepare_only_llm())
 
 
@@ -689,7 +681,8 @@ def brief_get() -> str:
         latest = versions[0]
         return (
             f"No accepted brief yet. Draft v{latest['version']} exists but is not active -- "
-            f"read it, confirm with the user, then call brief_accept(version={latest['version']}):\n\n"
+            f"read it, confirm with the user, then call brief_compile_prepare(version={latest['version']}) "
+            f"(skip if it was already compiled) and finally brief_accept(version={latest['version']}):\n\n"
             f"{latest['body_yaml']}"
         )
     return (
@@ -698,7 +691,8 @@ def brief_get() -> str:
         "section 5 for the shape (level.floor, domain.core, location.remote_first, immigration.h1b_transfer, "
         "interview.want/avoid, and a `rationale` for each). Then call "
         "brief_author(body_yaml=<the full YAML>, note='initial brief') to save it as a draft, "
-        "then brief_accept(version=1) once the user has read it back and approved."
+        "then brief_compile_prepare(version=1) to turn it into enforceable rules, and brief_accept(version=1) "
+        "once the user has read it and the compiled rules back and approved."
     )
 
 
@@ -714,9 +708,12 @@ def brief_author(body_yaml: str, note: str = "") -> str:
     without three dismissals citing the same reason, so a user's explicit
     "drop X" belongs here, as the whole YAML, not there.
 
-    Never makes the version active by itself -- read the saved YAML back to
-    the user, then call `brief_accept(version=<the version this returns>)`
-    once they explicitly approve it.
+    Never makes the version active by itself, and a draft is not yet usable:
+    its clauses are prose until `brief_compile_prepare` /
+    `brief_compile_record` turn them into the hard filters a search enforces.
+    Read the saved YAML back to the user, call
+    `brief_compile_prepare(version=<the version this returns>)`, then
+    `brief_accept` once they explicitly approve it.
     """
     try:
         user_id = resolve_user_id()
@@ -729,7 +726,8 @@ def brief_author(body_yaml: str, note: str = "") -> str:
     note_suffix = f" ({note})" if note else ""
     return (
         f"saved as v{saved['version']} (not active){note_suffix}. Read it back to the user, then call "
-        f"brief_accept(version={saved['version']}) once they approve."
+        f"brief_compile_prepare(version={saved['version']}) to compile it into the rules a search enforces "
+        f"-- brief_accept(version={saved['version']}) refuses an uncompiled draft."
     )
 
 
@@ -954,7 +952,8 @@ def brief_propose_edit_record(token: str, completion: str) -> str:
     lines.append(
         "This does not change the active brief by itself. To adopt it: merge this diff into the "
         f"current YAML yourself, then call brief_adopt_proposal(proposal_id={proposal['id']}, "
-        "merged_yaml=<the FULL merged YAML>), then brief_accept(version=<the new draft's version>)."
+        "merged_yaml=<the FULL merged YAML>), then brief_compile_prepare(version=<the new draft's version>), "
+        "then brief_accept(version=<the new draft's version>)."
     )
     return "\n".join(lines)
 
@@ -1017,7 +1016,8 @@ def brief_adopt_proposal(proposal_id: int, merged_yaml: str) -> str:
     creates a new, unaccepted draft version from `merged_yaml` in one atomic
     step (`BriefService.accept_proposal`) -- the prior version is never
     touched. Still does NOT make the new version active by itself: call
-    `brief_accept(version=<the version this returns>)` once the user has
+    `brief_compile_prepare(version=<the version this returns>)` (the new
+    draft has no compiled rules yet), then `brief_accept` once the user has
     read the new draft back and approved it. If you do not already have
     `proposal_id` in hand, call `brief_list_proposals` first.
     """
@@ -1034,26 +1034,161 @@ def brief_adopt_proposal(proposal_id: int, merged_yaml: str) -> str:
     brief = result["brief"]
     return (
         f"proposal [{proposal['id']}] marked {proposal['status']}; merged into new draft v{brief['version']} "
-        f"(not active yet). Read it back to the user, then call brief_accept(version={brief['version']})."
+        f"(not active yet). Read it back to the user, then call "
+        f"brief_compile_prepare(version={brief['version']}) -- the new draft has no compiled rules yet, so "
+        f"brief_accept(version={brief['version']}) would refuse it."
     )
 
 
 @mcp.tool()
-def brief_accept(version: int) -> str:
-    """Make a draft brief version the active one. A brief is immutable once accepted -- this cannot undo.
+def brief_compile_prepare(version: int) -> str:
+    """Render the brief-compile question for YOU to answer -- phase 1 of a TWO-CALL exchange.
 
-    Call this only after the user has read the draft (from `brief_get`,
-    `brief_author`, or `brief_adopt_proposal`'s response) and explicitly
-    approved it in the conversation -- never on the strength of your own
-    judgement alone. Once accepted, a version never changes again; a further
-    edit creates a new, higher version instead.
+    A saved draft is only prose until it is compiled: this is the step that
+    turns the brief's clauses into the hard filters, locations, keywords and
+    research questions `discover_search` actually enforces. Without it a brief
+    can be accepted and then filter nothing, which is why `brief_accept`
+    refuses an uncompiled version. Call this after `brief_author` (or
+    `brief_adopt_proposal`) and before `brief_accept`.
+
+    `version` names a DRAFT: an accepted version is immutable and cannot be
+    compiled after the fact -- author a new version instead. This call renders
+    the `brief.compile` prompt from that draft's YAML and stops; you answer it;
+    then `brief_compile_record(token=..., completion=..., version=...)` stores
+    the result on the draft. Nothing is written by this call.
     """
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
+
+    service = _brief_service()
+    row = service.get_brief_version(user_id, version)
+    if row is None:
+        return f"Not compiled: there is no brief v{version}. Use brief_author to save a draft first."
+    if row.get("accepted_at"):
+        return (
+            f"Not compiled: brief v{version} is already accepted, and an accepted version is "
+            "immutable -- its compiled rules cannot be changed. Author a new version with "
+            "brief_author(body_yaml=<the full YAML>) and compile that one."
+        )
+
     try:
-        accepted = _brief_service().accept_version(user_id, version)
+        prepared = service.prepare_compile_brief(row["body_yaml"])
+    except BriefError as exc:
+        return f"Not compiled: {exc}"
+
+    rendered = _render_prepared(prepared)
+    if estimate_tokens(rendered) > TOKEN_CAP:
+        return (
+            f"Refusing to return this: the compile prompt rendered to ~{estimate_tokens(rendered)} tokens, "
+            f"over the ~{TOKEN_CAP}-token cap, and truncating a prompt you are meant to answer would "
+            "drop clauses of the brief off the end. Nothing was written; shorten the brief and "
+            "save it again with brief_author."
+        )
+    return rendered + (
+        "\n\nAnswer the JSON shape above yourself, then call brief_compile_record(token=<prepare_token "
+        f"above>, completion=<your JSON answer>, version={version}) to record it."
+    )
+
+
+@mcp.tool()
+def brief_compile_record(token: str, completion: str, version: int) -> str:
+    """Store YOUR answer to `brief_compile_prepare` on the draft. Never activates it.
+
+    Phase 2 of the pair. Validates the completion against the `brief.compile`
+    schema (a missing key is refused, not defaulted -- an empty criteria set
+    would match everything) and persists the compiled rules onto brief
+    `version`, which must still be an unaccepted draft. The reply reads the
+    compiled hard filters back so the user can check them against what they
+    meant before approving; `brief_accept(version=...)` is the next step.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    try:
+        result = _brief_service().record_compiled_brief(token, completion, user_id=user_id, version=version)
+    except CompletionInvalid as exc:
+        return f"Not compiled: {exc}"
+    except BriefError as exc:
+        return f"Not compiled: {exc}"
+    except ValueError as exc:
+        # `set_brief_criteria` refusing an unknown or already-accepted version.
+        return f"Not compiled: {exc}"
+
+    compiled = result["compiled"]
+    hard_filters = [
+        str(entry.get("clause") or "").strip() for entry in compiled.hard_filters if isinstance(entry, dict)
+    ]
+    lines = [
+        f"compiled brief v{version} (still a draft, not active): {len(hard_filters)} hard filter(s), "
+        f"{len(compiled.research_questions)} research question(s).",
+        "",
+        "hard filters -- a role breaking any of these is dropped from discover_search, citing the clause:",
+    ]
+    lines.extend(f"  - {clause}" for clause in hard_filters)
+    if not hard_filters:
+        lines.append("  (none -- this brief will filter nothing; check that is what the user meant)")
+    lines.extend(
+        [
+            "",
+            "derived search criteria:",
+            f"  seniority: {compiled.seniority or 'any'}",
+            f"  role_families: {', '.join(compiled.role_families) or '(none)'}",
+            f"  remote_modes: {', '.join(compiled.remote_modes) or '(any)'}",
+            f"  include_locations: {', '.join(compiled.include_locations) or '(none)'}",
+            f"  exclude_locations: {', '.join(compiled.exclude_locations) or '(none)'}",
+            f"  must_have_keywords: {', '.join(compiled.must_have_keywords) or '(none)'}",
+            f"  avoid_keywords: {', '.join(compiled.avoid_keywords) or '(none)'}",
+            f"  title_negative: {', '.join(compiled.title_negative) or '(none)'}",
+            "",
+            "Read these rules back to the user. Once they approve, call "
+            f"brief_accept(version={version}); if they are wrong, fix the YAML with brief_author and "
+            "compile the new version instead.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def brief_accept(version: int) -> str:
+    """Make a COMPILED draft brief version the active one. A brief is immutable once accepted -- this cannot undo.
+
+    Refuses a version that was never compiled: an uncompiled brief has no
+    rules for `discover_search` to enforce, so activating it would look like
+    it worked and filter nothing. Call `brief_compile_prepare(version=...)`
+    and `brief_compile_record` first.
+
+    Call this only after the user has read the draft (from `brief_get`,
+    `brief_author`, or `brief_adopt_proposal`'s response) and the compiled
+    rules `brief_compile_record` printed, and explicitly approved them in the
+    conversation -- never on the strength of your own judgement alone. Once
+    accepted, a version never changes again; a further edit creates a new,
+    higher version instead.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    service = _brief_service()
+    # Checked on the version row BEFORE `accept_version` stamps it: once
+    # accepted a version is immutable, so an uncompiled one could never be
+    # fixed afterwards. This is the single gate every path to an active brief
+    # passes through.
+    row = service.get_brief_version(user_id, version)
+    if row is None:
+        return f"Not accepted: there is no brief v{version}."
+    if not row.get("derived_criteria"):
+        return (
+            f"Not accepted: brief v{version} has not been compiled, so it has no rules for a search to "
+            f"enforce and accepting it would filter nothing -- and an accepted version can never be "
+            f"compiled afterwards. Call brief_compile_prepare(version={version}) first, answer it, "
+            f"record it with brief_compile_record, then call brief_accept(version={version}) again."
+        )
+    try:
+        accepted = service.accept_version(user_id, version)
     except ValueError as exc:
         return f"Not accepted: {exc}"
     return f"brief v{accepted['version']} is now active (accepted {accepted.get('accepted_at')})."

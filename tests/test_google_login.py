@@ -144,11 +144,15 @@ def test_google_sign_in_tool_registered():
 
     names = {t.name for t in asyncio.run(m.mcp.list_tools())}
     assert "google_sign_in" in names
-    # 32 = 31 + brief_propose_edit_record, the phase-2 half added when
-    # brief_propose_edit became a prepare/record pair so the three-dismissal
-    # threshold is enforced on the agent path. Hardcoded on purpose: a silent
-    # change in the tool surface should fail loudly here.
-    assert len(names) == 32
+    # 34 = 32 + brief_compile_prepare + brief_compile_record. 32 was 31 +
+    # brief_propose_edit_record, the phase-2 half added when brief_propose_edit
+    # became a prepare/record pair so the three-dismissal threshold is enforced
+    # on the agent path. The two compile tools close a hole where a brief
+    # authored through MCP was never compiled, so brief_accept activated a
+    # brief with no rules and discover_search filtered nothing; brief_accept
+    # now refuses an uncompiled version. Hardcoded on purpose: a silent change
+    # in the tool surface should fail loudly here.
+    assert len(names) == 34
 
 
 def test_mcp_main_moves_stdout_logging_to_stderr(monkeypatch):

@@ -632,12 +632,20 @@ def test_fit_prepare_and_fit_record_complete_keyless_through_the_mcp_tools(keyle
         },
     )
 
-    keyless_llm = _keyless_llm_service()
+    # The server's own llm_service wiring, with the configured provider
+    # unbuildable: what a session sees when taut or its upstream key is missing.
+    def _unbuildable(*args, **kwargs):
+        raise LLMError("taut package not installed", provider="taut")
+
+    monkeypatch.setattr("resume_agent.services.llm_service._default_llm_service", None)
+    monkeypatch.setattr("resume_agent.services.llm_service.create_provider", _unbuildable)
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
     monkeypatch.setattr(
         mcp_discovery,
         "_service",
-        lambda: DiscoverRolesService(provider=FakeATSProvider([]), llm_service=keyless_llm),
+        lambda: DiscoverRolesService(
+            provider=FakeATSProvider([]), llm_service=mcp_discovery._prepare_only_llm()
+        ),
     )
 
     requested_tasks: List[str] = []

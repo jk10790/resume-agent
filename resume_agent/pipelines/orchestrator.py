@@ -75,7 +75,9 @@ class ResumeOrchestrator:
 
     def __init__(self, llm_service: Optional[Any] = None, google_services: Optional[Any] = None):
         self.services = PipelineServices(
-            llm_service=llm_service or get_llm_service(),
+            # `is None`, not `or`: the MCP server's PrepareOnlyLLMService is falsy,
+            # and must never be swapped for a live, billed service.
+            llm_service=get_llm_service() if llm_service is None else llm_service,
             google_services=google_services,
         )
 

@@ -20,12 +20,13 @@ it that calls `user_store.save_brief` is the explicit-edit path
 (`save_new_version` / `accept_proposal`); the dismissal path only ever reaches
 `user_store.create_brief_proposal`. See `tests/test_brief_service.py::test_dismissal_flow_never_reaches_save_brief`.
 
-Every model-calling method comes in two forms, because the point of the North
-Star rearchitecture (WP1a) is that judgment can happen in the user's own
-Claude session with no API key configured: a headless form that calls
-`LLMService.run_task` directly, and a session form that returns a
-`PreparedTask` via `LLMService.prepare_task` for the session's own model to
-answer, then records that answer with `resume_agent.llm.session_executor.accept_completion`.
+Every model-calling method is session-only, by design: the point of the North
+Star rearchitecture (WP1a) is that judgment happens in the user's own Claude
+session, never on a backend holding the user's paid API key. A `prepare_*`
+method returns a `PreparedTask` via `LLMService.prepare_task` for the session's
+own model to answer, and a `record_*` method validates that answer with
+`resume_agent.llm.session_executor.accept_completion` and persists it. There is
+deliberately no headless `run_task` twin of either.
 """
 
 from __future__ import annotations
@@ -45,10 +46,10 @@ from .discovery.role_families import ROLE_FAMILY_EXPANSIONS
 # is even considered. Matches the existing "suggestions only after repeated
 # structured signal" rule in docs/discovery_feature.md, and per
 # docs/northstar_implementation_plan.md WP3 this check happens in Python,
-# before any completion (headless or session) is spent.
+# before any completion is spent.
 PROPOSAL_DISMISSAL_THRESHOLD = 3
 
-# Every field brief.compile.md's response schema declares. compile_brief
+# Every field brief.compile.md's response schema declares. The compile path
 # treats all of these as required: a brief that "compiles" with several of
 # them silently missing would fall back to empty lists everywhere, and an
 # empty criteria set matches everything -- the worst failure mode for a
@@ -609,16 +610,6 @@ class BriefService:
 
     # -- Compilation ----------------------------------------------------
 
-    def compile_brief(self, body_yaml: str) -> CompiledBrief:
-        """Headless compile: calls `llm_service.run_task("brief.compile", ...)` directly."""
-        _parse_brief_yaml(body_yaml)
-        payload = self.llm_service.run_task(
-            "brief.compile",
-            brief_yaml=body_yaml,
-            role_families=_available_role_families(),
-        )
-        return _compiled_brief_from_payload(payload)
-
     def prepare_compile_brief(self, body_yaml: str) -> PreparedTask:
         """Session compile, phase 1: render the prompt for the session's own model."""
         _parse_brief_yaml(body_yaml)
@@ -645,34 +636,6 @@ class BriefService:
         return {"brief": updated, "compiled": compiled}
 
     # -- Proposals: the only paths that call user_store.create_brief_proposal --
-
-    def propose_brief_edit(
-        self,
-        user_id: int,
-        brief_id: int,
-        body_yaml: str,
-        dismissals: List[Dict[str, Any]],
-    ) -> Optional[Dict[str, Any]]:
-        """Headless dismissal-to-proposal: threshold-gated, never a direct write.
-
-        Returns None -- with no model call at all -- when no dismissal reason
-        has reached `PROPOSAL_DISMISSAL_THRESHOLD` citations. When the
-        threshold is met, calls `brief.propose_diff`; the model itself may
-        still decline (`has_proposal: false`, per that prompt's rule 2), in
-        which case this also returns None. Never calls `user_store.save_brief`
-        or any other brief-mutating function -- only
-        `user_store.create_brief_proposal`, on the qualifying dismissals.
-        """
-        match = _qualifying_reason(dismissals)
-        if match is None:
-            return None
-        _reason, matched = match
-        payload = self.llm_service.run_task(
-            "brief.propose_diff",
-            brief_yaml=body_yaml,
-            dismissals=_format_dismissals(matched),
-        )
-        return self._maybe_store_proposal(user_id, brief_id, payload)
 
     def prepare_propose_brief_edit(
         self, body_yaml: str, dismissals: List[Dict[str, Any]]
