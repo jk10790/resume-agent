@@ -300,6 +300,26 @@ _SENIORITY_TITLE_PATTERNS: List[Tuple[str, re.Pattern]] = [
 
 _REMOTE_ALIASES = {"remote", "fully_remote", "fully-remote", "distributed"}
 
+# Location fragments and posting location lines are written with different
+# separators for the same place: brief.compile.md rule 7 asks the compiler for
+# literal posting text ("ashburn"), but a prompt is an instruction to a model,
+# not a guarantee, and a slug ("ashburn-va") will reach this function sooner or
+# later. Collapsing `-`, `,`, `.` and whitespace runs to a single space on both
+# sides means a separator difference alone can no longer defeat a match:
+# "ashburn-va" matches "Ashburn, VA", and "dc-metro" matches "DC Metro".
+#
+# This is deliberately only separator normalisation, not geography. "dc-metro"
+# still does not match "Washington, DC", and "dc" still does not match
+# "Washington" -- resolving a metro name to the cities inside it needs a
+# gazetteer, and guessing at it here would invent acceptances the brief never
+# stated. That case is rule 8's job in the compiler, not this function's.
+_LOCATION_SEPARATORS = re.compile(r"[\s,.\-_/]+")
+
+
+def _normalise_location(value: Any) -> str:
+    """Lowercase `value` and reduce every separator run to a single space."""
+    return _LOCATION_SEPARATORS.sub(" ", str(value or "").lower()).strip()
+
 
 def _infer_title_seniority(title: str) -> Optional[str]:
     for band, pattern in _SENIORITY_TITLE_PATTERNS:
@@ -310,10 +330,14 @@ def _infer_title_seniority(title: str) -> Optional[str]:
 
 def _find_clause(compiled: CompiledBrief, keywords: Iterable[str], fallback: str) -> str:
     lowered_keywords = [str(kw).lower() for kw in keywords if str(kw).strip()]
-    for entry in compiled.hard_filters:
-        clause = str(entry.get("clause") or "").strip()
-        if clause and any(kw in clause.lower() for kw in lowered_keywords):
-            return clause
+    # Keywords are in priority order: the most specific one that any clause
+    # contains wins, so a generic word ("location", "domain") cannot let an
+    # earlier, unrelated clause shadow the one this check really enforces.
+    for kw in lowered_keywords:
+        for entry in compiled.hard_filters:
+            clause = str(entry.get("clause") or "").strip()
+            if clause and kw in clause.lower():
+                return clause
     return fallback
 
 
@@ -342,6 +366,18 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
     logic would be dead code, exercised by nothing. Running seniority first
     means a below-floor title is caught by the mechanism actually built to
     catch it, not by a coincidental absence of a literal fragment.
+
+    Remote mode stays *before* the location checks, deliberately. Reordering
+    them would not change a single verdict: both are and-ed, so an onsite role
+    outside the brief's allowed modes is rejected either way -- only the cited
+    clause would differ. For the location allowance to actually admit such a
+    role, the location clause would have to override the mode set and grant a
+    mode the brief's `remote_modes` excludes. That inverts the gate: a brief
+    that really does mean remote-only, while naming places for its hybrid
+    preference, would start surfacing onsite roles the candidate said no to --
+    a worse defect in the opposite direction. The mode set is a legitimate hard
+    gate; a `remote_modes` that contradicts the brief's own `onsite_ok` is a
+    compiler bug, and brief.compile.md rules 7 and 8 are where it is fixed.
     """
     title = str(role.get("job_title") or role.get("title") or "")
     title_lower = title.lower()
@@ -381,6 +417,10 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
             )
 
     remote_mode = str(role.get("remote_mode") or "").strip().lower()
+    # "unknown" is what the ATS pipeline emits when it could not tell: no
+    # evidence either way, so it must not be tested against the allowed set.
+    if remote_mode == "unknown":
+        remote_mode = ""
     if compiled.remote_modes and remote_mode:
         allowed = set(compiled.remote_modes)
         if remote_mode not in allowed:
@@ -390,18 +430,27 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
             return FilterVerdict(False, clause, f"remote mode '{remote_mode}' is not in {sorted(allowed)}")
 
     location = str(role.get("location") or "").strip().lower()
+    # Both sides are separator-normalised before comparing (see
+    # `_normalise_location`); the un-normalised `location` is kept for the
+    # human-readable reason text.
+    location_key = _normalise_location(location)
     is_remote = remote_mode in _REMOTE_ALIASES
-    if compiled.exclude_locations and location:
+    if compiled.exclude_locations and location_key:
+        # Exclusions are normalised too: a missed exclusion is the more
+        # dangerous direction -- it surfaces a role in a place the user ruled
+        # out, rather than merely hiding one.
         for excluded in compiled.exclude_locations:
-            if excluded.lower() in location:
+            excluded_key = _normalise_location(excluded)
+            if excluded_key and excluded_key in location_key:
                 clause = _find_clause(
-                    compiled, ["location", "exclude", excluded.lower()], f"location excludes '{excluded}'"
+                    compiled, ["exclude", excluded.lower(), "location"], f"location excludes '{excluded}'"
                 )
                 return FilterVerdict(False, clause, f"location '{location}' matches excluded location '{excluded}'")
-    if compiled.include_locations and location and not is_remote:
-        if not any(included.lower() in location for included in compiled.include_locations):
+    included_keys = [k for k in (_normalise_location(i) for i in compiled.include_locations) if k]
+    if included_keys and location_key and not is_remote:
+        if not any(included_key in location_key for included_key in included_keys):
             clause = _find_clause(
-                compiled, ["location", "onsite", "include"], f"location must be one of {compiled.include_locations}"
+                compiled, ["include", "onsite", "location"], f"location must be one of {compiled.include_locations}"
             )
             return FilterVerdict(
                 False, clause, f"location '{location}' matches none of {compiled.include_locations}"
@@ -415,7 +464,7 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
     if compiled.must_have_keywords:
         if not any(keyword.lower() in haystack for keyword in compiled.must_have_keywords):
             clause = _find_clause(
-                compiled, ["must", "domain", "core"], f"must include one of {compiled.must_have_keywords}"
+                compiled, ["must", "core", "domain"], f"must include one of {compiled.must_have_keywords}"
             )
             return FilterVerdict(
                 False, clause, f"posting matches none of the required keywords {compiled.must_have_keywords}"

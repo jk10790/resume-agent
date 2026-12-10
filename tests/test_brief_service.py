@@ -106,8 +106,12 @@ COMPILE_PAYLOAD: Dict[str, Any] = {
     "seniority": "staff",
     "title_positive": ["staff", "principal", "lead"],
     "title_negative": ["manager", "director", "head of"],
-    "remote_modes": ["remote"],
-    "include_locations": ["ashburn-va", "dc-metro"],
+    # Rules 7 and 8: the brief's `onsite_ok` means the mode set must permit
+    # onsite/hybrid, with include_locations doing the geographic narrowing, and
+    # the fragments must be literal posting text ("ashburn"), not slugs
+    # ("ashburn-va", "dc-metro"), which no posting location line contains.
+    "remote_modes": ["remote", "hybrid", "onsite"],
+    "include_locations": ["ashburn", "washington", "arlington", "reston"],
     "exclude_locations": [],
     "must_have_keywords": ["kafka", "distributed systems", "event-driven"],
     "avoid_keywords": [],
@@ -711,3 +715,404 @@ def test_a_sweep_without_a_brief_is_unfiltered(monkeypatch):
 
     assert [r["job_title"] for r in result["roles"]] == ["Engineering Manager"]
     assert result["warnings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Sweep-level coverage of every hard-filter clause, against roles shaped like
+# a real structured ATS posting (`_structured_from_ats_stub`): job_title,
+# company, location, remote_mode, raw_text. A filter reading a differently
+# named key than the producer emits would silently never fire; these catch it.
+# ---------------------------------------------------------------------------
+
+REMOTE_CLAUSE_TEXT = "remote.mode: remote only"
+EXCLUDE_LOC_CLAUSE_TEXT = "location.exclude: Texas is off the table"
+INCLUDE_LOC_CLAUSE_TEXT = "location.include: onsite only in the DC metro"
+AVOID_CLAUSE_TEXT = "domain.avoid: no crypto shops"
+MUST_CLAUSE_TEXT = "domain.core: Kafka work must be central"
+
+
+def _sweep_payload(**overrides):
+    """A compiled-brief payload where each clause has a distinct, greppable text
+    and every unrelated check is neutralised, so only the clause under test can
+    reject a role."""
+    payload = dict(COMPILE_PAYLOAD)
+    payload.update(
+        seniority="any",
+        title_positive=[],
+        title_negative=[],
+        remote_modes=[],
+        include_locations=[],
+        exclude_locations=[],
+        must_have_keywords=[],
+        avoid_keywords=[],
+        hard_filters=[
+            {"clause": REMOTE_CLAUSE_TEXT, "test": "t"},
+            {"clause": EXCLUDE_LOC_CLAUSE_TEXT, "test": "t"},
+            {"clause": INCLUDE_LOC_CLAUSE_TEXT, "test": "t"},
+            {"clause": AVOID_CLAUSE_TEXT, "test": "t"},
+            {"clause": MUST_CLAUSE_TEXT, "test": "t"},
+        ],
+    )
+    payload.update(overrides)
+    return payload
+
+
+def _posting(title="Staff Software Engineer", **overrides):
+    role = {
+        "job_title": title,
+        "company": "Acme",
+        "location": "Remote - US",
+        "remote_mode": "remote",
+        "raw_text": "We build kafka pipelines and distributed systems.",
+    }
+    role.update(overrides)
+    return role
+
+
+def _run_sweep(monkeypatch, payload, roles):
+    from unittest.mock import Mock
+
+    from resume_agent.services import brief_service as bs
+    from resume_agent.services.discover_roles_service import (
+        DiscoverRolesService,
+        DiscoverSearchCriteria,
+    )
+
+    compiled = bs._compiled_brief_from_payload(payload)
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    service.cache = Mock(peek=Mock(return_value=None), sweep_expired=Mock(), put=Mock())
+    service.provider = Mock(name_="test")
+    service.ensure_available = lambda: None
+    service._expiry = lambda _h: None
+    service._query_cache_key = lambda *a: "k"
+    service._rank_role = lambda role, n: (1.0, [], [])
+    service._enrich_roles = lambda ranked: ranked
+    service._search_ats_structured = lambda n: [dict(r) for r in roles]
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.save_or_merge_discovered_role_for_user",
+        lambda _uid, role: {**role, "id": 1},
+    )
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.record_role_sighting", lambda *a, **k: None
+    )
+    result = service.search_roles(
+        1, DiscoverSearchCriteria(search_intent="staff backend", page_size=20), compiled_brief=compiled
+    )
+    reasons = {
+        entry["role"]["job_title"]: entry["reason"] for entry in bs.filter_roles(compiled, roles)["rejected"]
+    }
+    return result, reasons
+
+
+def _assert_dropped_by(result, reasons, title, clause, reason_fragment):
+    assert title not in [r["job_title"] for r in result["roles"]]
+    drop_warnings = [w for w in result["warnings"] if "Dropped" in w]
+    assert len(drop_warnings) == 1
+    assert f"1 for {clause}" in drop_warnings[0]
+    # Only the clause under test is cited -- not any of the other four.
+    for other in (
+        REMOTE_CLAUSE_TEXT,
+        EXCLUDE_LOC_CLAUSE_TEXT,
+        INCLUDE_LOC_CLAUSE_TEXT,
+        AVOID_CLAUSE_TEXT,
+        MUST_CLAUSE_TEXT,
+    ):
+        if other != clause:
+            assert other not in drop_warnings[0]
+    assert reason_fragment in reasons[title]
+
+
+def test_sweep_control_role_satisfying_every_clause_survives_untouched(monkeypatch):
+    payload = _sweep_payload(
+        seniority="staff",
+        title_positive=["staff"],
+        title_negative=["manager"],
+        remote_modes=["remote"],
+        include_locations=["dc-metro"],
+        exclude_locations=["texas"],
+        must_have_keywords=["kafka"],
+        avoid_keywords=["crypto"],
+    )
+    role = _posting()
+    result, reasons = _run_sweep(monkeypatch, payload, [role])
+
+    assert reasons == {}
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Software Engineer"]
+    assert not any("Dropped" in w for w in result["warnings"])
+    assert result["roles"][0]["raw_text"] == role["raw_text"]
+
+
+def test_sweep_remote_mode_clause_drops_an_onsite_role(monkeypatch):
+    payload = _sweep_payload(remote_modes=["remote"])
+    onsite = _posting("Staff Platform Engineer", location="Austin, TX", remote_mode="onsite")
+    ok = _posting()
+    result, reasons = _run_sweep(monkeypatch, payload, [onsite, ok])
+
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Software Engineer"]
+    _assert_dropped_by(
+        result, reasons, "Staff Platform Engineer", REMOTE_CLAUSE_TEXT, "remote mode 'onsite' is not in"
+    )
+
+
+def test_sweep_exclude_location_clause_drops_a_matching_role(monkeypatch):
+    payload = _sweep_payload(exclude_locations=["Texas"])
+    texan = _posting("Staff Platform Engineer", location="Austin, Texas", remote_mode="onsite")
+    result, reasons = _run_sweep(monkeypatch, payload, [texan, _posting()])
+
+    assert [r["job_title"] for r in result["roles"]] == ["staff software engineer".title()]
+    _assert_dropped_by(
+        result, reasons, "Staff Platform Engineer", EXCLUDE_LOC_CLAUSE_TEXT, "matches excluded location 'Texas'"
+    )
+
+
+def test_sweep_include_location_clause_drops_a_nonmatching_onsite_role(monkeypatch):
+    payload = _sweep_payload(include_locations=["ashburn"])
+    elsewhere = _posting("Staff Platform Engineer", location="Denver, CO", remote_mode="onsite")
+    near = _posting("Staff Backend Engineer", location="Ashburn, VA", remote_mode="onsite")
+    result, reasons = _run_sweep(monkeypatch, payload, [elsewhere, near])
+
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Backend Engineer"]
+    _assert_dropped_by(
+        result, reasons, "Staff Platform Engineer", INCLUDE_LOC_CLAUSE_TEXT, "matches none of ['ashburn']"
+    )
+
+
+def test_sweep_include_locations_exempts_remote_roles(monkeypatch):
+    # evaluate_hard_filters skips the include-location test for remote roles on
+    # purpose: a remote role has no place to be near.
+    payload = _sweep_payload(include_locations=["ashburn"])
+    remote = _posting(location="Denver, CO", remote_mode="remote")
+    result, reasons = _run_sweep(monkeypatch, payload, [remote])
+
+    assert reasons == {}
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Software Engineer"]
+    assert not any("Dropped" in w for w in result["warnings"])
+
+
+def test_sweep_avoid_keyword_in_the_body_drops_a_role(monkeypatch):
+    payload = _sweep_payload(avoid_keywords=["crypto"])
+    bad = _posting("Staff Platform Engineer", raw_text="kafka at a Crypto exchange")
+    result, reasons = _run_sweep(monkeypatch, payload, [bad, _posting()])
+
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Software Engineer"]
+    _assert_dropped_by(
+        result, reasons, "Staff Platform Engineer", AVOID_CLAUSE_TEXT, "avoided keyword 'crypto'"
+    )
+
+
+def test_sweep_must_have_keywords_drops_a_role_with_no_hit(monkeypatch):
+    payload = _sweep_payload(must_have_keywords=["kafka", "event-driven"])
+    miss = _posting("Staff Platform Engineer", raw_text="We build mobile apps.")
+    title_hit = _posting("Staff Kafka Engineer", raw_text="We build mobile apps.")
+    result, reasons = _run_sweep(monkeypatch, payload, [miss, title_hit, _posting()])
+
+    titles = [r["job_title"] for r in result["roles"]]
+    assert "Staff Platform Engineer" not in titles
+    # A hit in the title alone, or in the body alone, is enough.
+    assert "Staff Kafka Engineer" in titles and "Staff Software Engineer" in titles
+    _assert_dropped_by(
+        result, reasons, "Staff Platform Engineer", MUST_CLAUSE_TEXT, "none of the required keywords"
+    )
+
+
+def test_sweep_role_with_unknown_remote_mode_is_not_rejected_by_the_remote_clause(monkeypatch):
+    # `_structured_from_ats_stub` defaults remote_mode to the string "unknown"
+    # when the provider could not tell. That is "no evidence either way" and
+    # must not be treated as a mode outside the brief's allowed set.
+    payload = _sweep_payload(remote_modes=["remote"])
+    unknown = _posting(location="", remote_mode="unknown")
+    result, reasons = _run_sweep(monkeypatch, payload, [unknown])
+
+    assert reasons == {}
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Software Engineer"]
+
+
+# ---------------------------------------------------------------------------
+# Location filtering: onsite allowances must actually admit onsite roles.
+#
+# Two independent defects used to kill the user's own `onsite_ok` list. (1) The
+# compiler turned `remote_first: hard` into `remote_modes: ["remote"]` alone,
+# and the mode gate runs before locations, so every onsite/hybrid role died
+# before include_locations was ever consulted. (2) The compiler emitted slugs
+# ("ashburn-va", "dc-metro") that no posting location line contains, so even
+# past the mode gate the clause admitted nothing. brief.compile.md rules 7 and
+# 8 fix the compiler; `_normalise_location` makes the separator half of (2)
+# survivable in the evaluator regardless of what the model emits.
+# ---------------------------------------------------------------------------
+
+# The brief's own location allowance, compiled per rules 7 and 8.
+ONSITE_ALLOWED_MODES = ["remote", "hybrid", "onsite"]
+ONSITE_ALLOWED_PLACES = ["ashburn", "washington", "arlington"]
+
+
+def test_sweep_an_onsite_role_in_an_allowed_place_survives_a_live_mode_gate(monkeypatch):
+    """The headline case: the mode gate is live (it permits onsite) and the
+    location clause narrows. Ashburn survives; Denver is dropped, and by the
+    *include-location* clause -- not the remote clause, which now permits the
+    mode and must therefore cite nothing."""
+    payload = _sweep_payload(
+        remote_modes=ONSITE_ALLOWED_MODES, include_locations=ONSITE_ALLOWED_PLACES
+    )
+    near = _posting("Staff Backend Engineer", location="Ashburn, VA", remote_mode="onsite")
+    elsewhere = _posting("Staff Platform Engineer", location="Denver, CO", remote_mode="onsite")
+    result, reasons = _run_sweep(monkeypatch, payload, [near, elsewhere])
+
+    assert [r["job_title"] for r in result["roles"]] == ["Staff Backend Engineer"]
+    _assert_dropped_by(
+        result,
+        reasons,
+        "Staff Platform Engineer",
+        INCLUDE_LOC_CLAUSE_TEXT,
+        f"matches none of {ONSITE_ALLOWED_PLACES}",
+    )
+    # The role that survived was not merely absent from the drop list: nothing
+    # rejected it at all.
+    assert "Staff Backend Engineer" not in reasons
+
+
+def test_an_include_location_slug_still_matches_a_real_posting_location():
+    """`_normalise_location`: "ashburn-va" must admit "Ashburn, VA".
+
+    The prompt asks for literal fragments, but a prompt is not a guarantee --
+    a slug will reach `evaluate_hard_filters` eventually, and a separator
+    difference alone must not be what drops the role.
+    """
+    from resume_agent.services import brief_service as bs
+
+    compiled = bs._compiled_brief_from_payload(
+        _sweep_payload(remote_modes=ONSITE_ALLOWED_MODES, include_locations=["ashburn-va"])
+    )
+    verdict = evaluate_hard_filters(
+        compiled, _posting("Staff Backend Engineer", location="Ashburn, VA", remote_mode="onsite")
+    )
+
+    assert verdict.accepted is True, verdict.reason
+    assert verdict.clause is None
+
+
+def test_an_exclude_location_slug_still_drops_a_real_posting_location():
+    """The same normalisation on the exclusion side, where a miss is worse:
+    "austin-tx" must still drop "Austin, TX" rather than surface a role in a
+    place the user ruled out."""
+    from resume_agent.services import brief_service as bs
+
+    compiled = bs._compiled_brief_from_payload(
+        _sweep_payload(remote_modes=ONSITE_ALLOWED_MODES, exclude_locations=["austin-tx"])
+    )
+    verdict = evaluate_hard_filters(
+        compiled, _posting("Staff Backend Engineer", location="Austin, TX", remote_mode="onsite")
+    )
+
+    assert verdict.accepted is False
+    assert verdict.clause == EXCLUDE_LOC_CLAUSE_TEXT
+    assert "matches excluded location 'austin-tx'" in verdict.reason
+
+
+def test_normalisation_does_not_invent_geography():
+    """Deliberate non-goal: separators are unified, places are not resolved.
+
+    "dc-metro" normalises to "dc metro", which "Washington, DC" does not
+    contain, and it must stay that way -- mapping a metro name onto the cities
+    inside it needs a gazetteer, and guessing would admit roles the brief never
+    named. That gap is rule 8's job in the compiler, which is why the compiled
+    fragments are city names.
+    """
+    from resume_agent.services import brief_service as bs
+
+    compiled = bs._compiled_brief_from_payload(
+        _sweep_payload(remote_modes=ONSITE_ALLOWED_MODES, include_locations=["dc-metro"])
+    )
+    verdict = evaluate_hard_filters(
+        compiled, _posting("Staff Backend Engineer", location="Washington, DC", remote_mode="onsite")
+    )
+
+    assert verdict.accepted is False
+    assert verdict.clause == INCLUDE_LOC_CLAUSE_TEXT
+    assert "matches none of ['dc-metro']" in verdict.reason
+
+
+def test_the_remote_mode_gate_still_rejects_an_onsite_role_in_an_allowed_place():
+    """Why the mode check stays *before* the location check.
+
+    A brief that genuinely means remote-only, while naming places for its
+    hybrid preference, must keep rejecting onsite roles -- even ones inside
+    include_locations. Letting the location clause admit a mode the brief
+    excluded would be the same defect in the more harmful direction.
+    """
+    from resume_agent.services import brief_service as bs
+
+    compiled = bs._compiled_brief_from_payload(
+        _sweep_payload(remote_modes=["remote"], include_locations=ONSITE_ALLOWED_PLACES)
+    )
+    verdict = evaluate_hard_filters(
+        compiled, _posting("Staff Backend Engineer", location="Ashburn, VA", remote_mode="onsite")
+    )
+
+    assert verdict.accepted is False
+    assert verdict.clause == REMOTE_CLAUSE_TEXT
+    assert "remote mode 'onsite' is not in ['remote']" in verdict.reason
+
+
+# The user's own brief: `remote_first: hard` plus `onsite_ok: [ashburn-va,
+# dc-metro]`. Both of these were dropped before the fix.
+ONSITE_ASHBURN_STAFF_ROLE = {
+    "job_title": "Staff Software Engineer, Platform",
+    "company": "Dulles Data",
+    "location": "Ashburn, VA",
+    "remote_mode": "onsite",
+    "raw_text": "Own the Kafka event-driven distributed systems platform in Java on AWS, onsite in Ashburn.",
+}
+
+HYBRID_DC_STAFF_ROLE = {
+    "job_title": "Staff Platform Engineer, Streaming",
+    "company": "Potomac Systems",
+    "location": "Washington, DC",
+    "remote_mode": "hybrid",
+    "raw_text": "Build event-driven distributed systems on Kafka and Java. Hybrid, three days in our DC office.",
+}
+
+
+def test_the_users_own_brief_shape_admits_an_onsite_role_in_its_onsite_ok_list():
+    """Regression for the reported defect, end to end from BRIEF_YAML.
+
+    `location.remote_first: hard` with `onsite_ok: [ashburn-va, dc-metro]` used
+    to compile to `remote_modes: ["remote"]` and slug locations, so an onsite
+    Ashburn role and a hybrid DC role -- roles the user explicitly said yes to
+    -- were both rejected with "remote mode 'onsite' is not in ['remote']".
+    This is the exact case that was broken, so it is the one that must not
+    silently regress.
+    """
+    llm = FakeLLMService()
+    llm.run_task.return_value = COMPILE_PAYLOAD
+    compiled = BriefService(llm).compile_brief(BRIEF_YAML)
+
+    # The compiled criteria themselves must honour the allowance (rule 8), or
+    # no amount of evaluator robustness helps.
+    assert "onsite" in compiled.remote_modes and "hybrid" in compiled.remote_modes
+    assert not any("-" in fragment for fragment in compiled.include_locations), (
+        "rule 7: include_locations must be literal posting text, not slugs"
+    )
+
+    ashburn = evaluate_hard_filters(compiled, ONSITE_ASHBURN_STAFF_ROLE)
+    dc = evaluate_hard_filters(compiled, HYBRID_DC_STAFF_ROLE)
+
+    assert ashburn.accepted is True, f"{ashburn.clause}: {ashburn.reason}"
+    assert ashburn.clause is None and ashburn.reason is None
+    assert dc.accepted is True, f"{dc.clause}: {dc.reason}"
+
+    # Still a hard filter, not a free-for-all: the same brief drops an onsite
+    # role outside the allowance, and by the location clause.
+    denver = evaluate_hard_filters(
+        compiled, {**ONSITE_ASHBURN_STAFF_ROLE, "location": "Denver, CO"}
+    )
+    assert denver.accepted is False
+    assert denver.clause == LOCATION_CLAUSE
+    assert "matches none of" in denver.reason
+
+    batch = filter_roles(compiled, [ONSITE_ASHBURN_STAFF_ROLE, HYBRID_DC_STAFF_ROLE, STAFF_ROLE])
+    assert [r["job_title"] for r in batch["accepted"]] == [
+        ONSITE_ASHBURN_STAFF_ROLE["job_title"],
+        HYBRID_DC_STAFF_ROLE["job_title"],
+        STAFF_ROLE["job_title"],
+    ]
+    assert batch["rejected"] == []

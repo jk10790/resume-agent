@@ -23,6 +23,21 @@ RULES:
    must name what page would answer it.
 6. If the brief contains a stated tension between two criteria, put both in
    hard_filters and record the tension. Do not resolve it by weakening one.
+7. Location filters follow rule 3: they must be literal fragments a posting's
+   location line would actually contain, lowercase, never slugs or internal
+   identifiers. A posting says "Ashburn, VA" or "Washington, DC", so
+   "onsite_ok: [ashburn-va, dc-metro]" becomes include_locations
+   ["ashburn", "washington", "arlington", "reston"] — not ["ashburn-va",
+   "dc-metro"], which no posting text contains. The same holds for
+   exclude_locations.
+8. When a brief permits onsite or hybrid work in particular places,
+   remote_modes must include those modes and include_locations must do the
+   geographic narrowing. remote_modes is a hard gate checked before locations,
+   so a remote_modes of ["remote"] alone silently removes every onsite role
+   the location allowance was written to admit. "remote_first: hard" with
+   "onsite_ok: [ashburn-va, dc-metro]" therefore becomes remote_modes
+   ["remote", "hybrid", "onsite"] narrowed by those include_locations — never
+   remote_modes ["remote"] on its own.
 
 Respond with valid JSON only:
 {{
