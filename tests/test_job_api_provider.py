@@ -17,7 +17,7 @@ from resume_agent.services.discovery.job_api_provider import (
     normalize_indeed_job,
     parse_indeed_markdown,
 )
-from resume_agent.services.discovery.source_catalog import TrackedCompany, load_source_catalog
+from resume_agent.services.discovery.source_catalog import BodyGuardrails, TrackedCompany, load_source_catalog
 
 _STUB_KEYS = {
     "title",
@@ -287,6 +287,90 @@ def test_dice_truncated_summary_is_measured_against_the_real_threshold():
     assert len(body) < settings.discover_min_extracted_text_chars
     real_length_summary = normalize_dice_job({**DICE_LIVE_JOB, "summary": "x" * 500})
     assert len(real_length_summary["description_text"]) >= settings.discover_min_extracted_text_chars
+
+
+def test_hydrate_stub_body_replaces_the_dice_preview_with_the_fetched_body(monkeypatch):
+    """P4's mechanism at the unit level: the stub that reaches the guardrails
+    must carry the fetched posting body, not Dice's ~500-char preview -- a
+    clearance stated below that truncation is otherwise unmatchable."""
+    page = (
+        "<html><head><title>Staff Engineer, Admin at Teknohire, Inc.</title>"
+        '<meta property="og:site_name" content="Teknohire, Inc."></head>'
+        "<body><main><h1>Staff Engineer, Admin</h1><p>"
+        + "Own the admin platform end to end. " * 20
+        + CLEARANCE_TEXT
+        + "</p></main></body></html>"
+    )
+    fetched: list[str] = []
+
+    def _fetch(url, timeout=20):
+        fetched.append(url)
+        return page
+
+    monkeypatch.setattr(job_api_provider, "fetch_posting_html", _fetch)
+
+    preview_stub = normalize_dice_job(DICE_LIVE_JOB)
+    hydrated, note = job_api_provider.hydrate_stub_body(preview_stub)
+
+    assert fetched == [DICE_LIVE_JOB["detailsPageUrl"]]
+    assert note is None, "a successful hydration has nothing to apologise for"
+    assert "security clearance" in hydrated["description_text"].lower()
+    assert hydrated["description_text"] != preview_stub["description_text"]
+    # Everything else is the provider's structured data, left alone.
+    assert {key: value for key, value in hydrated.items() if key != "description_text"} == {
+        key: value for key, value in preview_stub.items() if key != "description_text"
+    }
+    # And the clearance guardrail that could match nothing in the preview now
+    # has the text it needs. (The live fixture's preview trips a DIFFERENT
+    # real guardrail -- "Unable to sponsor" -- so this uses the clearance
+    # pattern alone, the one the truncation was hiding.)
+    clearance_only = BodyGuardrails.from_patterns([r"security clearance"], [])
+    assert blocking_body_matches(preview_stub, clearance_only) == []
+    assert blocking_body_matches(hydrated, clearance_only)
+
+
+def test_hydrate_stub_body_keeps_the_preview_and_says_why_when_the_fetch_fails(monkeypatch):
+    def _raise(url, timeout=20):
+        raise PostingFetchBlocked("robots.txt disallows fetching")
+
+    monkeypatch.setattr(job_api_provider, "fetch_posting_html", _raise)
+
+    preview_stub = normalize_dice_job(DICE_LIVE_JOB)
+    hydrated, note = job_api_provider.hydrate_stub_body(preview_stub)
+
+    assert hydrated == preview_stub
+    assert note and "fetch refused" in note
+    assert "robots.txt" in note
+
+
+def test_hydrate_stub_body_keeps_the_preview_when_the_page_parses_to_less_text(monkeypatch):
+    """A page that yields less text than the preview is a failed extraction,
+    not a shorter posting -- taking it would hand the guardrails LESS to read
+    than they already had."""
+    monkeypatch.setattr(
+        job_api_provider,
+        "fetch_posting_html",
+        lambda url, timeout=20: "<html><body><main><h1>Staff Engineer</h1><p>Apply now.</p></main></body></html>",
+    )
+
+    preview_stub = normalize_dice_job({**DICE_LIVE_JOB, "summary": "x " * 300})
+    hydrated, note = job_api_provider.hydrate_stub_body(preview_stub)
+
+    assert hydrated == preview_stub
+    assert note and "no more than the provider's" in note
+
+
+def test_hydrate_stub_body_refuses_an_out_of_scope_url_without_fetching(monkeypatch):
+    def _must_not_fetch(url, timeout=20):
+        raise AssertionError("an out-of-scope host must not be fetched at all")
+
+    monkeypatch.setattr(job_api_provider, "fetch_posting_html", _must_not_fetch)
+
+    stub = normalize_indeed_job(parse_indeed_markdown(INDEED_LIVE_RESPONSE)[0])
+    hydrated, note = job_api_provider.hydrate_stub_body(stub)
+
+    assert hydrated == stub
+    assert note and "out of scope" in note
 
 
 def test_fetch_posting_html_refuses_out_of_scope_domains():

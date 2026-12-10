@@ -64,6 +64,7 @@ import json
 import os
 import re
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -88,6 +89,7 @@ from ..services.discovery.freshness import compute_freshness_for_roles
 from ..services.discovery.job_api_provider import PostingFetchBlocked, fetch_posting_html
 from ..services.discovery.job_api_provider import ingest_posting as fetch_and_normalize_posting
 from ..services.discovery.job_api_provider import (
+    hydrate_stub_body,
     is_out_of_scope_url,
     normalize_dice_job,
     normalize_indeed_job,
@@ -96,15 +98,16 @@ from ..services.discovery.job_api_provider import (
 from ..services.discovery.posting_extractor import normalize_url, relative_posted_label
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
-from ..services.llm_service import get_llm_service
+from ..services.llm_service import extract_json_response, get_llm_service
 from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
 from . import google_login
 from ..storage.user_store import (
-    create_brief_proposal,
     get_company,
     get_db_connection,
     list_companies,
     list_company_evidence,
+    list_discovered_role_feedback_for_user,
+    list_discovered_roles_for_user,
     mark_discovered_role_opened_in_tailor_for_user,
     record_company_evidence,
     record_role_sighting,
@@ -175,16 +178,101 @@ def _google_services(user_id: int):
         raise ResumeUnavailable(f"Google sign-in needed to read your resume. {exc}", code="no_google_session") from exc
 
 
+class BackendModelCallRefused(RuntimeError):
+    """A tool tried to make a completion call on this backend's own key.
+
+    Never caught and turned into a tool response: reaching this is a bug in
+    this module, not a condition a session can do anything about.
+    """
+
+
+class PrepareOnlyLLMService:
+    """An `LLMService` with every path that would spend the user's API key removed.
+
+    This server's first design rule is that the backend calls no hosted model
+    -- judgement happens in the session, through the
+    `*_prepare`/`*_record` protocol (see this module's docstring and
+    `llm/session_executor.py`). But the services this module constructs
+    (`DiscoverRolesService`, `BriefService`) each hold ONE `llm_service` that
+    both the session paths (`prepare_task`, network-free by construction) and
+    the headless paths (`run_task`, a real billed completion) read off. Handing
+    them a live service to satisfy the first silently enabled the second:
+    `DiscoverRolesService._enrich_roles` would call `run_task("discover.enrich")`
+    up to `discover_enrichment_batch_size * discover_max_enrichment_calls`
+    times per uncached sweep, against whatever `LLM_PROVIDER` is configured.
+
+    So this exposes `prepare_task` and refuses the three completion entry
+    points. Two mechanisms, deliberately both:
+
+    1. `run_task` / `invoke_structured` / `invoke_with_retry` raise
+       `BackendModelCallRefused`, naming the task, so a new code path that
+       reaches for one fails loudly instead of quietly billing.
+    2. `__bool__` is False, because `_enrich_roles` decides between the model
+       and its free deterministic fallback with `if not self.llm_service`.
+       Raising alone would NOT be enough there: that guard would pass for any
+       truthy object, enrichment would call `run_task`, and its own
+       `except Exception` would catch the refusal and fall back -- but only
+       after writing the fallback payload into the `discover_llm_enrichment`
+       cache under the model-prompt cache key, where a later headless run
+       would read it back as a model answer. Being falsy takes the fallback
+       branch before any of that happens, which is the real requirement:
+       zero `run_task` calls and zero cache writes.
+
+    Every other attribute is delegated to the wrapped service unchanged, so
+    `provider_name`/`model_name` (read by `_enrichment_cache_key`) and
+    `usage_snapshot` (read by the pipeline engine) behave exactly as before.
+    """
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def __bool__(self) -> bool:
+        return False
+
+    def prepare_task(self, task_id: str, **variables: Any):
+        return self._inner.prepare_task(task_id, **variables)
+
+    def _refuse(self, call: str):
+        raise BackendModelCallRefused(
+            f"{call} was called on the northstar-jobs backend, which never calls a hosted model. "
+            "Use the matching *_prepare / *_record tool pair so the session answers it instead."
+        )
+
+    def run_task(self, task_id: str, **variables: Any):
+        self._refuse(f"run_task({task_id!r})")
+
+    def invoke_structured(self, *args: Any, **kwargs: Any):
+        self._refuse("invoke_structured")
+
+    def invoke_with_retry(self, *args: Any, **kwargs: Any):
+        self._refuse("invoke_with_retry")
+
+    def __getattr__(self, name: str):
+        # Only reached for attributes this class does not define. Private
+        # names are never delegated, so a missing `_inner` cannot recurse.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+def _prepare_only_llm() -> PrepareOnlyLLMService:
+    """The only llm_service any tool in this module is allowed to hold."""
+    return PrepareOnlyLLMService(get_llm_service())
+
+
 def _service() -> DiscoverRolesService:
-    # llm_service is wired in (not left None) so prepare_role_fit/prepare_triage
-    # have something to call .prepare_task on -- prepare_task never touches the
-    # network or a provider (see session_executor.py), so this costs nothing
-    # even for tools that never end up calling it.
-    return DiscoverRolesService(llm_service=get_llm_service())
+    # Prepare-only, not the live service: prepare_role_fit/prepare_triage need
+    # something to call .prepare_task on, and nothing here may call a model.
+    # See PrepareOnlyLLMService for why it is also falsy.
+    return DiscoverRolesService(llm_service=_prepare_only_llm())
 
 
 def _brief_service() -> BriefService:
-    return BriefService(get_llm_service())
+    # Prepare-only for the same reason: `BriefService.compile_brief` and
+    # `propose_brief_edit` are its headless (`run_task`) paths, and the tools
+    # here use the session pairs -- `prepare_compile_brief` /
+    # `prepare_propose_brief_edit` and their `record_*` halves -- instead.
+    return BriefService(_prepare_only_llm())
 
 
 # Kept for tests/test_mcp_discovery.py, which imports these two names directly.
@@ -526,9 +614,10 @@ def discover_dismiss(role_id: int, reasons: Optional[list[str]] = None, comment:
 
     Prefer citing a reason that matches something the North Star Brief could
     actually express (level, domain, location, sponsorship, interview
-    format) over a generic one; three or more dismissals citing the same
-    reason are what `brief_propose_edit` and the automatic dismissal-pattern
-    path draw on to suggest a brief change later.
+    format) over a generic one; the reasons recorded here are the ONLY
+    evidence `brief_propose_edit` can draw on, and it refuses to propose
+    anything until three or more of them cite the same reason -- a vague
+    reason is a dismissal that can never become a brief change.
     """
     try:
         user_id = resolve_user_id()
@@ -619,11 +708,11 @@ def brief_author(body_yaml: str, note: str = "") -> str:
 
     Use this for the very first brief (there is nothing yet to propose an
     edit against -- `brief_propose_edit` refuses without one) and for any
-    wholesale rewrite the user dictated or fully approved themselves, where
-    routing through `brief_propose_edit` + `brief_adopt_proposal` would only
-    be ceremony around YAML nobody needs to review a second time.
-    `body_yaml` must be the WHOLE brief, not a diff -- see `brief_propose_edit`
-    for the diff-against-an-existing-brief path.
+    wholesale rewrite the user dictated or fully approved themselves. It is
+    also the ONLY way to record a change the user asked for directly:
+    `brief_propose_edit` takes no diff from you and will not propose one
+    without three dismissals citing the same reason, so a user's explicit
+    "drop X" belongs here, as the whole YAML, not there.
 
     Never makes the version active by itself -- read the saved YAML back to
     the user, then call `brief_accept(version=<the version this returns>)`
@@ -644,37 +733,104 @@ def brief_author(body_yaml: str, note: str = "") -> str:
     )
 
 
+# How far back a brief-edit proposal may draw its evidence from. The same
+# window `DiscoverRolesService.learning_signals` reports as
+# `repeated_reasons_last_90_days`, and the one `brief.propose_diff`'s human
+# template heading names ("DISMISSALS IN THE LAST 90 DAYS") -- so that heading
+# is true of what the prompt is actually given.
+_DISMISSAL_LOOKBACK_DAYS = 90
+
+# Ceiling on how many dismissed roles are read to build that evidence. The
+# threshold needs three citations of one reason, so this is only about not
+# walking an unbounded inbox for a single tool call.
+_DISMISSAL_ROLE_SCAN_LIMIT = 200
+
+
+def _recent_dismissals(user_id: int) -> list[dict[str, Any]]:
+    """The user's recent dismissals, one entry per (role, stated reason).
+
+    Composed from the two accessors that already exist -- the dismissed inbox
+    (`list_discovered_roles_for_user`) and each role's recorded decisions
+    (`list_discovered_role_feedback_for_user`) -- rather than a new query, so
+    the inbox state and the feedback rows this reads are the exact ones
+    `discover_dismiss` wrote.
+
+    Shaped for `BriefService`: `_qualifying_reason` groups on `reason` to
+    apply `PROPOSAL_DISMISSAL_THRESHOLD`, and `_format_dismissals` quotes
+    `company`/`title`/`reason`/`dismissed_at` into the prompt, which is what
+    makes the proposal checkable against what the user actually said. One
+    entry per reason, not per role: a dismissal citing two reasons is a
+    citation of each.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=_DISMISSAL_LOOKBACK_DAYS)
+    dismissals: list[dict[str, Any]] = []
+    roles = list_discovered_roles_for_user(
+        user_id, inbox_state="dismissed", limit=_DISMISSAL_ROLE_SCAN_LIMIT
+    )
+    for role in roles:
+        events = list_discovered_role_feedback_for_user(user_id, int(role["id"]), limit=20)
+        for event in events:
+            if event.get("decision") != "not_relevant":
+                continue
+            created_at = str(event.get("created_at") or "")
+            try:
+                when = datetime.fromisoformat(created_at)
+            except ValueError:
+                # Cannot be asserted to fall inside the window the prompt's
+                # heading claims, so it is left out rather than quoted under it.
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff:
+                continue
+            for reason in event.get("reasons") or []:
+                text = str(reason).strip()
+                if not text:
+                    continue
+                dismissals.append(
+                    {
+                        "company": role.get("company"),
+                        "title": role.get("job_title"),
+                        "reason": text,
+                        "dismissed_at": created_at,
+                        "comment": event.get("comment"),
+                    }
+                )
+    return dismissals
+
+
 @mcp.tool()
-def brief_propose_edit(diff: str, rationale: str) -> str:
-    """Record a reviewable proposal against the ACTIVE brief. Never writes a version, ever.
+def brief_propose_edit() -> str:
+    """Render the brief-edit question for YOU to answer -- phase 1 of a TWO-CALL exchange.
 
-    One behaviour, always: stores `diff` + `rationale` as a citeable
-    `brief_edit_proposal` row against the active brief -- nothing about
-    matching changes, nothing merged, the active brief is completely
-    untouched. This mirrors the rule in docs/discovery_feature.md: no hidden
-    personalization, ever -- every change is visible, diffable YAML the user
-    explicitly promoted.
+    This is `fit_prepare`/`fit_record`'s shape, not a one-shot write: this
+    call renders the `brief.propose_diff` prompt from the active brief and the
+    user's own recent dismissals and stops; you answer it; then
+    `brief_propose_edit_record(token=..., completion=...)` stores the result.
+    Nothing is written by this call, ever.
 
-    Requires an active (accepted) brief to propose against -- if there is
-    none yet, this refuses and points you at `brief_author` instead; there is
-    nothing yet to diff.
+    THE GATE, CHECKED HERE AND BEFORE ANY PROMPT IS RENDERED: a brief edit may
+    only be proposed off three or more dismissals in the last 90 days citing
+    the SAME reason (`BriefService.PROPOSAL_DISMISSAL_THRESHOLD`), and it must
+    quote them -- the "no hidden personalization" rule in
+    docs/discovery_feature.md means the user has to be able to check the
+    reasoning against what they actually said. Below the threshold this
+    returns, plainly, that there is not enough evidence yet and creates
+    nothing. There is no way to pass a diff in by hand: for a wholesale
+    rewrite the user dictated, use `brief_author`.
 
-    To actually adopt what this recorded: merge `diff` into the active
-    brief's YAML yourself, then call `brief_adopt_proposal(proposal_id=<the
-    id in this response>, merged_yaml=<the FULL merged YAML>)`, then
-    `brief_accept(version=<the new draft's version>)`. Use
-    `brief_list_proposals` if you need to find a proposal's id again later.
-
-    Use this after noticing a real pattern (repeated dismissals citing the
-    same reason, an explicit "yes, drop X" from the user) -- not for a
-    speculative tweak nobody asked for.
+    Requires an active (accepted) brief to propose against -- if there is none
+    yet, this refuses and points you at `brief_author` instead; there is
+    nothing yet to diff. The dismissals come from the store, not from you:
+    they are what `discover_dismiss` recorded, so give real reasons there.
     """
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
 
-    active = _brief_service().get_active_brief(user_id)
+    service = _brief_service()
+    active = service.get_active_brief(user_id)
     if active is None:
         return (
             "No active brief to propose a change against -- there is nothing yet to diff. Use "
@@ -682,17 +838,125 @@ def brief_propose_edit(diff: str, rationale: str) -> str:
             "brief_accept(version=...) once the user approves it."
         )
 
+    dismissals = _recent_dismissals(user_id)
+    prepared = service.prepare_propose_brief_edit(active["body_yaml"], dismissals)
+    if prepared is None:
+        counts: dict[str, int] = {}
+        for item in dismissals:
+            counts[item["reason"]] = counts.get(item["reason"], 0) + 1
+        top = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
+        observed = ", ".join(f"{reason!r} x{count}" for reason, count in top) or "none recorded"
+        return (
+            f"No proposal prepared, and nothing was created: no dismissal reason in the last "
+            f"{_DISMISSAL_LOOKBACK_DAYS} days has the three citations a brief edit needs "
+            f"(docs/discovery_feature.md: a change must be checkable against what the user said). "
+            f"Reasons seen: {observed}. Dismiss more roles with real, repeatable reasons via "
+            "discover_dismiss, or -- if the user has dictated a change themselves -- use "
+            "brief_author with the full YAML."
+        )
+
+    rendered = _render_prepared(prepared)
+    if estimate_tokens(rendered) > TOKEN_CAP:
+        # `prepare_propose_brief_edit` only ever formats the ONE qualifying
+        # dismissal group, bounded by `_DISMISSAL_ROLE_SCAN_LIMIT`, so this is
+        # not reachable with today's limits -- but the cap is a law of this
+        # server, not a best effort, so it is checked rather than assumed.
+        return (
+            f"Refusing to return this: the prompt rendered to ~{estimate_tokens(rendered)} tokens, over "
+            f"the ~{TOKEN_CAP}-token cap, and truncating the prompt you are meant to answer would drop "
+            "dismissals off the end of the evidence. Nothing was created."
+        )
+    return rendered + (
+        "\n\nAnswer the JSON shape above yourself -- `evidence` must quote the dismissals it rests "
+        "on, or the proposal is refused -- then call brief_propose_edit_record(token=<prepare_token "
+        "above>, completion=<your JSON answer>) to record it."
+    )
+
+
+@mcp.tool()
+def brief_propose_edit_record(token: str, completion: str) -> str:
+    """Store YOUR answer to `brief_propose_edit` as a reviewable proposal. Never writes a version.
+
+    Phase 2 of the pair. Writes at most one `brief_edit_proposal` row against
+    the active brief (`BriefService.record_brief_edit_proposal`); the active
+    brief itself is completely untouched, and no brief version is created --
+    that is `brief_adopt_proposal` + `brief_accept`, below.
+
+    Refuses an uncited proposal: `has_proposal: true` with an empty `evidence`
+    array is rejected and nothing is stored, the same all-or-nothing
+    discipline `company_research_record` applies to an answer with no quote.
+    `brief.propose_diff` rule 3 is "quote the dismissals", and a proposal the
+    user cannot check against what they said is the hidden personalization
+    this whole path exists to prevent.
+
+    A completion that declines (`has_proposal: false`, which that prompt's
+    rule 2 explicitly allows) is accepted and stores nothing -- that is a
+    valid outcome, not an error.
+    """
     try:
-        proposal = create_brief_proposal(user_id, active["id"], diff, rationale, [])
-    except Exception as exc:
-        return f"Not saved: {exc}"
-    return (
-        f"proposal [{proposal['id']}] against active brief v{active['version']}: {rationale}\n\n"
-        f"diff:\n{diff}\n\n"
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+
+    service = _brief_service()
+    active = service.get_active_brief(user_id)
+    if active is None:
+        return "No active brief to record a proposal against -- it was accepted or replaced since you asked."
+
+    # Checked before `record_brief_edit_proposal`, which writes as soon as it
+    # has validated the token: refusing afterwards would leave the uncited row
+    # behind. `accept_completion` (inside that call) remains the authoritative
+    # validator -- this only reads the payload it is about to be handed.
+    try:
+        preview = extract_json_response(completion)
+    except Exception:
+        preview = None
+    if isinstance(preview, dict) and preview.get("has_proposal") and not (preview.get("evidence") or []):
+        return (
+            "Not recorded: this proposal has has_proposal=true but an empty `evidence` array -- "
+            "a brief edit the user cannot check against their own dismissals is exactly what the "
+            "no-hidden-personalization rule forbids (brief.propose_diff rule 3: quote the "
+            "dismissals). Nothing was stored; re-answer with the dismissals it rests on."
+        )
+
+    try:
+        proposal = service.record_brief_edit_proposal(
+            token, completion, user_id=user_id, brief_id=active["id"]
+        )
+    except CompletionInvalid as exc:
+        return f"Not recorded: {exc}"
+    except BriefError as exc:
+        return f"Not recorded: {exc}"
+
+    if proposal is None:
+        return (
+            "No proposal recorded: your answer declined to propose a change (has_proposal=false), "
+            "which brief.propose_diff rule 2 allows. Nothing was written."
+        )
+
+    evidence = proposal.get("evidence") or []
+    lines = [
+        f"proposal [{proposal['id']}] against active brief v{active['version']}: "
+        f"{proposal.get('rationale') or '(no rationale given)'}",
+        "",
+        f"diff:\n{proposal.get('diff_yaml')}",
+        "",
+        f"evidence ({len(evidence)} dismissal(s) quoted):",
+    ]
+    for item in evidence:
+        if not isinstance(item, dict):
+            lines.append(f"  - {item}")
+            continue
+        when = str(item.get("dismissed_at") or "").strip()
+        suffix = f" ({when})" if when else ""
+        lines.append(f"  - {item.get('role') or '(role not named)'}: {item.get('reason')}{suffix}")
+    lines.append("")
+    lines.append(
         "This does not change the active brief by itself. To adopt it: merge this diff into the "
         f"current YAML yourself, then call brief_adopt_proposal(proposal_id={proposal['id']}, "
         "merged_yaml=<the FULL merged YAML>), then brief_accept(version=<the new draft's version>)."
     )
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -701,9 +965,14 @@ def brief_list_proposals(status: str = "") -> str:
 
     `status`: "proposed" (the default review queue -- nothing decided yet),
     "accepted", "rejected", or "" for every status. Needed whenever the
-    proposal you want to adopt did not come from a `brief_propose_edit` call
-    earlier in THIS conversation -- e.g. one the automatic
-    dismissal-pattern path recorded, or one from an earlier session.
+    proposal you want to adopt did not come from a
+    `brief_propose_edit`/`brief_propose_edit_record` exchange earlier in THIS
+    conversation -- e.g. one the automatic dismissal-pattern path recorded, or
+    one from an earlier session.
+
+    Prints each proposal's quoted `evidence` alongside its diff, not just the
+    rationale: the dismissals a proposal rests on are the only way the user
+    can check it, so a review queue that hides them is a review of nothing.
     """
     try:
         user_id = resolve_user_id()
@@ -725,6 +994,16 @@ def brief_list_proposals(status: str = "") -> str:
         if diff_text:
             lines.append("      diff:")
             lines.extend(f"      {line}" for line in diff_text.splitlines())
+        evidence = proposal.get("evidence") or []
+        if evidence:
+            lines.append(f"      evidence ({len(evidence)} dismissal(s) quoted):")
+            for item in evidence:
+                if isinstance(item, dict):
+                    lines.append(f"        - {item.get('role') or '(role not named)'}: {item.get('reason')}")
+                else:
+                    lines.append(f"        - {item}")
+        else:
+            lines.append("      evidence: none recorded (nothing to check this against)")
     return "\n".join(lines)
 
 
@@ -732,7 +1011,7 @@ def brief_list_proposals(status: str = "") -> str:
 def brief_adopt_proposal(proposal_id: int, merged_yaml: str) -> str:
     """Turn a recorded proposal into a new draft brief version. The ONLY tool that does this.
 
-    This is the step `brief_propose_edit` describes but cannot itself
+    This is the step `brief_propose_edit_record` describes but cannot itself
     perform: `merged_yaml` must be the FULL brief YAML with the proposal's
     diff already merged in and reviewed. Marks the proposal `accepted` and
     creates a new, unaccepted draft version from `merged_yaml` in one atomic
@@ -887,7 +1166,7 @@ def plan_search(intent: str) -> str:
         return facts.get("reason", "discovery is not available on this instance.")
 
     last_sweep = _last_sweep_at(user_id)
-    prepared = get_llm_service().prepare_task(
+    prepared = _prepare_only_llm().prepare_task(
         "search.plan",
         brief_yaml=facts.get("brief_body") or "(no accepted brief yet -- reason from stated intent alone)",
         catalog_summary=facts["catalog_summary"],
@@ -1219,17 +1498,89 @@ def _catalog_guardrails():
         return None
 
 
-def _finalize_ingested_stub(user_id: int, stub: dict, *, sighting_source: str, url_fallback: str = "") -> str:
+def _no_body_refusal(
+    stub: dict[str, Any],
+    body_chars: int,
+    *,
+    body_was_fetched: bool,
+    fetch_note: Optional[str] = None,
+) -> str:
+    """The message for a stub whose body the guardrails cannot read.
+
+    A posting whose body is missing or near-empty has not passed the
+    clearance/citizenship exclusions -- `blocking_body_matches` returned no
+    blockers because there was no text to match, which is indistinguishable
+    from a clean posting. Saving it would put an unfiltered row in the inbox,
+    so it is refused and the session is told how to get a real body instead.
+
+    The route out depends on what was already tried, because advice that
+    cannot work is worse than none: a page this server already fetched will
+    not fetch better the second time.
+    """
+    title = stub.get("title") or "this job"
+    company = stub.get("company") or "an unknown company"
+    url = str(stub.get("url") or "")
+    threshold = settings.discover_min_extracted_text_chars
+    careers_route = (
+        f"Find the posting on the employer's own careers page and call ingest_posting on that URL, or "
+        f"call company_add('{company}') and let the ATS sweep pick it up."
+    )
+    if body_was_fetched:
+        route = (
+            "The page was fetched and parsed to this little text, so fetching it again will not help -- "
+            "it may render its description with JavaScript, or be a listing page rather than one posting. "
+            f"{careers_route}"
+        )
+    elif fetch_note:
+        route = f"Hydrating the body was attempted and did not help: {fetch_note}. {careers_route}"
+    elif url and not is_out_of_scope_url(url):
+        route = f"Call ingest_posting({url}) instead -- that fetches the page so the guardrails actually run."
+    elif url:
+        route = (
+            f"ingest_posting cannot fetch {urlparse(url).netloc.lower()} either (it is out of scope), so use this "
+            f"only as a lead: call company_add('{company}') and let the ATS sweep pick the posting up, or find the "
+            "posting on the employer's own careers page and ingest_posting that URL."
+        )
+    else:
+        route = (
+            "This payload carries no posting URL at all, so there is nothing to fetch -- treat it as a lead: "
+            f"call company_add('{company}')."
+        )
+    return (
+        f"Refused to save '{title}' at {company}: no posting body to filter "
+        f"({body_chars} chars, need {threshold}) -- the clearance and citizenship exclusions cannot run on it, "
+        f"so it has not passed them. Not saved. {route}"
+    )
+
+
+def _finalize_ingested_stub(
+    user_id: int,
+    stub: dict,
+    *,
+    sighting_source: str,
+    url_fallback: str = "",
+    body_was_fetched: bool = False,
+    fetch_note: Optional[str] = None,
+) -> str:
     """Shared guardrail + persistence path for every posting-shaped stub this server ingests.
 
     `ingest_posting` (Tier C, one URL the session found) and `ingest_jobs`
     (Tier B, a job dict the session already pulled from the Indeed/Dice MCP)
     both normalize into the identical `ats_provider.normalize_stub` field set
-    -- this is the ONE place that then runs the hard body guardrails
-    (clearance/citizenship exclusions) and writes the result, so a Tier B or
-    Tier C posting can never quietly skip a check a Tier A (ATS sweep)
-    posting would have been held to. Neither caller should reimplement any
-    of this; if a guardrail needs to change, it changes once, here.
+    -- this is the ONE place that then runs the minimum-body floor and the
+    hard body guardrails (clearance/citizenship exclusions) and writes the
+    result, so a Tier B or Tier C posting can never quietly skip a check a
+    Tier A (ATS sweep) posting would have been held to. Neither caller should
+    reimplement any of this; if a guardrail needs to change, it changes once,
+    here.
+
+    THE ORDER MATTERS: the body floor runs BEFORE the guardrails, because the
+    guardrails on near-empty text report no blockers -- which is
+    indistinguishable from a clean posting, and would save the row as though
+    it had been filtered. `settings.discover_min_extracted_text_chars` is the
+    same threshold on every ingest path; `body_was_fetched` and `fetch_note`
+    only change what the refusal advises the session to do next (see
+    `_no_body_refusal`), never whether it refuses.
 
     `req_id` -- when the caller's stub carries one (schema.org JSON-LD for
     Tier C, a payload field for Tier B) -- is threaded into the `role_sightings`
@@ -1243,6 +1594,10 @@ def _finalize_ingested_stub(user_id: int, stub: dict, *, sighting_source: str, u
             "Could not save: missing a job title or a company -- not saved. This usually means the "
             "payload is incomplete, or is a listing/search result rather than one specific posting."
         )
+
+    body_chars = len((stub.get("description_text") or "").strip())
+    if body_chars < settings.discover_min_extracted_text_chars:
+        return _no_body_refusal(stub, body_chars, body_was_fetched=body_was_fetched, fetch_note=fetch_note)
 
     catalog = _catalog_guardrails()
     if catalog is not None:
@@ -1305,6 +1660,12 @@ def ingest_posting(url: str) -> str:
     to save -- clearly saying why -- rather than silently skipping a
     guardrail a catalog posting would have been held to.
 
+    A page that parses to under `settings.discover_min_extracted_text_chars`
+    is refused too, the same floor `ingest_jobs` applies: guardrails that had
+    nothing to read have not passed anything, whichever tier the stub came
+    from. That usually means the page renders its description with JavaScript,
+    or is a listing page rather than one posting.
+
     For payloads you already have in hand from the Indeed or Dice MCP (rather
     than a URL you still need to fetch), use `ingest_jobs` instead -- same
     guardrails, same persistence path, different entry point. Note that an
@@ -1333,7 +1694,15 @@ def ingest_posting(url: str) -> str:
             "This usually means the URL is a listing/search page rather than one specific posting."
         )
 
-    return _finalize_ingested_stub(user_id, stub, sighting_source="session_ingest", url_fallback=url)
+    return _finalize_ingested_stub(
+        user_id,
+        stub,
+        sighting_source="session_ingest",
+        url_fallback=url,
+        # This stub's body IS the fetched page, so a refusal below the floor
+        # must not advise fetching it again.
+        body_was_fetched=True,
+    )
 
 
 _TIER_B_NORMALIZERS = {
@@ -1381,39 +1750,6 @@ def _tier_b_payloads(source: str, jobs: Any) -> tuple[list[dict[str, Any]], Opti
     return [], f"Could not read `jobs` of type {type(jobs).__name__} -- pass the MCP result as-is."
 
 
-def _no_body_refusal(stub: dict[str, Any], body_chars: int) -> str:
-    """The message for a Tier B stub whose body the guardrails cannot read.
-
-    A posting whose body is missing has not passed the clearance/citizenship
-    exclusions -- `blocking_body_matches` returned no blockers because there
-    was no text to match, which is indistinguishable from a clean posting.
-    Saving it would put an unfiltered row in the inbox, so it is refused and
-    the session is told how to get a real body instead.
-    """
-    title = stub.get("title") or "this job"
-    company = stub.get("company") or "an unknown company"
-    url = str(stub.get("url") or "")
-    threshold = settings.discover_min_extracted_text_chars
-    if url and not is_out_of_scope_url(url):
-        route = f"Call ingest_posting({url}) instead -- that fetches the page so the guardrails actually run."
-    elif url:
-        route = (
-            f"ingest_posting cannot fetch {urlparse(url).netloc.lower()} either (it is out of scope), so use this "
-            f"only as a lead: call company_add('{company}') and let the ATS sweep pick the posting up, or find the "
-            "posting on the employer's own careers page and ingest_posting that URL."
-        )
-    else:
-        route = (
-            "This payload carries no posting URL at all, so there is nothing to fetch -- treat it as a lead: "
-            f"call company_add('{company}')."
-        )
-    return (
-        f"Refused to save '{title}' at {company}: no posting body to filter "
-        f"({body_chars} chars, need {threshold}) -- the clearance and citizenship exclusions cannot run on it, "
-        f"so it has not passed them. Not saved. {route}"
-    )
-
-
 @mcp.tool()
 def ingest_jobs(source: str, jobs: Any) -> str:
     """Hand this server one or more Tier B job payloads YOU already got from the Indeed or Dice MCP.
@@ -1437,8 +1773,17 @@ def ingest_jobs(source: str, jobs: Any) -> str:
     into the same stub shape `ats_provider.normalize_stub` produces, then run
     through the IDENTICAL guardrail and persistence path `ingest_posting`
     uses (`_finalize_ingested_stub`): same title/company presence check, same
-    hard body guardrails (clearance/citizenship exclusions) the ATS sweep and
-    `ingest_posting` enforce.
+    minimum-body floor, same hard body guardrails (clearance/citizenship
+    exclusions) the ATS sweep and `ingest_posting` enforce.
+
+    A DICE JOB IS HYDRATED FIRST. Dice's `summary` is a ~500-character preview
+    cut mid-word, not the posting body, so a clearance requirement stated
+    below that truncation is invisible to the guardrails and the job would
+    save looking filtered. `dice.com` is fetchable (unlike `indeed.com`), so
+    this fetches `detailsPageUrl` through the same path `ingest_posting` uses
+    and filters the real body. If that fetch fails, the preview is used --
+    and the response SAYS so on that job's line, because a posting filtered
+    on a preview has only been filtered that far.
 
     WHAT THIS REFUSES, AND WHY IT MATTERS FOR INDEED: a stub with no usable
     body is refused, not saved. Indeed's response has no description field of
@@ -1450,10 +1795,7 @@ def ingest_jobs(source: str, jobs: Any) -> str:
     stated. In practice that means **every Indeed result is refused**: use
     Indeed for what it is good for -- finding out which companies are hiring
     and for what -- then `company_add(company)` so the ATS sweep covers them,
-    or `ingest_posting(url)` on the employer's own posting URL. Dice's
-    `summary` is a ~500-character truncated preview which does normally clear
-    the threshold, so Dice jobs save; `ingest_posting(detailsPageUrl)` is
-    still the way to get the full body filtered.
+    or `ingest_posting(url)` on the employer's own posting URL.
 
     `source`: "indeed" or "dice". Returns one line per job (ingested, refused,
     or skipped), in the order given.
@@ -1481,14 +1823,31 @@ def ingest_jobs(source: str, jobs: Any) -> str:
             lines.append(f"[{index}] skipped: not a job object")
             continue
         stub = normalizer(job)
-        body_chars = len((stub.get("description_text") or "").strip())
-        if stub.get("title") and stub.get("company") and body_chars < settings.discover_min_extracted_text_chars:
-            # Refused BEFORE _finalize_ingested_stub, deliberately: that path
-            # runs blocking_body_matches, which on a bodyless stub reports no
-            # blockers and would then save it as though it had been filtered.
-            lines.append(_no_body_refusal(stub, body_chars))
-            continue
-        lines.append(_finalize_ingested_stub(user_id, stub, sighting_source=sighting_source))
+        fetch_note: Optional[str] = None
+        if normalized_source == "dice" and stub.get("title") and stub.get("company"):
+            # Dice's `summary` is a truncated preview: filtering it would be
+            # filtering the first paragraph. Hydrate the real body before any
+            # guardrail reads it, and keep whatever reason it could not be
+            # hydrated so the line below can say so. Skipped for a payload
+            # with no title or company, which is refused below either way --
+            # no point spending a fetch on it.
+            stub, fetch_note = hydrate_stub_body(stub)
+        line = _finalize_ingested_stub(
+            user_id,
+            stub,
+            sighting_source=sighting_source,
+            body_was_fetched=(normalized_source == "dice" and fetch_note is None),
+            fetch_note=fetch_note,
+        )
+        # Only on a job that actually saved. A refusal already says what
+        # stopped it (the no-body refusal carries `fetch_note` itself), and a
+        # guardrail refusal needs no footnote about text it never reached.
+        if fetch_note and line.startswith("ingested ["):
+            line += (
+                "\n    NOTE: filtered on Dice's truncated preview only, not the posting body -- "
+                f"{fetch_note}. An exclusion stated further down the real posting was not checked."
+            )
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -1505,8 +1864,62 @@ def _html_to_text(html: str, max_chars: int = 4000) -> str:
     return text[:max_chars]
 
 
+# How close a stored evidence question has to be to the one being asked to
+# count as an answer to it. Questions are matched on normalized text first
+# (case, whitespace and trailing punctuation are not the question); this ratio
+# catches the rephrasings of one question a session actually produces across
+# sessions, and every hit prints the STORED question verbatim, so a loose
+# match is visible rather than passed off as the question that was asked.
+_EVIDENCE_QUESTION_MATCH_RATIO = 0.8
+
+
+def _normalize_question(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().lower()).strip(" ?.!")
+
+
+def _stored_evidence_for_question(company_name: str, question: str) -> list[dict[str, Any]]:
+    """Already-recorded `company_evidence` rows that answer `question` for this company.
+
+    `list_company_evidence` keeps rows forever and marks anything past 180 days
+    `stale` rather than hiding it -- that flag is the whole point of reading
+    this back: the session decides whether a two-year-old answer still counts,
+    which is not a decision this server can make for it.
+    """
+    name = (company_name or "").strip()
+    asked = _normalize_question(question)
+    if not name or not asked:
+        return []
+    company_row = get_company(name)
+    if not company_row:
+        return []
+    hits: list[dict[str, Any]] = []
+    for row in list_company_evidence(company_row["id"]):
+        stored = _normalize_question(row.get("question"))
+        if not stored:
+            continue
+        if stored == asked or difflib.SequenceMatcher(None, stored, asked).ratio() >= _EVIDENCE_QUESTION_MATCH_RATIO:
+            hits.append(row)
+    return hits
+
+
+def _render_stored_evidence(company_name: str, rows: list[dict[str, Any]]) -> str:
+    lines = [
+        f"ALREADY RECORDED for {company_name} ({len(rows)} row(s)) -- read this before researching again. "
+        "A [STALE] row is older than 180 days: it is not hidden and it is not retracted, you decide "
+        "whether it still answers the question."
+    ]
+    for row in rows:
+        stale_note = " [STALE]" if row.get("stale") else ""
+        lines.append(
+            f"  [{row.get('kind') or 'unknown'}]{stale_note} {row.get('question')}: {row.get('answer')}\n"
+            f"      source: {row.get('source_url')} | quote: {row.get('quote') or '(none)'} | "
+            f"confidence: {row.get('confidence')} | captured: {row.get('captured_at')}"
+        )
+    return "\n".join(lines)
+
+
 @mcp.tool()
-def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = None) -> str:
+def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = None, company: str = "") -> str:
     """Answer a company question with citations -- but YOU find the pages, this server only fetches them.
 
     THE DIVISION OF LABOUR (read this before calling): this server has no
@@ -1530,6 +1943,21 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
     the answers as `company_evidence` -- read that tool's docstring before
     answering, since it refuses any answer with no `source_url` or no
     `quote` rather than storing an uncited claim.
+
+    WHAT YOU ALREADY KNOW COMES FIRST. Any `company_evidence`
+    `company_research_record` has already stored for this company and question
+    is printed at the top of EVERY response here, each row carrying its
+    `[STALE]` marker (`list_company_evidence` flags anything past 180 days).
+    Nothing is suppressed and nothing is decided for you: a recorded answer
+    does not stop this preparing a fresh prompt from pages you supply, and a
+    stale one is shown rather than ignored -- whether it still holds is your
+    call, and re-asking is cheap if it does not.
+
+    `company` names which company to look that up under (the same name you
+    would pass to `company_research_record`). Without it, the name is guessed
+    from the first URL's host, which only works once you are already passing
+    `urls` -- so pass `company` on the first call if you want the lookup to
+    happen before you go searching.
     """
     try:
         resolve_user_id()
@@ -1537,23 +1965,34 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
         return f"User not resolved: {exc}"
 
     budget = max(1, min(int(budget or 5), 10))
+
+    company_guess = (company or "").strip()
+    if not company_guess and urls:
+        try:
+            host = urlparse(urls[0]).netloc.lower()
+            parts = [part for part in host.split(".") if part not in ("www",)]
+            if len(parts) >= 2:
+                company_guess = parts[-2]
+        except Exception:
+            company_guess = ""
+
+    stored = _stored_evidence_for_question(company_guess, question)
+    stored_block = f"{_render_stored_evidence(company_guess, stored)}\n\n" if stored else ""
+
     if not urls:
-        return (
+        return stored_block + (
             "This server has no web search of its own -- Tier C research is session-driven by design "
             "(docs/northstar_agentic_discovery.md section 4): the server fetches and reads pages, it "
             f"does not find them. Search the web yourself for up to {budget} pages that plausibly answer: "
             f"{question!r}. Then call web_research again with the same question, budget, and "
             "urls=[the pages you found]."
+            + (
+                " (If the rows above already answer it, you can stop here instead -- that is your call, "
+                "not this server's.)"
+                if stored
+                else ""
+            )
         )
-
-    company_guess = ""
-    try:
-        host = urlparse(urls[0]).netloc.lower()
-        parts = [part for part in host.split(".") if part not in ("www",)]
-        if len(parts) >= 2:
-            company_guess = parts[-2]
-    except Exception:
-        company_guess = ""
 
     pages_blocks: list[str] = []
     for url in urls[:budget]:
@@ -1568,7 +2007,7 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
         pages_blocks.append(f"URL: {url}\n{_html_to_text(html)}")
 
     pages_text, _, has_more = paginate_text_blocks(pages_blocks, max_tokens=TOKEN_CAP - 3000)
-    prepared = get_llm_service().prepare_task(
+    prepared = _prepare_only_llm().prepare_task(
         "company.evidence",
         company=company_guess or "(unspecified -- infer from the pages)",
         questions=question,
@@ -1578,7 +2017,10 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
     if rendered.startswith("Refusing to return this:"):
         return rendered
     note = "\n\n(some fetched pages were dropped to stay under the token cap)" if has_more else ""
-    return rendered + note
+    # The stored rows go in front of the prompt, not instead of it: a fresh
+    # prompt is still prepared, because deciding that a recorded answer
+    # settles the question is the session's job.
+    return stored_block + rendered + note
 
 
 # ---------------------------------------------------------------------------
@@ -1588,6 +2030,11 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
 # back a `prepare_token`. Nothing previously closed the loop -- `record_company_
 # evidence` (resume_agent/storage/user_store.py) existed, tested, and had
 # exactly zero callers. This is the caller.
+#
+# What it writes is now also READ: `web_research` surfaces the stored rows for
+# the company and question, staleness marker included, before preparing a
+# fresh prompt -- so asking the same question twice is not a second round of
+# fetching and answering from scratch.
 # ---------------------------------------------------------------------------
 
 _EVIDENCE_KINDS = ("stated", "inferred", "not_found")
@@ -2035,7 +2482,7 @@ def tailor_start(role_id: int) -> str:
         discovered_role_id=role_id,
     )
     try:
-        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
         result = resumable.start_tailor(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"
@@ -2093,7 +2540,7 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
 
     pipeline_name = row.get("pipeline") or ""
     try:
-        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
         result = resumable.resume(run_id, token, completion, services)
     except (resumable.RunNotFound, resumable.WrongRun, ValueError) as exc:
         return f"Not recorded: {exc}"
@@ -2220,7 +2667,7 @@ def tailor_dry_run(role_id: int) -> str:
         discovered_role_id=role_id,
     )
     try:
-        services = PipelineServices(llm_service=get_llm_service(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
         result = resumable.start_tailor_preview(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"

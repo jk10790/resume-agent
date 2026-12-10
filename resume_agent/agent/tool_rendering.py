@@ -261,19 +261,15 @@ def compare_row_block(row: dict[str, Any]) -> str:
     return f"{label}\n    fit: {fit_cell}\n    triage: {triage_cell}\n    freshness: {freshness_cell}"
 
 
-def render_compare_table(rows: list[dict[str, Any]]) -> str:
-    """The whole `compare_roles` table in one page -- see `compare_row_block` for the per-row shape.
-
-    Contains no import of anything that could reach a model or the network:
-    this function's whole contract is that it cannot call one. `compare_roles`
-    the MCP tool pages this over `paginate_text_blocks` itself for large
-    `role_ids` batches; call this directly only when the whole set is known
-    to be small (e.g. in a test).
-    """
-    if not rows:
-        return "compare_roles: no roles given."
-    lines = [COMPARE_TABLE_HEADER] + [compare_row_block(row) for row in rows]
-    return "\n".join(lines)
+# There is deliberately no `render_compare_table(rows)` here. One existed,
+# with no caller: `compare_roles` builds its own page from
+# `COMPARE_TABLE_HEADER` + `compare_row_block` through
+# `paginate_text_blocks`, because an unpaginated whole-table renderer is the
+# one thing this module exists to prevent -- its own docstring had to carve
+# out "call this directly only when the whole set is known to be small",
+# which is a condition no caller can check and a test does not need. Deleted
+# rather than given a caller: adding one would mean a second rendering of the
+# same table that does not obey the cap, and the two would drift.
 
 
 # ---------------------------------------------------------------------------

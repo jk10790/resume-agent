@@ -21,7 +21,10 @@ posting came from.
      job being a flat dict with `detailsPageUrl`, `id`/`guid`,
      `workplaceTypes`/`isRemote`, `companyName`, `postedDate`,
      `willingToSponsor`, and a `summary` that is a ~500-character truncated
-     preview rather than the posting body.
+     preview rather than the posting body. Because the guardrails can only
+     match text they are given, `hydrate_stub_body` replaces that preview
+     with the real body (fetched from `detailsPageUrl` through the same path
+     as item 2 below) before the guardrails run.
    * **Indeed** returns a single markdown string of `**Label:** value` lines
      per job (`parse_indeed_markdown` turns it into dicts). It has **no body
      field of any kind**, and its `Job Id` is a per-response index
@@ -191,6 +194,53 @@ def ingest_posting(url: str, *, user_id: Optional[int] = None) -> dict[str, Any]
     stub = _stub_from_extracted(posting)
     logger.info("Ingested posting", url=posting.canonical_url, company=posting.company, title=posting.job_title)
     return stub
+
+
+def hydrate_stub_body(stub: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+    """Replace a stub's preview body with the real posting body, fetched from its own URL.
+
+    Exists for Dice, whose `summary` is a ~500-character preview cut mid-word
+    (see `normalize_dice_job`). The guardrails -- `blocking_body_matches` and
+    the minimum-body floor -- can only ever match what they are given, so a
+    clearance requirement stated below that truncation is invisible and the
+    posting saves looking filtered. This runs the SAME fetch+parse path
+    `ingest_posting` uses (`fetch_posting_html` + `extract_posting_from_html`,
+    robots.txt and the out-of-scope list included) so the guardrails see the
+    whole posting instead of its first paragraph.
+
+    Returns `(stub, note)`. `note` is `None` when the body was genuinely
+    replaced; otherwise it is a short reason the preview is still in place, for
+    the caller to SAY rather than degrade silently -- a stub still carrying a
+    preview has been filtered on a preview, and that is a fact about how much
+    the refusal-or-save means.
+
+    Only `description_text` is taken from the fetched page. Every other field
+    stays as the provider stated it: Dice's own `postedDate`, `employmentType`
+    and `willingToSponsor` are structured data, better than anything parsed
+    back out of the rendered page.
+    """
+    url = str(stub.get("url") or "").strip()
+    if not url:
+        return stub, "the payload carries no posting URL, so the preview body is all there is"
+    if is_out_of_scope_url(url):
+        return stub, f"{_domain(url)} is out of scope for fetching, so only the provider's preview was filtered"
+    try:
+        html = fetch_posting_html(url)
+        posting = extract_posting_from_html(url, html)
+    except PostingFetchBlocked as exc:
+        return stub, f"fetch refused ({exc}), so only the provider's preview was filtered"
+    except Exception as exc:
+        return stub, f"fetch failed ({type(exc).__name__}: {exc}), so only the provider's preview was filtered"
+
+    body = (posting.raw_text or "").strip()
+    preview = str(stub.get("description_text") or "").strip()
+    if len(body) <= len(preview):
+        return stub, (
+            f"the fetched page parsed to {len(body)} chars, no more than the provider's "
+            f"{len(preview)}-char preview, so only the preview was filtered"
+        )
+    logger.info("Hydrated posting body", url=url, preview_chars=len(preview), body_chars=len(body))
+    return {**stub, "description_text": body}, None
 
 
 def _first_present(job: dict[str, Any], *keys: str) -> Any:
@@ -398,11 +448,14 @@ def normalize_dice_job(job: dict[str, Any]) -> dict[str, Any]:
     `summary` -> `description_text`, with one important caveat: **it is a
     truncated preview**, about 500 characters and cut mid-word, not the
     posting body. It is long enough to clear
-    `settings.discover_min_extracted_text_chars` (350) and so does reach the
-    body guardrails, but those guardrails only ever see the preview -- an
-    exclusion stated further down the real posting cannot be matched from
-    here. `ingest_posting(detailsPageUrl)` is the way to get the full body
-    filtered (dice.com, unlike indeed.com, is not out of scope for fetching).
+    `settings.discover_min_extracted_text_chars` (350), so guardrails run on
+    it and report nothing while an exclusion stated further down the real
+    posting goes unseen. That is why this function is not the end of the Dice
+    path: `mcp_discovery.ingest_jobs` calls `hydrate_stub_body` on the stub
+    this returns, which fetches `detailsPageUrl` (dice.com, unlike
+    indeed.com, is not out of scope) and swaps the preview for the real body
+    BEFORE any guardrail reads it, falling back to the preview -- and saying
+    so -- only when that fetch fails.
 
     Observed keys deliberately dropped: `employerType` ("Recruiter"),
     `easyApply`, `clientBrandId`, `companyPageUrl`, `modifiedDate`, `score`,

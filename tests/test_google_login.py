@@ -13,6 +13,14 @@ import pytest
 from resume_agent.agent import google_login
 
 
+def _naive_utc_in(**delta):
+    """google-auth compares ``Credentials.expiry`` to a naive-UTC clock, so an
+    aware value would raise TypeError. Compute aware, then drop the tzinfo."""
+    import datetime as dt
+
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(**delta)).replace(tzinfo=None)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -106,7 +114,7 @@ def test_token_saved_owner_only_and_reloaded(tmp_path, monkeypatch):
     monkeypatch.setattr(google_login, "TOKEN_PATH", path)
     import datetime as dt
 
-    creds = Credentials(token="t", refresh_token="r", expiry=dt.datetime.utcnow() + dt.timedelta(hours=1), token_uri="https://oauth2.googleapis.com/token",
+    creds = Credentials(token="t", refresh_token="r", expiry=_naive_utc_in(hours=1), token_uri="https://oauth2.googleapis.com/token",
                         client_id="c", client_secret="s", scopes=google_login.SCOPES)
     google_login._save_credentials(creds)
     assert oct(path.stat().st_mode & 0o777) == "0o600"
@@ -136,7 +144,11 @@ def test_google_sign_in_tool_registered():
 
     names = {t.name for t in asyncio.run(m.mcp.list_tools())}
     assert "google_sign_in" in names
-    assert len(names) == 31
+    # 32 = 31 + brief_propose_edit_record, the phase-2 half added when
+    # brief_propose_edit became a prepare/record pair so the three-dismissal
+    # threshold is enforced on the agent path. Hardcoded on purpose: a silent
+    # change in the tool surface should fail loudly here.
+    assert len(names) == 32
 
 
 def test_mcp_main_moves_stdout_logging_to_stderr(monkeypatch):
@@ -216,7 +228,7 @@ def test_saved_token_reloads_with_its_own_scopes(tmp_path, monkeypatch):
         _json.dumps(
             {"token": "t", "refresh_token": "r", "token_uri": "https://oauth2.googleapis.com/token",
              "client_id": "c", "client_secret": "s", "scopes": wider,
-             "expiry": (dt.datetime.utcnow() + dt.timedelta(hours=1)).isoformat() + "Z"}
+             "expiry": _naive_utc_in(hours=1).isoformat() + "Z"}
         )
     )
 

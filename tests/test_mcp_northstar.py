@@ -20,16 +20,19 @@ import json
 import re
 
 import pytest
+import requests
 
 from resume_agent.agent import mcp_discovery, tool_rendering
 from resume_agent.config import settings
 from resume_agent.llm.session_executor import CompletionInvalid, PreparedTask
 from resume_agent.pipelines import resumable
-from resume_agent.services.brief_service import BriefService
+from resume_agent.services.discover_roles_service import DiscoverRolesService
 from resume_agent.services.discovery.company_resolver import ResolutionAttempt, ResolutionResult
 from resume_agent.services.discovery.ats_provider import blocking_body_matches
+from resume_agent.services.discovery import job_api_provider
 from resume_agent.services.discovery.job_api_provider import (
     PostingFetchBlocked,
+    normalize_dice_job,
     normalize_indeed_job,
     parse_indeed_markdown,
 )
@@ -245,6 +248,125 @@ def test_role_line_surfaces_fit_and_triage_without_the_job_description():
     assert "fit 7" in line
     assert "triage core" in line
     assert "xxxx" not in line
+
+
+# ---------------------------------------------------------------------------
+# P1: the backend must not spend the user's API key on a sweep.
+#
+# `_service()` used to be built with a live `get_llm_service()`, which silently
+# switched `DiscoverRolesService._enrich_roles` from its free deterministic
+# fallback to `run_task("discover.enrich")` -- up to
+# discover_enrichment_batch_size x discover_max_enrichment_calls real
+# completions per uncached sweep. These drive the REAL service (only the ATS
+# provider is stubbed) and assert zero model calls, not just a plausible
+# response.
+# ---------------------------------------------------------------------------
+
+
+class _FakeATSProvider:
+    name = "ats_api"
+    catalog_hash = "p1-fake-catalog"
+
+    def __init__(self, stubs):
+        self._stubs = stubs
+        self.calls = 0
+
+    def fetch_stubs(self, _criteria, max_results):
+        self.calls += 1
+        return self._stubs[:max_results]
+
+
+def _ats_stub(url: str, *, title: str = "Staff Backend Engineer", company: str = "Acme") -> dict:
+    return {
+        "title": title,
+        "url": url,
+        "company": company,
+        "location": "Remote - United States",
+        "source_domain": "acme.example.com",
+        "source_quality": "public_ats",
+        "posted_at": "2026-12-01T12:00:00Z",
+        "employment_type": "Full-time",
+        "apply_url": f"{url}/apply",
+        "description_text": (
+            "Own our event-driven order pipeline end to end: the Kafka topics behind it and the "
+            "Kubernetes platform it runs on. " * 6
+        ),
+        "remote_mode": "remote",
+        "matched_filters": ["software_engineering"],
+    }
+
+
+def test_prepare_only_llm_service_refuses_every_completion_path_and_is_falsy():
+    """The wrapper `_service()`/`_brief_service()` are built with, unit-tested
+    directly: the three completion entry points raise, `prepare_task` still
+    works, and it is falsy -- which is what makes `_enrich_roles`'
+    `if not self.llm_service` guard take the free path."""
+    wrapper = mcp_discovery.PrepareOnlyLLMService(_real_llm_service_for_prepare_only())
+
+    assert not wrapper, "a truthy wrapper would send _enrich_roles down the model path"
+    for call in (
+        lambda: wrapper.run_task("discover.enrich", postings="[]"),
+        lambda: wrapper.invoke_structured([]),
+        lambda: wrapper.invoke_with_retry([]),
+    ):
+        with pytest.raises(mcp_discovery.BackendModelCallRefused):
+            call()
+
+    prepared = wrapper.prepare_task("discover.enrich", postings="[]")
+    assert prepared.task_id == "discover.enrich"
+
+
+def test_discover_search_enriches_a_sweep_with_zero_model_calls(monkeypatch):
+    """The assertion that would have caught P1: drive `discover_search` with a
+    stubbed provider over a service whose `run_task` raises, and prove the
+    roles still come back enriched -- by the free deterministic path, with
+    nothing written into the enrichment cache either."""
+    user = _brief_user("p1-no-model-sweep")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    monkeypatch.setattr(settings, "discover_enabled", True)
+    probe = _real_brief_service(monkeypatch)  # run_task on it fails the test
+
+    provider = _FakeATSProvider([_ats_stub("https://acme.example.com/jobs/p1-1")])
+    # The module's own wiring, not a hand-built service: `_prepare_only_llm()`
+    # is exactly what `_service()` passes in.
+    service = DiscoverRolesService(llm_service=mcp_discovery._prepare_only_llm(), provider=provider)
+    monkeypatch.setattr(mcp_discovery, "_service", lambda: service)
+
+    result = mcp_discovery.discover_search(
+        search_intent="p1 zero model call sweep", role_families=["software_engineering"]
+    )
+
+    # The sweep genuinely ran: the provider was polled and a role was saved.
+    assert provider.calls == 1
+    assert "Found 1 roles" in result
+    assert "Acme" in result and "Staff Backend Engineer" in result
+
+    role_id = _extract_int(result, r"\[(\d+)\]")
+    saved = user_store_module.get_discovered_role_for_user(user["id"], role_id)
+
+    # Enrichment happened, by the deterministic fallback: `short_tldr` is a
+    # prefix of the posting text (what `_fallback_enrichment` produces), not a
+    # model's paraphrase of it.
+    assert saved["short_tldr"], "the role came back with no enrichment at all"
+    assert saved["short_tldr"].rstrip(".") in " ".join(saved["raw_text"].split())
+    assert saved["archetype"]
+
+    # Mechanism 1: no prompt was even rendered (so no completion was answered).
+    assert probe.prepared == []
+    # Mechanism 2: nothing was written into the enrichment cache. The
+    # alternative fix -- letting `run_task` raise and relying on
+    # `_enrich_roles`' `except Exception` -- would have cached the fallback
+    # payload under the model-prompt cache key, where a later headless run
+    # would read it back as a model answer.
+    assert saved["raw_text_hash"]
+    assert (
+        service.cache.peek(
+            "discover_llm_enrichment",
+            service._enrichment_cache_key(saved["raw_text_hash"]),
+            include_expired=True,
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -512,26 +634,85 @@ def test_triage_record_surfaces_completion_invalid(monkeypatch):
 # whole point of Fix 1 is that a version really gets created and a proposal
 # row's status really changes; a mocked BriefService would only prove the
 # tool called the right method name, not that the loop actually closes.
-# `llm_service=None` is safe because none of `save_new_version`,
-# `accept_proposal`, `list_brief_proposals` or `get_active_brief` ever touch
-# it -- only `compile_brief`/`propose_brief_edit` (not exercised here) do.
+# The llm_service is a probe rather than None: `brief_propose_edit` now routes
+# through `BriefService.prepare_propose_brief_edit`, which renders a real
+# prompt. `mcp_discovery._brief_service()` itself is NOT stubbed, so these
+# tests exercise the wrapper that module actually builds -- including the fact
+# that a `run_task` on it is refused outright.
 # ---------------------------------------------------------------------------
 
 
-def _real_brief_service(monkeypatch):
-    monkeypatch.setattr(mcp_discovery, "_brief_service", lambda: BriefService(llm_service=None))
+class _PrepareOnlyProbe:
+    """A real `prepare_task`, and a `run_task` that fails the test if reached.
+
+    `prepare_task` delegates to a genuine `LLMService` so the rendered prompt
+    is the real `brief.propose_diff` from the prompt library, not a fake --
+    the whole point of asserting the dismissals appear in it.
+    """
+
+    def __init__(self):
+        self.prepared: list[str] = []
+
+    def prepare_task(self, task_id, **variables):
+        self.prepared.append(task_id)
+        return _real_llm_service_for_prepare_only().prepare_task(task_id, **variables)
+
+    def run_task(self, task_id, **variables):
+        raise AssertionError(f"run_task({task_id!r}) -- this backend must never call a model")
+
+
+def _real_brief_service(monkeypatch) -> _PrepareOnlyProbe:
+    """The module's OWN `_brief_service()`, with only the llm_service replaced."""
+    probe = _PrepareOnlyProbe()
+    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: probe)
+    return probe
+
+
+def _dismissed_role(user_id: int, reason: str, *, company: str, title: str, slug: str) -> int:
+    """Save a role and dismiss it through the real `discover_dismiss` tool.
+
+    The dismissals `brief_propose_edit` reads are exactly the rows
+    `discover_dismiss` writes -- going through the tool rather than inserting
+    feedback by hand is what makes that true rather than assumed.
+    """
+    role = user_store_module.save_or_merge_discovered_role_for_user(
+        user_id,
+        {
+            "canonical_url": f"https://jobs.example.com/{slug}",
+            "company": company,
+            "job_title": title,
+            "location": "United States",
+            "remote_mode": "onsite",
+            "raw_text": "A posting the user did not want.",
+        },
+    )
+    mcp_discovery.discover_dismiss(int(role["id"]), reasons=[reason])
+    return int(role["id"])
+
+
+def _answer_propose_prompt(rendered: str, *, evidence: list[dict]) -> str:
+    """The session's side of the exchange: a `brief.propose_diff` completion."""
+    return json.dumps(
+        {
+            "has_proposal": True,
+            "diff_yaml": "location:\n  onsite: false\n",
+            "rationale": "You have turned down three onsite roles for the same reason.",
+            "evidence": evidence,
+        }
+    )
 
 
 def test_brief_propose_edit_refuses_with_no_active_brief_and_creates_no_version(monkeypatch):
     user = _brief_user("brief-loop-no-active")
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
-    _real_brief_service(monkeypatch)
+    probe = _real_brief_service(monkeypatch)
 
-    result = mcp_discovery.brief_propose_edit(diff="domain:\n  core: platform infrastructure\n", rationale="test")
+    result = mcp_discovery.brief_propose_edit()
 
     assert "No active brief" in result
     assert "brief_author" in result
     assert user_store_module.list_brief_versions(user["id"]) == []
+    assert probe.prepared == [], "no prompt should be rendered without a brief to diff"
 
 
 def test_brief_author_saves_a_draft_but_never_activates_it(monkeypatch):
@@ -549,22 +730,164 @@ def test_brief_author_saves_a_draft_but_never_activates_it(monkeypatch):
     assert user_store_module.get_active_brief(user["id"]) is None
 
 
-def test_brief_propose_edit_never_creates_a_version_even_with_an_active_brief(monkeypatch):
-    user = _brief_user("brief-loop-propose-no-version")
+def test_brief_propose_edit_refuses_below_three_matching_dismissals_and_calls_no_model(monkeypatch):
+    """P2: the tool used to write a proposal row directly through
+    `create_brief_proposal`, bypassing `BriefService` and with it the
+    `PROPOSAL_DISMISSAL_THRESHOLD` of 3. Two matching dismissals must produce
+    no proposal AND no model call -- the threshold is checked before anything
+    is rendered, so a sub-threshold pattern costs nothing."""
+    user = _brief_user("brief-threshold-two")
     monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
-    _real_brief_service(monkeypatch)
+    probe = _real_brief_service(monkeypatch)
+
+    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
+    mcp_discovery.brief_accept(version=1)
+
+    _dismissed_role(user["id"], "onsite only", company="A Co", title="Eng", slug="thr-2-a")
+    _dismissed_role(user["id"], "onsite only", company="B Co", title="Eng", slug="thr-2-b")
+    # A third dismissal citing something ELSE must not combine with them.
+    _dismissed_role(user["id"], "wrong domain", company="C Co", title="Eng", slug="thr-2-c")
+
+    result = mcp_discovery.brief_propose_edit()
+
+    assert "No proposal prepared" in result
+    assert "three citations" in result
+    assert "'onsite only' x2" in result
+    # Mechanism: nothing was rendered (so nothing could have been answered or
+    # billed), and no proposal row exists.
+    assert probe.prepared == []
+    assert user_store_module.list_brief_proposals(user["id"]) == []
+    assert len(user_store_module.list_brief_versions(user["id"])) == 1
+
+
+def test_brief_propose_edit_at_three_matching_dismissals_renders_the_prompt_quoting_them(monkeypatch):
+    """At the threshold, phase 1 renders the real `brief.propose_diff` prompt
+    with the dismissals quoted in it -- that quoting is the "no hidden
+    personalization" rule: the user has to be able to check the proposal
+    against what they actually said. Still writes nothing."""
+    user = _brief_user("brief-threshold-three")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    probe = _real_brief_service(monkeypatch)
 
     original_yaml = "level:\n  floor: staff\n"
     mcp_discovery.brief_author(body_yaml=original_yaml)
     mcp_discovery.brief_accept(version=1)
 
-    result = mcp_discovery.brief_propose_edit(diff="level:\n  floor: principal\n", rationale="pattern noticed")
+    for index, company in enumerate(("Acme", "Widget Co", "Globex")):
+        _dismissed_role(
+            user["id"], "onsite only", company=company, title="Staff Engineer", slug=f"thr-3-{index}"
+        )
 
-    assert "proposal [" in result
-    assert "does not change the active brief by itself" in result
+    result = mcp_discovery.brief_propose_edit()
+
+    assert probe.prepared == ["brief.propose_diff"], "the registered task itself must be what was rendered"
+    assert "task: brief.propose_diff" in result
+    assert "prepare_token: " in result
+    # The user's own words, and the roles they attach to, are in the prompt.
+    assert 'Acme — Staff Engineer: "onsite only"' in result
+    assert 'Widget Co — Staff Engineer: "onsite only"' in result
+    assert 'Globex — Staff Engineer: "onsite only"' in result
+    assert "brief_propose_edit_record(" in result
+    # Phase 1 writes nothing at all.
+    assert user_store_module.list_brief_proposals(user["id"]) == []
     versions = user_store_module.list_brief_versions(user["id"])
     assert len(versions) == 1, "brief_propose_edit must never create a version"
     assert versions[0]["body_yaml"] == original_yaml, "the active brief's body must be untouched"
+
+
+def test_brief_propose_edit_record_stores_the_quoted_dismissals_as_evidence(monkeypatch):
+    """The bug the empty list hid: the old tool passed `[]` for evidence, so a
+    stored proposal cited nothing. Driving the real pair end to end, the
+    persisted row's `evidence` must be non-empty and must hold the dismissals
+    the proposal rests on."""
+    user = _brief_user("brief-evidence-stored")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
+    mcp_discovery.brief_accept(version=1)
+    for index, company in enumerate(("Acme", "Widget Co", "Globex")):
+        _dismissed_role(user["id"], "onsite only", company=company, title="Staff Engineer", slug=f"ev-{index}")
+
+    prepared = mcp_discovery.brief_propose_edit()
+    token = re.search(r"prepare_token: (\S+)", prepared).group(1)
+
+    evidence = [
+        {"role": "Acme — Staff Engineer", "reason": "onsite only", "dismissed_at": "2026-12-01"},
+        {"role": "Widget Co — Staff Engineer", "reason": "onsite only", "dismissed_at": "2026-12-02"},
+        {"role": "Globex — Staff Engineer", "reason": "onsite only", "dismissed_at": "2026-12-03"},
+    ]
+    result = mcp_discovery.brief_propose_edit_record(
+        token=token, completion=_answer_propose_prompt(prepared, evidence=evidence)
+    )
+
+    assert "proposal [" in result
+    assert "does not change the active brief by itself" in result
+
+    proposals = user_store_module.list_brief_proposals(user["id"])
+    assert len(proposals) == 1
+    stored_evidence = proposals[0]["evidence"]
+    assert stored_evidence, "a proposal with no evidence is the bug this test exists for"
+    assert len(stored_evidence) == 3
+    assert {item["role"] for item in stored_evidence} == {
+        "Acme — Staff Engineer",
+        "Widget Co — Staff Engineer",
+        "Globex — Staff Engineer",
+    }
+    assert proposals[0]["diff_yaml"] == "location:\n  onsite: false\n"
+    # Still a proposal, never a version.
+    assert len(user_store_module.list_brief_versions(user["id"])) == 1
+
+    # And the review queue reads it back, rather than leaving it write-only.
+    listed = mcp_discovery.brief_list_proposals()
+    assert "evidence (3 dismissal(s) quoted)" in listed
+    assert "Acme — Staff Engineer: onsite only" in listed
+
+
+def test_brief_propose_edit_record_refuses_a_proposal_that_quotes_nothing(monkeypatch):
+    user = _brief_user("brief-evidence-empty")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
+    mcp_discovery.brief_accept(version=1)
+    for index in range(3):
+        _dismissed_role(user["id"], "onsite only", company=f"Co{index}", title="Eng", slug=f"noev-{index}")
+
+    prepared = mcp_discovery.brief_propose_edit()
+    token = re.search(r"prepare_token: (\S+)", prepared).group(1)
+
+    result = mcp_discovery.brief_propose_edit_record(
+        token=token, completion=_answer_propose_prompt(prepared, evidence=[])
+    )
+
+    assert "Not recorded" in result
+    assert "empty `evidence`" in result
+    assert user_store_module.list_brief_proposals(user["id"]) == [], "nothing may be stored for an uncited proposal"
+
+
+def test_brief_propose_edit_record_accepts_a_declined_proposal_without_writing(monkeypatch):
+    user = _brief_user("brief-evidence-declined")
+    monkeypatch.setattr(mcp_discovery, "resolve_user_id", lambda: user["id"])
+    _real_brief_service(monkeypatch)
+
+    mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
+    mcp_discovery.brief_accept(version=1)
+    for index in range(3):
+        _dismissed_role(user["id"], "onsite only", company=f"Co{index}", title="Eng", slug=f"decl-{index}")
+
+    prepared = mcp_discovery.brief_propose_edit()
+    token = re.search(r"prepare_token: (\S+)", prepared).group(1)
+
+    result = mcp_discovery.brief_propose_edit_record(
+        token=token,
+        completion=json.dumps(
+            {"has_proposal": False, "diff_yaml": None, "rationale": "the pattern is too thin", "evidence": []}
+        ),
+    )
+
+    assert "declined" in result
+    assert user_store_module.list_brief_proposals(user["id"]) == []
 
 
 def test_brief_propose_adopt_accept_closes_the_loop_end_to_end(monkeypatch):
@@ -588,8 +911,18 @@ def test_brief_propose_adopt_accept_closes_the_loop_end_to_end(monkeypatch):
     assert active["body_yaml"] == original_yaml
     assert len(user_store_module.list_brief_versions(user["id"])) == 1
 
-    diff_text = "domain:\n  core: platform infrastructure\n"
-    propose_result = mcp_discovery.brief_propose_edit(diff=diff_text, rationale="user asked to pivot domains")
+    for index, company in enumerate(("Acme", "Widget Co", "Globex")):
+        _dismissed_role(
+            user["id"], "domain mismatch", company=company, title="Staff Engineer", slug=f"loop-{index}"
+        )
+    prepared = mcp_discovery.brief_propose_edit()
+    propose_result = mcp_discovery.brief_propose_edit_record(
+        token=re.search(r"prepare_token: (\S+)", prepared).group(1),
+        completion=_answer_propose_prompt(
+            prepared,
+            evidence=[{"role": f"{company} — Staff Engineer", "reason": "domain mismatch"} for company in ("Acme", "Widget Co", "Globex")],
+        ),
+    )
     proposal_id = _extract_int(propose_result, r"proposal \[(\d+)\]")
 
     proposals = user_store_module.list_brief_proposals(user["id"])
@@ -654,7 +987,15 @@ def test_brief_list_proposals_filters_by_status(monkeypatch):
 
     mcp_discovery.brief_author(body_yaml="level:\n  floor: staff\n")
     mcp_discovery.brief_accept(version=1)
-    propose_result = mcp_discovery.brief_propose_edit(diff="level:\n  floor: principal\n", rationale="r1")
+    for index in range(3):
+        _dismissed_role(user["id"], "too junior", company=f"Co{index}", title="Eng", slug=f"list-{index}")
+    prepared = mcp_discovery.brief_propose_edit()
+    propose_result = mcp_discovery.brief_propose_edit_record(
+        token=re.search(r"prepare_token: (\S+)", prepared).group(1),
+        completion=_answer_propose_prompt(
+            prepared, evidence=[{"role": f"Co{index} — Eng", "reason": "too junior"} for index in range(3)]
+        ),
+    )
     proposal_id = _extract_int(propose_result, r"proposal \[(\d+)\]")
 
     all_proposals = mcp_discovery.brief_list_proposals()
@@ -768,12 +1109,37 @@ def test_fit_record_surfaces_a_run_id_mismatch(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _posting_body(prefix: str = "", min_chars: int = 0) -> str:
+    """A body long enough to clear `settings.discover_min_extracted_text_chars`.
+
+    Every ingest path now refuses a stub under that floor (guardrails with
+    nothing to read have not passed anything), so a test about a guardrail
+    verdict has to supply a body a real posting would have -- otherwise it
+    would be asserting the floor by accident and never reach the guardrail.
+
+    `min_chars` is for the Dice hydration tests: `hydrate_stub_body` keeps the
+    provider's preview when the fetched page parses to no more text than it,
+    so a test that needs hydration to actually happen must hand back a page
+    longer than Dice's ~500-character summary.
+    """
+    body = prefix + (
+        "We are hiring a staff engineer to own our event-driven order pipeline: the Kafka topics "
+        "behind it, the Kubernetes platform it runs on, and the Postgres schemas it writes. You "
+        "will set the technical direction for a team of six, review designs across the platform "
+        "group, and carry the on-call rotation with them. "
+    )
+    floor = max(settings.discover_min_extracted_text_chars + 50, min_chars)
+    while len(body) < floor:
+        body += "Responsibilities include mentoring, design review and incident follow-up. "
+    return body
+
+
 def test_ingest_posting_refuses_a_clearance_gated_posting_and_never_saves(monkeypatch):
     stub = {
         "title": "Staff Engineer",
         "company": "Acme",
         "url": "https://acme.example.com/jobs/1",
-        "description_text": "Must hold an active TS/SCI clearance.",
+        "description_text": _posting_body("Must hold an active TS/SCI clearance. "),
         "declared_remote_mode": "remote",
         "source_domain": "acme.example.com",
     }
@@ -795,6 +1161,51 @@ def test_ingest_posting_refuses_a_clearance_gated_posting_and_never_saves(monkey
 
     assert "Refused to save" in result
     assert "TS/SCI" in result
+    # Rejected by the guardrail, not by the minimum-body floor -- this posting
+    # has a real body, so the exclusion is what stopped it.
+    assert "no posting body to filter" not in result
+
+
+def test_ingest_posting_refuses_a_page_that_parsed_to_almost_nothing_and_never_saves(monkeypatch):
+    """P5: `ingest_posting` had no minimum-body floor, so a page that parses to
+    almost nothing was saved having passed guardrails that had nothing to
+    read -- exactly the vacuity `ingest_jobs` already refused. Same threshold,
+    same honest refusal, and the advice must NOT be "fetch it again": this
+    server just did."""
+    stub = {
+        "title": "Staff Engineer",
+        "company": "Acme",
+        "url": "https://acme.example.com/jobs/3",
+        "description_text": "Apply now.",
+        "declared_remote_mode": "remote",
+        "source_domain": "acme.example.com",
+    }
+    monkeypatch.setattr(mcp_discovery, "fetch_and_normalize_posting", lambda url, user_id=None: stub)
+
+    guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
+
+    class _Catalog:
+        body_guardrails = guardrails
+
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: _Catalog())
+
+    def _must_not_save(*args, **kwargs):
+        raise AssertionError("a posting with no readable body must never be saved")
+
+    monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+
+    # The mechanism this test exists for: these guardrails DO see this stub and
+    # report nothing, purely because there is almost no text -- which is what
+    # made the old save look filtered.
+    assert blocking_body_matches(stub, guardrails) == []
+
+    result = mcp_discovery.ingest_posting("https://acme.example.com/jobs/3")
+
+    assert "no posting body to filter" in result
+    assert f"need {settings.discover_min_extracted_text_chars}" in result
+    assert "fetching it again will not help" in result
+    assert "company_add('Acme')" in result
+    assert "ingested [" not in result
 
 
 def test_ingest_posting_saves_a_clean_posting(monkeypatch):
@@ -802,7 +1213,7 @@ def test_ingest_posting_saves_a_clean_posting(monkeypatch):
         "title": "Staff Backend Engineer",
         "company": "Acme",
         "url": "https://acme.example.com/jobs/2",
-        "description_text": "Build our event-driven order pipeline in Kafka.",
+        "description_text": _posting_body(),
         "declared_remote_mode": "remote",
         "source_domain": "acme.example.com",
         "apply_url": "https://acme.example.com/jobs/2/apply",
@@ -850,7 +1261,7 @@ def test_ingest_posting_persists_the_json_ld_req_id_to_the_saved_role_and_its_si
         "title": "Staff Platform Engineer",
         "company": "Acme",
         "url": "https://acme.example.com/jobs/42",
-        "description_text": "Own our Kubernetes platform.",
+        "description_text": _posting_body("Own our Kubernetes platform. "),
         "declared_remote_mode": "remote",
         "source_domain": "acme.example.com",
         "apply_url": "https://acme.example.com/jobs/42/apply",
@@ -893,6 +1304,34 @@ def _dice_summary(prefix: str = "") -> str:
         "the Kubernetes platform it runs on, and the Kafka topics behind it. Strong experience wi"
     )
     return body + " Additional responsibilities include on-call rotation and mentoring." * 4
+
+
+def _dice_page(body: str) -> str:
+    """A `detailsPageUrl` page as `posting_extractor` would see it."""
+    return (
+        "<html><head><title>Senior Platform Engineer at Widget Co</title>"
+        '<meta property="og:site_name" content="Widget Co"></head>'
+        f"<body><main><h1>Senior Platform Engineer</h1><p>{body}</p></main></body></html>"
+    )
+
+
+def _dice_fetch(monkeypatch, body: str = ""):
+    """Stand in for the hydration fetch of Dice's `detailsPageUrl`.
+
+    Patched on `job_api_provider`, where `hydrate_stub_body` actually calls it,
+    so the test drives the real fetch+parse path with only the HTTP GET faked
+    -- and so no Dice test reaches the network.
+    """
+    fetched: list[str] = []
+
+    def _fetch(url, timeout=20):
+        fetched.append(url)
+        if body == "":
+            raise requests.RequestException("connection refused")
+        return _dice_page(body)
+
+    monkeypatch.setattr(job_api_provider, "fetch_posting_html", _fetch)
+    return fetched
 
 
 def _dice_job(**overrides) -> dict:
@@ -964,9 +1403,53 @@ def test_ingest_jobs_refuses_a_bodyless_indeed_result_for_the_no_body_reason(mon
     assert "ingest_posting(https://to.indeed.com" not in result
 
 
+def test_ingest_jobs_refuses_a_dice_job_whose_fetched_body_states_a_clearance_the_preview_hid(monkeypatch):
+    """P4, the defect this group exists for: Dice's `summary` is a ~500-char
+    preview cut mid-word, so an exclusion stated BELOW that truncation was
+    invisible and the job saved looking filtered. The guardrails must now read
+    the hydrated page.
+
+    Asserted at the mechanism level, three ways: the preview on its own is
+    genuinely clean under these same guardrails (so the refusal cannot come
+    from the preview), the fetch of `detailsPageUrl` actually happened, and
+    `save_or_merge_discovered_role_for_user` raises if reached."""
+    guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
+
+    class _Catalog:
+        body_guardrails = guardrails
+
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: _Catalog())
+
+    def _must_not_save(*args, **kwargs):
+        raise AssertionError("a clearance-gated Dice posting must never be saved")
+
+    monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+
+    job = _dice_job()  # its summary is clean; the clearance is further down the page
+    fetched = _dice_fetch(
+        monkeypatch,
+        body=_posting_body("This position requires an active TS/SCI clearance with polygraph. ", min_chars=1200),
+    )
+
+    # The mechanism: on Dice's own preview these guardrails report nothing, so
+    # a pass here would have been a pass on the preview, not on the posting.
+    preview_stub = normalize_dice_job(job)
+    assert len(preview_stub["description_text"]) >= settings.discover_min_extracted_text_chars
+    assert blocking_body_matches(preview_stub, guardrails) == []
+
+    result = mcp_discovery.ingest_jobs("dice", [job])
+
+    assert fetched == [job["detailsPageUrl"]], "the real posting body was never fetched"
+    assert "Refused to save" in result
+    assert "TS/SCI" in result
+    assert "ingested [" not in result
+
+
 def test_ingest_jobs_still_runs_the_body_guardrails_on_a_dice_job_with_a_body(monkeypatch):
     """Parity with the ATS sweep is unchanged by the no-body refusal: a Tier B
-    job that DOES have a body is still rejected by the hard exclusions."""
+    job that DOES have a body is still rejected by the hard exclusions -- here
+    on the preview itself, because the hydration fetch failed and the preview
+    is what the guardrails were left with."""
     guardrails = BodyGuardrails.from_patterns([r"TS/SCI"], [])
 
     class _Catalog:
@@ -978,6 +1461,7 @@ def test_ingest_jobs_still_runs_the_body_guardrails_on_a_dice_job_with_a_body(mo
         raise AssertionError("a clearance-gated Tier B posting must never be saved")
 
     monkeypatch.setattr(mcp_discovery, "save_or_merge_discovered_role_for_user", _must_not_save)
+    _dice_fetch(monkeypatch)  # fetch fails -> fall back to the preview
 
     job = _dice_job(summary=_dice_summary("Must hold an active TS/SCI clearance. "))
 
@@ -989,11 +1473,32 @@ def test_ingest_jobs_still_runs_the_body_guardrails_on_a_dice_job_with_a_body(mo
     assert "no posting body to filter" not in result
 
 
-def test_ingest_jobs_refuses_a_dice_job_whose_summary_is_too_short_and_points_at_ingest_posting(monkeypatch):
-    """Dice's summary is a truncated preview, and a short one is not enough
-    text to judge. dice.com IS fetchable, so the refusal routes the session to
-    ingest_posting on the real posting URL rather than to company_add."""
+def test_ingest_jobs_says_so_when_a_dice_body_could_not_be_hydrated(monkeypatch):
+    """Falling back to the preview is allowed; doing it silently is not. A job
+    saved after a failed hydration has only been filtered as far as Dice's
+    truncation, and the response has to say that."""
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+    fetched = _dice_fetch(monkeypatch)  # raises -> preview retained
+
+    result = mcp_discovery.ingest_jobs("dice", [_dice_job(id="dice-guid-nohydrate")])
+
+    assert fetched, "hydration was not even attempted"
+    role_id = _extract_int(result, r"ingested \[(\d+)\]")
+    saved = user_store_module.get_discovered_role_for_user(4242, role_id)
+    # The preview really is what got stored and filtered...
+    assert saved["raw_text"] == _dice_summary()
+    # ...and the response says exactly that rather than reading like a clean pass.
+    assert "truncated preview only" in result
+    assert "fetch failed" in result
+
+
+def test_ingest_jobs_refuses_a_dice_job_whose_summary_is_too_short_and_says_the_fetch_failed(monkeypatch):
+    """Dice's summary is a truncated preview, and a short one is not enough
+    text to judge. With hydration already attempted and failed, the refusal
+    must not advise `ingest_posting` on the URL this server just failed to
+    fetch -- it points at the employer's own careers page instead."""
+    monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+    _dice_fetch(monkeypatch)  # fetch fails
 
     def _must_not_save(*args, **kwargs):
         raise AssertionError("a stub with too little body must never be saved")
@@ -1003,11 +1508,15 @@ def test_ingest_jobs_refuses_a_dice_job_whose_summary_is_too_short_and_points_at
     result = mcp_discovery.ingest_jobs("dice", [_dice_job(summary="Distributed systems work.")])
 
     assert "no posting body to filter" in result
-    assert "ingest_posting(https://www.dice.com/job-detail/" in result
+    assert "Hydrating the body was attempted and did not help" in result
+    assert "company_add('Widget Co')" in result
+    assert "ingest_posting(https://www.dice.com/job-detail/" not in result
 
 
 def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(monkeypatch):
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+    hydrated_body = _posting_body("Own the platform. ", min_chars=1200)
+    _dice_fetch(monkeypatch, body=hydrated_body)
 
     result = mcp_discovery.ingest_jobs("dice", [_dice_job()])
 
@@ -1019,6 +1528,11 @@ def test_ingest_jobs_saves_a_clean_dice_job_through_the_shared_persistence_path(
     # entirely -- an empty canonical_url here is what dedupe keys on.
     assert saved["canonical_url"].startswith("https://www.dice.com/job-detail/")
     assert saved["remote_mode"] == "remote"
+    # What got stored is the hydrated body, not Dice's preview -- so a later
+    # `discover_role` shows the posting, and freshness hashes the real text.
+    assert "Own the platform." in saved["raw_text"]
+    assert saved["raw_text"] != _dice_summary()
+    assert "truncated preview only" not in result
 
     sightings = user_store_module.list_role_sightings(role_id)
     assert sightings[-1]["source"] == "session_ingest_dice"
@@ -1029,6 +1543,7 @@ def test_ingest_jobs_accepts_the_whole_dice_response_envelope(monkeypatch):
     """Dice returns `{"data": [...], "metadata": {...}}` -- the session should
     be able to hand that over as it came back."""
     monkeypatch.setattr(mcp_discovery, "_catalog_guardrails", lambda: None)
+    _dice_fetch(monkeypatch, body=_posting_body(min_chars=1200))
 
     result = mcp_discovery.ingest_jobs(
         "dice",
@@ -1309,6 +1824,155 @@ def test_company_evidence_get_reports_an_unknown_company_plainly(monkeypatch):
     result = mcp_discovery.company_evidence_get("Totally Untracked Corp")
 
     assert "No tracked company" in result
+
+
+# ---------------------------------------------------------------------------
+# P6: company evidence was written and never read back -- asking the same
+# question twice re-fetched and re-answered from scratch, and the 180-day
+# staleness marking `list_company_evidence` produces went unused.
+# ---------------------------------------------------------------------------
+
+
+def _record_evidence(company: str, question: str, answer: str, *, captured_at: str) -> dict:
+    row = user_store_module.upsert_company(company, added_by="session")
+    user_store_module.record_company_evidence(
+        row["id"],
+        question,
+        answer,
+        "https://evidence.example.com/page",
+        kind="stated",
+        quote="The page said so.",
+        confidence=0.8,
+        captured_at=captured_at,
+    )
+    return row
+
+
+def test_web_research_surfaces_already_recorded_evidence_before_any_fetching(monkeypatch):
+    """The first call (no urls) is where re-asking is cheapest to avoid: it
+    must hand back what `company_research_record` already stored for this
+    company and question -- without fetching anything or building an LLM
+    service."""
+    question = "Do they allow Claude Code in interviews?"
+    _record_evidence(
+        "Recall Co", question, "Yes, they allow AI assistants.", captured_at="2026-12-01T00:00:00+00:00"
+    )
+
+    def _must_not_fetch(*args, **kwargs):
+        raise AssertionError("web_research must not fetch anything on the no-urls call")
+
+    monkeypatch.setattr(mcp_discovery, "fetch_posting_html", _must_not_fetch)
+    monkeypatch.setattr(
+        mcp_discovery,
+        "get_llm_service",
+        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+    )
+
+    result = mcp_discovery.web_research(question, budget=3, company="Recall Co")
+
+    assert "ALREADY RECORDED for Recall Co" in result
+    assert "Yes, they allow AI assistants." in result
+    # The row itself is not marked stale (the header explains the marker).
+    assert "[stated] [STALE]" not in result
+    # Not decided for the session: it is still told how to go and look again.
+    assert "has no web search" in result
+    assert "that is your call" in result
+
+
+def test_web_research_shows_a_stale_hit_rather_than_suppressing_it(monkeypatch):
+    """A 180-day-plus answer is not retracted and not hidden: it is handed
+    back carrying its `stale` flag, because whether it still holds is the
+    session's call, not this server's."""
+    question = "Do they port I-140 priority dates?"
+    _record_evidence(
+        "Stale Signal Co",
+        question,
+        "They did in 2024, per their old FAQ.",
+        captured_at="2025-01-01T00:00:00+00:00",
+    )
+
+    fetched = []
+
+    def _fetch(url):
+        fetched.append(url)
+        return "<html><body><p>Our immigration FAQ was updated this year.</p></body></html>"
+
+    monkeypatch.setattr(mcp_discovery, "fetch_posting_html", _fetch)
+
+    captured = {}
+
+    class _FakeLLM:
+        def prepare_task(self, task_id, **kwargs):
+            captured["task_id"] = task_id
+            return _prepared(200, task_id=task_id)
+
+    monkeypatch.setattr(mcp_discovery, "get_llm_service", lambda: _FakeLLM())
+
+    result = mcp_discovery.web_research(
+        question,
+        budget=1,
+        urls=["https://stalesignal.example.com/faq"],
+        company="Stale Signal Co",
+    )
+
+    assert "[stated] [STALE]" in result, "a stale row must carry its marker, not be silently equal to a fresh one"
+    assert "They did in 2024" in result
+    # And the fresh prompt is still prepared -- a stale hit does not short-circuit.
+    assert fetched == ["https://stalesignal.example.com/faq"]
+    assert captured["task_id"] == "company.evidence"
+    assert "task: company.evidence" in result
+
+
+def test_web_research_ignores_evidence_recorded_for_a_different_question(monkeypatch):
+    """The lookup is per company AND question. An answer about the interview
+    loop must not be surfaced as if it answered an immigration question."""
+    _record_evidence(
+        "Mismatch Co",
+        "What's the interview loop like?",
+        "Four rounds, all technical.",
+        captured_at="2026-12-01T00:00:00+00:00",
+    )
+
+    monkeypatch.setattr(
+        mcp_discovery,
+        "get_llm_service",
+        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+    )
+
+    result = mcp_discovery.web_research(
+        "Do they port I-140 priority dates?", budget=2, company="Mismatch Co"
+    )
+
+    assert "ALREADY RECORDED" not in result
+    assert "Four rounds" not in result
+    assert "has no web search" in result
+
+
+def test_web_research_matches_a_rephrasing_of_the_same_question_and_prints_what_was_stored(monkeypatch):
+    """Case, whitespace and a trailing question mark are not the question. A
+    near-identical rephrasing counts as a hit -- and the STORED wording is
+    printed, so a loose match is visible rather than passed off as the
+    question that was asked."""
+    _record_evidence(
+        "Rephrase Co",
+        "Do they allow Claude Code in interviews?",
+        "Yes, with disclosure.",
+        captured_at="2026-12-01T00:00:00+00:00",
+    )
+
+    monkeypatch.setattr(
+        mcp_discovery,
+        "get_llm_service",
+        lambda: (_ for _ in ()).throw(AssertionError("must not build an LLM service before urls are supplied")),
+    )
+
+    result = mcp_discovery.web_research(
+        "do they allow claude code in interviews", budget=2, company="Rephrase Co"
+    )
+
+    assert "ALREADY RECORDED for Rephrase Co" in result
+    assert "Do they allow Claude Code in interviews?" in result, "the stored wording must be shown verbatim"
+    assert "Yes, with disclosure." in result
 
 
 # ---------------------------------------------------------------------------
