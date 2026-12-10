@@ -158,6 +158,45 @@ document's version, so it is paid once and reused for every role in the sweep.
 
 ---
 
+## Known limitations
+
+What is deliberately not done, and what exists but is not wired. Where a test
+pins the entry, it is named, so the entry cannot quietly become false.
+
+- **`prepare_role_fit` cannot run without an API key.** It must run
+  `resume.parse` and `jd.analyze` itself before it can render `fit.evaluate`.
+  The keyless route is `resumable.start_fit`, which suspends on all three; the
+  MCP tools use it. `test_northstar_e2e.py::test_prepare_role_fit_cannot_complete_keyless`.
+- **Indeed results are all refused.** Indeed returns markdown with no job body,
+  and a bodyless stub passes the exclusion filters vacuously — no text looks
+  the same as no blockers. `ingest_jobs` refuses it and points at `company_add`.
+  `test_ingest_jobs_refuses_a_bodyless_indeed_result_for_the_no_body_reason`.
+- **Dice guardrails read about 500 characters.** Its `summary` is a preview cut
+  mid-word, so a clearance requirement stated below the cut is invisible.
+  Hydrating through `ingest_posting(detailsPageUrl)` would close it and is not
+  enforced. `test_dice_truncated_summary_is_measured_against_the_real_threshold`.
+- **Tier C `req_id` depends on the board.** It is read from schema.org JSON-LD
+  `identifier`: present on Ashby (checked against one live board), absent on
+  Lever, unavailable on Greenhouse and SmartRecruiters, which render
+  client-side. Those last two are covered by the Tier A feed, which carries its
+  own id. It is never derived from the URL — that would invent a repost the
+  moment the URL changed. `test_posting_extractor.py::test_extract_posting_from_html_has_no_identifier_when_json_ld_omits_it`.
+- **Freshness gives evidence, never a ghost-job verdict.** Sighting metadata
+  cannot tell a slow-to-fill req from evergreen pipeline theatre, and once a
+  boolean exists callers treat it as ground truth and stop reading the evidence.
+  `test_freshness.py::test_no_function_returns_a_verdict_shaped_key` and
+  `test_module_source_has_no_verdict_field_names` enforce it.
+- **Scheduled sweeps are not built.** No scheduler, no digest. Gated on the
+  discovery tiers being in real use first; that gate is not met.
+- **The browser deep links were never run through a real Google sign-in.**
+  `/discover/role/{id}` and `/tailor/run/{run_id}` were exercised by hand with a
+  locally minted session. No browser test covers either route (the Playwright
+  suites cover the Tailor form).
+- **`companies.last_polled_at` is never written.** `set_company_polled` exists
+  and is called only by a test, so nothing can tell when a feed was last swept.
+
+---
+
 ## Tests
 
 585 passing. The ones that encode a decision rather than a behaviour:
