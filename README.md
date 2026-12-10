@@ -16,15 +16,14 @@ An AI-powered resume tailoring and job application assistant that helps you:
 - **Application tracking** – SQLite-backed application tracker
 - **Change logging** – Markdown diffs of resume changes
 - **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude)
-- **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/northstar_discovery.md](docs/northstar_discovery.md))
-- **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/northstar_discovery.md](docs/northstar_discovery.md))
-- **Skills** – File-backed prompts in `skills/` ([docs/SKILLS.md](docs/SKILLS.md))
-- **Path B (optional)** – Conversational agent ([docs/AGENT.md](docs/AGENT.md))
+- **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+- **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+- **Prompt library** – one Markdown file per LLM task, each declaring its model tier ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 - **Prompt learning** – Improve prompts from user feedback (see [Prompt learning](#prompt-learning) below)
 
 ## Quick Start
 
-**First time?** See [Bootstrap](docs/BOOTSTRAP.md) for step-by-step setup.
+**How it works:** see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Prerequisites
 
@@ -87,7 +86,7 @@ So: **better LLM → better understanding and more reliable edits**; the app sup
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **Drive API** and **Docs API**.
 2. Create **OAuth 2.0** credentials (Web application).
-3. Add redirect URI: `http://localhost:8000/api/auth/google/callback`.
+3. Add redirect URI: `http://localhost:8001/api/auth/google/callback`.
 4. In **OAuth consent screen**, add scopes: `drive`, `documents`, `userinfo.email`, `userinfo.profile`. Add test users if the app is in Testing mode.
 5. In `.env`:
    ```env
@@ -117,7 +116,7 @@ make ui
 ```
 
 Then open **http://localhost:3000**.  
-To run them separately: `make api` (port 8000) and `make frontend` (port 3000).
+To run them separately: `make api` (port 8001) and `make frontend` (port 3000).
 
 **Alternative UI:**  
 - CLI only: see below.
@@ -145,7 +144,7 @@ python main.py search "company name"
 ### Environment variables
 
 **LLM**  
-- `LLM_PROVIDER` – `ollama` | `groq` | `openai` | `anthropic`  
+- `LLM_PROVIDER` – `ollama` | `groq` | `openai` | `anthropic` | `taut` (tiered routing + per-call cost accounting)  
 - Groq: `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_TEMPERATURE`, `GROQ_TOP_P`, `GROQ_MAX_TOKENS`  
 - Ollama: `OLLAMA_MODEL`  
 - OpenAI: `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TEMPERATURE`, `OPENAI_TOP_P`, `OPENAI_MAX_TOKENS`  
@@ -153,7 +152,7 @@ python main.py search "company name"
 
 **Google (optional for Web UI)**  
 - `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`  
-- `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8000/api/auth/google/callback`)  
+- `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8001/api/auth/google/callback`)  
 - `SESSION_SECRET_KEY`  
 - Legacy: `GOOGLE_FOLDER_ID`, `RESUME_DOC_ID`
 
@@ -161,7 +160,7 @@ python main.py search "company name"
 - `DISCOVER_ENABLED` – `true`/`false` (default `false`)
 - `DISCOVER_PROVIDER` – `ats_api` for the curated public-ATS catalog (default `none`)
 - `RESUME_AGENT_USER_EMAIL` – disambiguates the local user for the `northstar-jobs` MCP server when more than one is signed in
-- See [docs/northstar_discovery.md](docs/northstar_discovery.md) for the full tool surface and how to register the MCP server
+- See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 **Chrome extension**  
 - To use the [Chrome extension](chrome_extension/README.md) (evaluate fit from any job page), add your extension origin to CORS:  
@@ -171,7 +170,8 @@ python main.py search "company name"
 **Other**  
 - `APPLICATION_DB_PATH`, `MEMORY_FILE`, `LOG_FILE`  
 - `LLM_CACHE_SIZE`, `LLM_MAX_RETRIES`, `LLM_RETRY_DELAY`  
-- `JD_EXTRACTION_TIMEOUT`, `JD_EXTRACTION_MAX_RETRIES`, `JD_TEXT_LIMIT`  
+- `JD_EXTRACTION_TIMEOUT`, `JD_TEXT_LIMIT`
+- `TAILORING_VALIDATION_MODE` – `rules` (default) | `full` | `off`  
 - `GOOGLE_API_TIMEOUT`
 
 ## Testing
@@ -182,9 +182,8 @@ pytest tests/ -v
 
 **Test layout**
 
-- **Unit / API:** `test_backend_api_integration.py`, `test_workflow_integration.py`, `test_cache_integration.py`, `test_llm_service.py`, `test_memory.py`, etc.
-- **E2E (real APIs):** `test_integration_e2e.py` – needs `GROQ_API_KEY` and optionally Google credentials. Run with:  
-  `INTEGRATION_TESTS=true pytest tests/test_integration_e2e.py -v -s`
+- **Decisions, not just behaviour:** `test_task_registry.py` (model-tier policy over every task), `test_validation.py` (grounding rules), `test_pipelines.py` (step ordering and cost), `test_brief_service.py` (a brief clause removes roles)
+- **E2E (real APIs):** `test_northstar_e2e.py`, `test_integration_e2e.py` – needs provider credentials
 - **React UI (Playwright):** `test_frontend_playwright.py` – start backend and frontend (`make api`, `make frontend`), then:  
   `UI_TESTS=true pytest tests/test_frontend_playwright.py -v`
 
@@ -208,15 +207,15 @@ resume-agent/
 │   ├── main.py
 │   └── routers/            # health, auth, applications, google_drive
 ├── resume_agent/
-│   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, review, etc.
-│   ├── agent/              # mcp_discovery.py (northstar-jobs MCP server); Path B: mcp_skills.py (optional)
-│   ├── skills/             # Loader for file-backed prompts
-│   ├── services/            # LLM, workflow, discovery (resume_agent/services/discovery/)
-│   ├── prompts/            # Templates (thin wrapper over skills), intensity
-│   ├── pipelines/          # Fit/tailor/publish pipelines, session-suspend/resume (resumable.py)
+│   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, quality
+│   ├── agent/              # mcp_discovery.py (northstar-jobs MCP server), google_login.py
+│   ├── llm/                # Task registry, pipeline engine, session executor
+│   ├── prompts/library/    # One Markdown file per LLM task (tier declared in frontmatter)
+│   ├── pipelines/          # Fit/tailor/publish, session suspend/resume (resumable.py)
+│   ├── validation/         # Deterministic grounding rules
+│   ├── services/           # LLM, brief, discovery (services/discovery/)
 │   ├── storage/, tracking/, utils/, config.py
-├── skills/                 # Manifest + SKILL.md per skill
-├── docs/                   # BOOTSTRAP.md, use_case.md, SKILLS.md, AGENT.md, northstar_discovery.md
+├── docs/ARCHITECTURE.md    # The design doc
 ├── frontend/                # React (Vite) UI
 ├── tests/
 ├── main.py                 # CLI entry
@@ -228,7 +227,7 @@ resume-agent/
 ## Troubleshooting
 
 **Google OAuth**  
-- *redirect_uri_mismatch* – Use exactly `http://localhost:8000/api/auth/google/callback` in Cloud Console and `.env`.  
+- *redirect_uri_mismatch* – Use exactly `http://localhost:8001/api/auth/google/callback` in Cloud Console and `.env`.  
 - *Access blocked / invalid request* – Add test users in OAuth consent screen; add required scopes.  
 - *deleted_client* – Remove `token.json` and re-run file-based auth if using legacy flow.
 

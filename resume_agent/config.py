@@ -105,14 +105,7 @@ class Settings(BaseSettings):
     resume_recommended_max_words: int = Field(800, validation_alias=AliasChoices('RESUME_RECOMMENDED_MAX_WORDS'))
     
     # ATS Scoring Configuration
-    ats_min_score: int = Field(70, validation_alias=AliasChoices('ATS_MIN_SCORE'))  # Minimum acceptable ATS score
     ats_scoring_min_fit_score: int = Field(6, validation_alias=AliasChoices('ATS_SCORING_MIN_FIT_SCORE'))  # Below this fit score, skip ATS scoring
-    ats_table_penalty: int = Field(20, validation_alias=AliasChoices('ATS_TABLE_PENALTY'))
-    ats_missing_sections_penalty: int = Field(15, validation_alias=AliasChoices('ATS_MISSING_SECTIONS_PENALTY'))
-    ats_short_penalty: int = Field(10, validation_alias=AliasChoices('ATS_SHORT_PENALTY'))
-    ats_long_penalty: int = Field(5, validation_alias=AliasChoices('ATS_LONG_PENALTY'))
-    ats_missing_header_penalty: int = Field(10, validation_alias=AliasChoices('ATS_MISSING_HEADER_PENALTY'))
-    ats_missing_contact_penalty: int = Field(10, validation_alias=AliasChoices('ATS_MISSING_CONTACT_PENALTY'))
     
     # Resume Parser Configuration
     resume_header_max_lines: int = Field(8, validation_alias=AliasChoices('RESUME_HEADER_MAX_LINES'))
@@ -120,10 +113,7 @@ class Settings(BaseSettings):
     
     # Tailoring Configuration
     tailoring_intensity_default: str = Field("medium", validation_alias=AliasChoices('TAILORING_INTENSITY_DEFAULT'))
-    tailoring_allowed_intensities: str = Field("light,medium,heavy", validation_alias=AliasChoices('TAILORING_ALLOWED_INTENSITIES'))
     tailoring_validation_mode: str = Field('rules', validation_alias=AliasChoices('TAILORING_VALIDATION_MODE'))
-    quality_auto_run_if_missing: bool = Field(False, validation_alias=AliasChoices('QUALITY_AUTO_RUN_IF_MISSING'))
-    quality_low_score_threshold: int = Field(70, validation_alias=AliasChoices('QUALITY_LOW_SCORE_THRESHOLD'))
 
 
 
@@ -136,7 +126,6 @@ class Settings(BaseSettings):
     # Discover roles configuration
     discover_enabled: bool = Field(False, validation_alias=AliasChoices('DISCOVER_ENABLED'))
     discover_provider: str = Field("none", validation_alias=AliasChoices('DISCOVER_PROVIDER'))
-    discover_source_config_path: str = Field("config/discovery_sources.yml", validation_alias=AliasChoices('DISCOVER_SOURCE_CONFIG_PATH'))
     discover_ats_feed_ttl_minutes: int = Field(30, validation_alias=AliasChoices('DISCOVER_ATS_FEED_TTL_MINUTES'))
     discover_max_hydration_fetches: int = Field(400, validation_alias=AliasChoices('DISCOVER_MAX_HYDRATION_FETCHES'))
     discover_max_provider_postings: int = Field(2000, validation_alias=AliasChoices('DISCOVER_MAX_PROVIDER_POSTINGS'))
@@ -164,10 +153,10 @@ class Settings(BaseSettings):
     # tag cannot accidentally select the whole harvested catalog.
     discover_bookkeeping_tags: str = Field("harvested,resolved", validation_alias=AliasChoices('DISCOVER_BOOKKEEPING_TAGS'))
     discover_role_expansion_version: str = Field("v1", validation_alias=AliasChoices('DISCOVER_ROLE_EXPANSION_VERSION'))
+    discover_source_config_path: Optional[str] = Field(None, validation_alias=AliasChoices('DISCOVER_SOURCE_CONFIG_PATH'))  # read via resolved_discover_source_config_path
     
     # API Configuration
     api_cors_origins: str = Field("http://localhost:3000,http://localhost:5173", validation_alias=AliasChoices('API_CORS_ORIGINS'))
-    api_max_request_size: int = Field(10485760, validation_alias=AliasChoices('API_MAX_REQUEST_SIZE'))  # 10MB default
     
     # Google OAuth Configuration (for web UI login)
     google_oauth_client_id: Optional[str] = Field(None, validation_alias=AliasChoices('GOOGLE_OAUTH_CLIENT_ID'))

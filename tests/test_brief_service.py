@@ -577,3 +577,137 @@ def test_session_propose_diff_model_declines_returns_none():
     )
 
     assert proposal is None
+
+
+def test_active_compiled_reads_the_persisted_criteria_without_a_model_call(monkeypatch):
+    """The brief's hard filters must be enforceable on every sweep.
+
+    `record_compiled_brief` already persists the compiled form, so enforcement
+    needs no compile at search time.
+    """
+    from unittest.mock import Mock
+
+    from resume_agent.services import brief_service as bs
+
+    llm = Mock()
+    service = bs.BriefService(llm_service=llm)
+    monkeypatch.setattr(
+        bs.user_store,
+        "get_active_brief",
+        # The real shape: what record_compiled_brief persisted, i.e. compiled.raw.
+        lambda _uid: {"version": 3, "derived_criteria": COMPILE_PAYLOAD},
+    )
+
+    compiled = service.get_active_compiled(7)
+
+    assert compiled is not None
+    assert compiled.seniority == "staff"
+    llm.run_task.assert_not_called()
+    llm.prepare_task.assert_not_called()
+
+
+def test_active_compiled_is_none_when_the_brief_was_never_compiled(monkeypatch):
+    """A search must still run; it just cannot filter on uncompiled clauses."""
+    from unittest.mock import Mock
+
+    from resume_agent.services import brief_service as bs
+
+    service = bs.BriefService(llm_service=Mock())
+    monkeypatch.setattr(
+        bs.user_store, "get_active_brief", lambda _uid: {"version": 1, "derived_criteria": {}}
+    )
+
+    assert service.get_active_compiled(7) is None
+
+
+def test_active_compiled_survives_unreadable_criteria(monkeypatch):
+    from unittest.mock import Mock
+
+    from resume_agent.services import brief_service as bs
+
+    service = bs.BriefService(llm_service=Mock())
+    monkeypatch.setattr(
+        bs.user_store,
+        "get_active_brief",
+        lambda _uid: {"version": 2, "derived_criteria": {"seniority": object()}},
+    )
+
+    assert service.get_active_compiled(7) is None
+
+
+def test_a_brief_clause_actually_removes_roles_from_a_sweep(monkeypatch):
+    """The point of the brief: a clause the user wrote drops roles.
+
+    The compiled brief was previously stored and never consulted by a search,
+    so "no management titles" shaped the query at most and filtered nothing.
+    """
+    from unittest.mock import Mock
+
+    from resume_agent.services import brief_service as bs
+    from resume_agent.services.discover_roles_service import (
+        DiscoverRolesService,
+        DiscoverSearchCriteria,
+    )
+
+    compiled = bs._compiled_brief_from_payload(COMPILE_PAYLOAD)
+
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    service.cache = Mock(peek=Mock(return_value=None), sweep_expired=Mock(), put=Mock())
+    service.provider = Mock(name_="test")
+    service.ensure_available = lambda: None
+    service._expiry = lambda _h: None
+    service._query_cache_key = lambda *a: "k"
+    service._rank_role = lambda role, n: (1.0, [], [])
+    service._enrich_roles = lambda ranked: ranked
+    service._search_ats_structured = lambda n: [
+        {"job_title": "Staff Software Engineer", "company": "Acme", "raw_text": "kafka distributed systems"},
+        {"job_title": "Engineering Manager", "company": "Acme", "raw_text": "lead a team"},
+    ]
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.save_or_merge_discovered_role_for_user",
+        lambda _uid, role: {**role, "id": 1},
+    )
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.record_role_sighting", lambda *a, **k: None
+    )
+
+    criteria = DiscoverSearchCriteria(search_intent="staff backend", page_size=20)
+    result = service.search_roles(1, criteria, compiled_brief=compiled)
+
+    titles = [r["job_title"] for r in result["roles"]]
+    assert "Staff Software Engineer" in titles
+    assert "Engineering Manager" not in titles, "the brief's title_negative clause must drop it"
+    assert any("Dropped 1 by your brief" in w for w in result["warnings"])
+
+
+def test_a_sweep_without_a_brief_is_unfiltered(monkeypatch):
+    from unittest.mock import Mock
+
+    from resume_agent.services.discover_roles_service import (
+        DiscoverRolesService,
+        DiscoverSearchCriteria,
+    )
+
+    service = DiscoverRolesService.__new__(DiscoverRolesService)
+    service.cache = Mock(peek=Mock(return_value=None), sweep_expired=Mock(), put=Mock())
+    service.provider = Mock(name_="test")
+    service.ensure_available = lambda: None
+    service._expiry = lambda _h: None
+    service._query_cache_key = lambda *a: "k"
+    service._rank_role = lambda role, n: (1.0, [], [])
+    service._enrich_roles = lambda ranked: ranked
+    service._search_ats_structured = lambda n: [
+        {"job_title": "Engineering Manager", "company": "Acme", "raw_text": "lead a team"},
+    ]
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.save_or_merge_discovered_role_for_user",
+        lambda _uid, role: {**role, "id": 1},
+    )
+    monkeypatch.setattr(
+        "resume_agent.services.discover_roles_service.record_role_sighting", lambda *a, **k: None
+    )
+
+    result = service.search_roles(1, DiscoverSearchCriteria(search_intent="anything", page_size=20))
+
+    assert [r["job_title"] for r in result["roles"]] == ["Engineering Manager"]
+    assert result["warnings"] == []

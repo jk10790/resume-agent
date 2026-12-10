@@ -742,7 +742,12 @@ class DiscoverRolesService:
         enriched.extend({**role, **self._fallback_enrichment(role)} for role in remainder)
         return enriched
 
-    def search_roles(self, user_id: int, criteria: DiscoverSearchCriteria) -> dict[str, Any]:
+    def search_roles(
+        self,
+        user_id: int,
+        criteria: DiscoverSearchCriteria,
+        compiled_brief: Any = None,
+    ) -> dict[str, Any]:
         self.ensure_available()
         # Cheap (indexed on expires_at) and the only thing that reclaims feed
         # rows for companies no later search happens to look up again.
@@ -786,6 +791,24 @@ class DiscoverRolesService:
                     "roles": roles,
                 }
             raise exc
+
+        # The brief's hard filters run here, before ranking, so the survivor cap
+        # below is spent on roles that actually passed. Filtering after the cap
+        # would let rejects crowd out roles the user asked for.
+        if compiled_brief is not None:
+            from .brief_service import filter_roles
+
+            partition = filter_roles(compiled_brief, structured)
+            structured = partition["accepted"]
+            rejected = partition["rejected"]
+            if rejected:
+                clauses: dict[str, int] = {}
+                for entry in rejected:
+                    clause = str(entry.get("clause") or "a brief clause")
+                    clauses[clause] = clauses.get(clause, 0) + 1
+                summary = "; ".join(f"{count} for {clause}" for clause, count in sorted(clauses.items()))
+                warnings.append(f"Dropped {len(rejected)} by your brief: {summary}")
+                logger.info("Brief hard filters applied", dropped=len(rejected), kept=len(structured))
 
         ranked = []
         for role in structured:

@@ -38,6 +38,7 @@ import yaml
 
 from ..llm.session_executor import PreparedTask, accept_completion
 from ..storage import user_store
+from ..utils.logger import logger
 from .discovery.role_families import ROLE_FAMILY_EXPANSIONS
 
 # Three or more dismissals citing the *same* stated reason before a brief edit
@@ -526,6 +527,30 @@ class BriefService:
 
     def get_active_brief(self, user_id: int) -> Optional[Dict[str, Any]]:
         return user_store.get_active_brief(user_id)
+
+    def get_active_compiled(self, user_id: int) -> Optional[CompiledBrief]:
+        """The accepted brief's compiled form, or None if there is no usable one.
+
+        Reads `derived_criteria`, which `record_compiled_brief` already
+        persisted, so a sweep can enforce the brief's hard filters without
+        paying for a compile on every search.
+
+        Returns None rather than raising when a brief exists but was never
+        compiled (accepted before the compile step, or compiled to something
+        unreadable): a search must still run, it just cannot filter on clauses
+        nobody has turned into rules yet.
+        """
+        brief = user_store.get_active_brief(user_id)
+        if not brief:
+            return None
+        derived = brief.get("derived_criteria")
+        if not isinstance(derived, dict) or not derived:
+            return None
+        try:
+            return _compiled_brief_from_payload(derived)
+        except Exception as exc:
+            logger.warning(f"Active brief v{brief.get('version')} has uncompilable criteria: {exc}")
+            return None
 
     def get_brief_version(self, user_id: int, version: int) -> Optional[Dict[str, Any]]:
         return user_store.get_brief_version(user_id, version)

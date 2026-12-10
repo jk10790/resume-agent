@@ -387,8 +387,13 @@ def discover_search(
         page_size=settings.discover_max_display_results,
         refresh=refresh,
     )
+    # The accepted brief's hard filters are enforced on the sweep, so a clause
+    # the user wrote ("no hybrid", "staff or above") actually removes roles
+    # instead of only shaping the query. None when no brief is accepted yet, or
+    # when one was accepted before the compile step ran.
+    compiled = _brief_service().get_active_compiled(user_id)
     try:
-        result = _service().search_roles(user_id, criteria)
+        result = _service().search_roles(user_id, criteria, compiled_brief=compiled)
     except DiscoverConfigError as exc:
         return f"Discovery not available: {exc}"
     except ValueError as exc:
