@@ -18,7 +18,7 @@ that your resume does not support.
 | surface | how you reach it | what it is for |
 |---|---|---|
 | **Web app** | `make ui`, FastAPI + React | reviewing drafts, approving, Drive save |
-| **`northstar-jobs` MCP server** | stdio, from a Claude Code session | discovery and tailoring run under your own subscription, no hosted API key |
+| **`northstar-jobs` MCP server** | stdio, from a Claude Code session | discovery, tailoring and publishing run under your own subscription, no hosted API key: `tailor_start`/`tailor_record` build a draft, `tailor_draft` shows it in chat, `tailor_publish` writes it to Google Docs after you approve |
 
 Both call the same pipelines and the same prompt library. The MCP server exists
 because judgement is the expensive part: running it in your session means the
@@ -48,7 +48,7 @@ There is no search form. Changing what you look for means editing a sentence.
 
 | tier | source | cost |
 |---|---|---|
-| **A** | ~300 tracked companies' public ATS feeds | free, swept in bulk |
+| **A** | ~300 curated companies' public ATS feeds, plus any added with `company_add` (merged in from the `companies` table at search time) | free, swept in bulk |
 | **B** | Indeed and Dice ingest | free |
 | **C** | URLs your session found with its own tools, handed to `ingest_posting` | your search |
 
@@ -142,8 +142,19 @@ known templates.
 
 The web app keeps its credentials in the browser session and nowhere else, so a
 stdio MCP server cannot see them. The server holds its own
-(`agent/google_login.py`): read-only Drive/Docs, saved owner-only to a
-git-ignored file, refreshed automatically.
+(`agent/google_login.py`): read-only Drive/Docs by default, saved owner-only to
+a git-ignored file, refreshed automatically.
+
+Publishing is a separate opt-in. `tailor_publish` needs write access to Drive
+and Docs (`drive` and `documents`, the same two scopes the web app requests;
+`drive.file` cannot see the existing resume Doc or folder). It never opens that
+consent itself: with a read-only login it tells the session to ask you, then
+call `google_sign_in(allow_publish=True)`. Write access is decided from the
+scopes Google actually *granted* (saved as `granted_scopes` in the token file;
+a file without it counts as read-only), so unticking it on Google's page leaves
+publishing off. A cancelled or partial upgrade keeps the old read-only token.
+`save_to_google` copies the source Doc and writes into the copy, never the
+original (`test_publish_never_writes_to_the_original_resume_doc`).
 
 They share one OAuth client, and Google grants per client cumulatively — so the
 token response carries the web app's broader scopes. oauthlib treats that as an
@@ -202,10 +213,14 @@ Entries that name no test (scheduled sweeps, browser deep links) are unpinned.
   pass it.
 - **Scheduled sweeps are not built.** No scheduler, no digest. Gated on the
   discovery tiers being in real use first; that gate is not met.
-- **The browser deep links were never run through a real Google sign-in.**
-  `/discover/role/{id}` and `/tailor/run/{run_id}` were exercised by hand with a
-  locally minted session. No browser test covers either route (the Playwright
-  suites cover the Tailor form).
+- **The web page `/tailor/run/{run_id}` shows only the run's status.** It cannot
+  show or publish a draft, so the MCP workflow does not use it: review and
+  publish happen in chat (`tailor_draft`, `tailor_publish`). `/discover/role/{id}`
+  was exercised by hand with a locally minted session; no browser test covers
+  either route.
+- **Publishing was never run against real Google.** Tests fake the Drive/Docs
+  helpers and the scope logic; whether `drive` + `documents` as granted through
+  the browser consent publish end to end is unverified.
 - **Triage verdicts were missing from `discover_list` and `discover_search`
   output (fixed).** `DISCOVERED_ROLE_LIST_COLUMNS` omitted `triage_verdict` and
   `triage_reason` while `tool_rendering.role_line` reads them, so a triaged role
@@ -223,3 +238,4 @@ Run `pytest tests/` for the current count; it is deliberately not recorded here.
 - `test_pipelines.py` — ordering, no duplicate derivation, per-step cost, and that every deferred import in `steps.py` resolves
 - `test_brief_service.py` — that a brief clause actually removes roles from a sweep
 - `test_google_login.py` — that the token exchange survives the shared client's broader grant
+- `test_tailor_publish.py` — the chat publish workflow: draft shown in full, draft_id gate, no duplicate Doc, write-scope opt-in

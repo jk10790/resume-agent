@@ -2309,13 +2309,11 @@ def test_discover_status_reports_brief_version_and_catalog_size(monkeypatch):
         "_brief_service",
         lambda: _StubBriefService(active={"version": 5, "accepted_at": "2026-01-01T00:00:00Z"}),
     )
-    monkeypatch.setattr(mcp_discovery, "list_companies", lambda enabled=None: [{"added_by": "catalog"}] * 300 + [{"added_by": "session"}] * 4)
 
     result = mcp_discovery.discover_status()
 
     assert "brief: v5 active" in result
-    assert "304 companies" in result
-    assert "300 enabled" in result or "304 enabled" in result
+    assert "catalog: 304 companies" in result
     assert "12 roles saved" in result
 
 
@@ -2486,7 +2484,8 @@ def test_tailor_start_returns_run_id_url_and_the_first_question(monkeypatch):
 
     assert "resume.parse" in result
     assert "run_id: run-xyz" in result
-    assert "url: https://app.example.com/tailor/run/run-xyz" in result
+    assert "/tailor/run/" not in result  # that page shows only status; it is not a review surface
+    assert "tailor_draft" in result
     assert "tailor_record(run_id='run-xyz'" in result
     assert marked == [(4242, 7)]
 
@@ -2502,7 +2501,8 @@ def test_tailor_start_persists_directly_on_the_rare_no_suspend_finish(monkeypatc
     result = mcp_discovery.tailor_start(7)
 
     assert "tailor run run-done finished immediately" in result
-    assert "https://app.example.com/tailor/run/run-done" in result
+    assert "tailor_draft(run_id='run-done')" in result
+    assert "/tailor/run/" not in result
 
 
 def test_tailor_start_surfaces_resume_unavailable(monkeypatch):
@@ -2542,7 +2542,7 @@ def test_tailor_status_pure_poll_reports_current_step_and_awaiting(monkeypatch):
     assert "status: awaiting_completion" in result
     assert "awaiting_completion: True" in result
     assert "current_step: understand_inputs" in result
-    assert "url: https://app.example.com/tailor/run/run-1" in result
+    assert "/tailor/run/" not in result
 
 
 def test_tailor_status_omits_a_url_for_a_preview_run(monkeypatch):
@@ -2624,8 +2624,9 @@ def test_tailor_record_reports_a_review_url_when_a_real_tailor_run_finishes(monk
     result = mcp_discovery.tailor_record("run-1", "tok", "{}")
 
     assert "finished" in result
-    assert "https://app.example.com/tailor/run/run-1" in result
-    assert "publish" in result
+    assert "tailor_draft(run_id='run-1')" in result
+    assert "/tailor/run/" not in result
+    assert "approve" in result
 
 
 def test_tailor_record_renders_a_diff_when_a_preview_run_finishes(monkeypatch):

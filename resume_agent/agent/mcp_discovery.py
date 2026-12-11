@@ -76,7 +76,9 @@ from ..config import settings
 from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion, prepare_task
 from ..pipelines import resumable
 from ..pipelines.context import PipelineServices, TailorRequest
-from ..pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
+from ..llm.pipeline import PipelineError
+from ..pipelines.context_serialization import tailor_context_from_dict, tailor_context_to_dict
+from ..pipelines.definitions import build_fit_pipeline, build_publish_pipeline, build_tailor_pipeline
 from ..services.brief_service import BriefError, BriefService
 from ..services.discover_roles_service import (
     DiscoverConfigError,
@@ -101,10 +103,10 @@ from ..services.discovery.source_catalog import SourceCatalogError, load_source_
 from ..services.llm_service import extract_json_response
 from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
 from . import google_login
+from ..storage import user_store
 from ..storage.user_store import (
     get_company,
     get_db_connection,
-    list_companies,
     list_company_evidence,
     list_discovered_role_feedback_for_user,
     list_discovered_roles_for_user,
@@ -163,8 +165,11 @@ def resolve_user_id() -> int:
     raise UserResolutionError(f"Several local users ({addresses}). Set RESUME_AGENT_USER_EMAIL.")
 
 
-def _google_services(user_id: int):
+def _google_services(user_id: int, allow_publish: bool = False):
     """Drive/Docs clients for reading the resume, signing in through the browser if needed.
+
+    `allow_publish=True` is only ever passed by `google_sign_in(allow_publish=True)`:
+    it runs the one-off write-scope consent. Every other caller stays read-only.
 
     A stdio server cannot see the web app's Google session, so it keeps its own
     login (see `google_login.py`). The first call opens Google's sign-in page and
@@ -173,9 +178,12 @@ def _google_services(user_id: int):
     row = get_db_connection().execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
     hint = str(row["email"]) if row and row["email"] else None
     try:
+        if allow_publish:
+            return google_login.get_google_services(interactive=True, login_hint=hint, allow_publish=True)
         return google_login.get_google_services(interactive=True, login_hint=hint)
     except google_login.GoogleLoginError as exc:
-        raise ResumeUnavailable(f"Google sign-in needed to read your resume. {exc}", code="no_google_session") from exc
+        prefix = "Google sign-in with publishing access did not complete." if allow_publish else "Google sign-in needed to read your resume."
+        raise ResumeUnavailable(f"{prefix} {exc}", code="no_google_session") from exc
 
 
 class BackendModelCallRefused(RuntimeError):
@@ -378,14 +386,14 @@ def discover_status() -> str:
         catalog = provider.catalog
         companies = catalog.supported_companies()
         sponsors = sum(1 for company in catalog.tracked_companies if company.sponsorship_policy == "yes")
-        lines.append(f"catalog (YAML seed): {len(companies)} companies, {sponsors} PERM-confirmed sponsors")
-
-    try:
-        tracked = list_companies(enabled=True)
-        session_added = sum(1 for company in tracked if company.get("added_by") == "session")
-        lines.append(f"catalog (companies table, agent-writable): {len(tracked)} enabled, {session_added} added by a session")
-    except Exception as exc:
-        lines.append(f"catalog (companies table): unavailable ({exc})")
+        # `provider.catalog` is already the merged catalog (curated YAML plus
+        # the companies table's resolved boards), so this count is what a
+        # search actually polls.
+        added = len(companies) - len(load_source_catalog().supported_companies())
+        lines.append(
+            f"catalog: {len(companies)} companies ({max(added, 0)} added via company_add), "
+            f"{sponsors} PERM-confirmed sponsors"
+        )
 
     brief = _brief_service().get_active_brief(user_id)
     if brief:
@@ -1606,10 +1614,11 @@ def compare_roles(role_ids: list[int], offset: int = 0) -> str:
 def company_add(name_or_url: str) -> str:
     """Resolve a company to a public ATS board and add it to the tracked catalog, permanently.
 
-    This is how the closed 304-company universe grows: once resolved, the
-    company is polled by every future `discover_search` like any other
+    This is how the tracked-company universe grows: once resolved, the
+    company is polled by every later `discover_search` like any other
     tracked company -- growing the catalog is a one-time cost that pays off
-    on every sweep after. Prefer passing a URL (a careers page, or a direct
+    on every sweep after. (A name that matches a curated entry, or a board
+    already tracked, adds nothing new to a search.) Prefer passing a URL (a careers page, or a direct
     ATS board link) over a bare name when you have one: a URL is checked
     deterministically against known ATS patterns, while a bare name requires
     guessing board tokens and can miss. On failure this returns every
@@ -2315,30 +2324,27 @@ def company_evidence_get(company: str) -> str:
 # Handoff: open_in_app, tailor_start, tailor_record, tailor_status, tailor_dry_run (WP7)
 # ---------------------------------------------------------------------------
 #
-# Session starts the work; the browser reviews and approves it
-# (docs/northstar_agentic_discovery.md section 10). `open_in_app` and
+# The whole tailoring workflow finishes in chat: `tailor_start`/`tailor_record`
+# produce a draft, `tailor_draft` shows it, and only after the user explicitly
+# approves it does `tailor_publish` write it to their Google Drive. The web
+# page `/tailor/run/{run_id}` shows nothing but the run's status, so it is not
+# a review surface and nothing here points at it as one. `open_in_app` and
 # `tailor_status`'s fields mirror `GET /api/discover/tailor-runs/{run_id}` in
 # api/routers/discover.py -- same ownership convention (`_owns_pipeline_run`
 # there, `_owns_run` here: an unowned or unknown run both look like "not
-# found", never a permission error, so neither surface can be used to tell
-# the two apart), same fields. `tailor_start`/`tailor_record` are
-# `fit_prepare`/`fit_record`'s shape exactly, just driving
-# `resume_agent.pipelines.resumable.start_tailor`/`resume` directly instead of
-# through a `DiscoverRolesService` wrapper (there isn't one for tailoring;
-# `TailorRequest` is built the same way `start_role_fit` builds a
-# `FitRequest`). `tailor_dry_run` drives the SAME resumable machinery, over a
-# deliberately smaller step list (`resumable.TAILOR_PREVIEW_STEPS`) -- see its
-# own docstring for why, and `resumable.py`'s comment on that constant for
-# exactly which steps and why each is safe to skip.
+# found", never a permission error). `tailor_start`/`tailor_record` are
+# `fit_prepare`/`fit_record`'s shape exactly, driving
+# `resume_agent.pipelines.resumable.start_tailor`/`resume` directly.
+# `tailor_dry_run` drives the SAME machinery over a smaller step list
+# (`resumable.TAILOR_PREVIEW_STEPS`) -- see its docstring.
 #
-# None of these ever calls `build_publish_pipeline` -- publishing stays
-# entirely in the app, after a human approves a draft in the browser. That is
-# true "for free" for the two pipelines this module runs
-# (`build_tailor_pipeline` and its `TAILOR_PREVIEW_STEPS` subset): neither has
-# a `save_to_google` step at all -- that step exists only in
-# `build_publish_pipeline()`, a different pipeline neither `tailor_start` nor
-# `tailor_dry_run` ever builds or runs -- so there is no Google Docs call to
-# accidentally trigger here, not merely one this code chooses not to make.
+# Only `tailor_publish` ever writes to Google, and only through
+# `build_publish_pipeline` (`save_to_google`: copy the source resume Doc into
+# the job's subfolder, then write the tailored text into the COPY -- never the
+# original). The tailoring pipelines themselves (`build_tailor_pipeline`, its
+# `TAILOR_PREVIEW_STEPS` subset) have no save step, so tailoring cannot write
+# to Google. Publishing needs write scopes the default read-only login lacks;
+# `tailor_publish` never opens that consent itself (see `google_login.py`).
 
 
 _PIPELINE_STEP_BUILDERS = {
@@ -2407,11 +2413,9 @@ def _render_tailor_suspended(pipeline_name: str, suspended: resumable.Suspended)
     three can hand back a further question, and all three must say the same
     thing when they do: which task_id it is, the `run_id` every subsequent
     call must repeat back unchanged, and how to continue. `pipeline_name`
-    (`"tailor_resume"` or `"tailor_preview"`) decides two things: whether a
-    live deep link is worth mentioning at all (a preview run has no browser
-    page anyone should open -- there is nothing durable there to look at
-    until it finishes, at which point `tailor_record` renders the diff
-    directly), and the wording of what happens once the run finishes.
+    (`"tailor_resume"` or `"tailor_preview"`) decides the wording of what
+    happens once the run finishes: a preview renders its diff, a real run is
+    read with `tailor_draft`.
     """
     rendered = _capped_prepared_response(
         suspended.prepared_task, 1, "This should not happen for one role; report it. Retry with"
@@ -2421,8 +2425,6 @@ def _render_tailor_suspended(pipeline_name: str, suspended: resumable.Suspended)
 
     is_preview = pipeline_name == "tailor_preview"
     tail = [f"\n\nrun_id: {suspended.run_id}"]
-    if not is_preview:
-        tail.append(f"url: {_deep_link(f'/tailor/run/{suspended.run_id}')}")
     tail.append(
         f"Answer the JSON shape above yourself, then call tailor_record(run_id={suspended.run_id!r}, "
         f"token=<prepare_token above>, completion=<your JSON answer>) to continue -- this may hand back "
@@ -2432,12 +2434,12 @@ def _render_tailor_suspended(pipeline_name: str, suspended: resumable.Suspended)
     if is_preview:
         tail.append(
             "This is a dry-run preview: it writes nothing, and once finished tailor_record renders the "
-            "proposed diff as text directly -- there is no browser page for a preview run."
+            "proposed diff as text directly."
         )
     else:
         tail.append(
-            "The url above is already live -- share it with the user any time, even before the draft is "
-            "ready, so they can watch progress without waiting on you."
+            "Once it reports finished, call tailor_draft(run_id) to show the draft to the user; "
+            "nothing is published until they approve it."
         )
     return rendered + "\n".join(tail)
 
@@ -2510,17 +2512,16 @@ def _role_id_from_run_row(row: dict) -> Optional[int]:
 
 @mcp.tool()
 def open_in_app(role_id: Optional[int] = None, run_id: Optional[str] = None, view: str = "role") -> str:
-    """Build a deep link into the web app -- the ONLY place a role or a tailor draft gets approved or published.
+    """Build a deep link into the web app. Not where a tailor draft is reviewed or published -- use tailor_draft / tailor_publish.
 
     Two views, chosen by `view`: "role" (the default) needs `role_id` and
     returns `/discover/role/{id}` -- the same posting `discover_role` renders
     as text, but as the page the browser already knows how to open, signed
     in. "tailor" needs `run_id` (from `tailor_start`/`tailor_record`) and
-    returns `/tailor/run/{run_id}` -- the review surface where a draft gets
-    its diff read, approved, and published; this server itself never
-    publishes anything (see `tailor_start`'s docstring for why). There is no
-    link for a `tailor_dry_run` preview run -- it has no browser page; read
-    its diff from `tailor_record`'s own response instead.
+    returns `/tailor/run/{run_id}`, a page that shows only the run's status
+    ("completed" and nothing else) -- it cannot show or publish the draft.
+    Read the draft with `tailor_draft(run_id)` and publish it with
+    `tailor_publish`. There is no link for a `tailor_dry_run` preview run.
 
     Both are checked against the CURRENT user before a link is handed back --
     a `role_id` that does not exist, or belongs to someone else, refuses
@@ -2564,7 +2565,7 @@ def tailor_start(role_id: int) -> str:
     Prefer `tailor_dry_run` first when you only want to know whether tailoring
     is worth it: that one also runs a real tailoring pass and is also
     multi-turn, but writes nothing (no strategy brief, no persisted draft) and
-    shows the change as a diff instead of a reviewable page. Call THIS once
+    shows the change as a diff instead of a draft you can publish. Call THIS once
     you want an actual reviewable, persisted draft.
 
     Drives the tailor pipeline (`resume_agent.pipelines.resumable.start_tailor`)
@@ -2572,10 +2573,8 @@ def tailor_start(role_id: int) -> str:
     with no API key configured on this backend, EVERY model call in that
     pipeline -- resume.parse, jd.analyze, fit.evaluate, the strategy brief,
     and the tailoring rewrite itself -- gets answered by you, not a provider.
-    This first call returns three things together: `run_id`, a live deep link
-    (`url`, `/tailor/run/{run_id}` -- identical to what
-    `open_in_app(run_id=..., view='tailor')` would build once the run exists),
-    and the FIRST question, rendered exactly like `fit_prepare` renders one.
+    This first call returns the `run_id` and the FIRST question, rendered
+    exactly like `fit_prepare` renders one.
     Read the "task:" line to see which task_id it actually is (usually
     `resume.parse` or `jd.analyze` first, not the tailoring task itself),
     answer it yourself, then call `tailor_record(run_id=<above>,
@@ -2584,12 +2583,13 @@ def tailor_start(role_id: int) -> str:
     `tailor_status(run_id)` any time in between for a read-only progress
     check that does not consume a completion.
 
-    This DOES write, unlike `tailor_dry_run`: the pipeline's own
-    (unmodified) `build_strategy` step persists a strategy brief row once the
-    run reaches it. It never calls Google Docs -- `build_tailor_pipeline`
-    (the pipeline this drives) has no publish step at all; publishing only
-    ever happens through `build_publish_pipeline`, from the app, after a
-    human reviews and approves the draft this produces.
+    When the run finishes, call `tailor_draft(run_id)`, show the draft to the
+    user, and only after they explicitly approve it call `tailor_publish`
+    (which writes to their Google Drive).
+
+    This writes a run row (and, if enabled, a strategy brief), unlike
+    `tailor_dry_run`. It never writes to Google: `build_tailor_pipeline` has no
+    publish step; only `tailor_publish` does.
     """
     try:
         user_id = resolve_user_id()
@@ -2634,8 +2634,10 @@ def tailor_start(role_id: int) -> str:
     # so it finished without ever asking a question. Nothing further to
     # persist here -- build_tailor_pipeline's only write (build_strategy) has
     # already happened inside resumable.start_tailor by the time we get here.
-    url = _deep_link(f"/tailor/run/{result.run_id}")
-    return f"tailor run {result.run_id} finished immediately (cached agent output) -- open {url} to review the draft."
+    return (
+        f"tailor run {result.run_id} finished immediately (cached agent output) -- call "
+        f"tailor_draft(run_id={result.run_id!r}) to read the draft."
+    )
 
 
 @mcp.tool()
@@ -2652,10 +2654,10 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
     calling this again until the response instead reports the run finished.
 
     What "finished" means depends on which tool started the run: a
-    `tailor_start` run reports a deep link to review, approve and publish the
-    draft in the app; a `tailor_dry_run` run instead renders the proposed
-    diff as text right here, since a preview has nothing to review in the
-    browser and nothing to publish.
+    `tailor_start` run points you at `tailor_draft(run_id)` to read the draft
+    (then `tailor_publish` once the user approves); a `tailor_dry_run` run
+    instead renders the proposed diff as text right here, since a preview
+    has nothing to publish.
 
     A run belonging to another user is treated exactly like an unknown
     run_id (not found, never a permission error) -- the same convention
@@ -2690,8 +2692,10 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
     if pipeline_name == "tailor_preview":
         return _render_tailor_preview_diff(_role_id_from_run_row(row), result.context)
 
-    url = _deep_link(f"/tailor/run/{run_id}")
-    return f"tailor run {run_id} finished -- open {url} to review the draft, approve it, and publish."
+    return (
+        f"tailor run {run_id} finished -- call tailor_draft(run_id={run_id!r}) to read the draft, show it to "
+        "the user, and publish only after they approve it."
+    )
 
 
 @mcp.tool()
@@ -2736,8 +2740,8 @@ def tailor_status(run_id: str) -> str:
         lines.append(f"pending_task_id: {pending_task.get('task_id')}")
     if row.get("error"):
         lines.append(f"error: {row.get('error')}")
-    if pipeline_name != "tailor_preview":
-        lines.append(f"url: {_deep_link(f'/tailor/run/{run_id}')}")
+    if pipeline_name != "tailor_preview" and row.get("status") == "completed":
+        lines.append(f"next: tailor_draft(run_id={run_id!r})")
     return "\n".join(lines)
 
 
@@ -2755,8 +2759,7 @@ def tailor_dry_run(role_id: int) -> str:
     token=<prepare_token above>, completion=<your JSON answer>)`; once
     finished, `tailor_record` renders the proposed change as a unified diff
     against the original resume, capped and paginated, right there in its
-    response -- there is no browser page for a preview run, and no `url` in
-    this tool's own response either.
+    response -- a preview run has nothing to publish.
 
     ASSUMPTION, written down per the plan's rule 6
     (docs/northstar_implementation_plan.md, "Rules of engagement" #6):
@@ -2772,9 +2775,9 @@ def tailor_dry_run(role_id: int) -> str:
     a summary of a previously recorded verdict; it is a genuine tailoring
     pass whose result is shown and then discarded.
 
-    Call `tailor_start` for an actual reviewable, persisted draft once this
-    preview says it's worth it; that one additionally writes a strategy
-    brief and returns a browser link for approval and publishing.
+    Call `tailor_start` for an actual persisted draft once this preview says
+    it's worth it; that one is read with `tailor_draft` and published with
+    `tailor_publish` after the user approves.
     """
     try:
         user_id = resolve_user_id()
@@ -2817,8 +2820,261 @@ def tailor_dry_run(role_id: int) -> str:
     return _render_tailor_preview_diff(role_id, result.context)
 
 
+def _draft_id(tailored_text: str) -> str:
+    """Short fingerprint of the exact draft text. `tailor_publish` demands it back, which proves the caller read THIS draft."""
+    return hashlib.sha256((tailored_text or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _completed_tailor_run(run_id: str, user_id: int, tool: str):
+    """`(refusal, row, context)` for a finished, owned `tailor_start` run; the context is rehydrated through `tailor_context_from_dict`.
+
+    Unknown and unowned runs give the same "No tailor run" reply as the other
+    tailor tools. The services are prepare-only with no Google: nothing here
+    can call a model or Google.
+    """
+    row = resumable.get_run(run_id)
+    if not row or not _owns_run(row, user_id):
+        return f"No tailor run {run_id!r}.", None, None
+    pipeline_name = row.get("pipeline") or ""
+    if pipeline_name == "tailor_preview":
+        return (
+            f"Run {run_id} is a tailor_dry_run preview: it produced a diff, not a draft, and there is "
+            f"nothing to {tool}. Call tailor_start for a real draft."
+        ), None, None
+    if pipeline_name != "tailor_resume":
+        return f"Run {run_id} is a {pipeline_name or 'unknown'} run, not a tailor run.", None, None
+    if row.get("status") != "completed":
+        return (
+            f"Run {run_id} is not finished (status: {row.get('status')}). Finish it with tailor_record "
+            f"first; check tailor_status({run_id!r})."
+        ), None, None
+    services = PipelineServices(llm_service=_prepare_only_llm(), google_services=None)
+    context = tailor_context_from_dict(row.get("context") or {}, services=services)
+    if not (context.tailored_resume or "").strip():
+        return f"Run {run_id} finished but holds no tailored resume text.", None, None
+    return None, row, context
+
+
+def _render_validation(context: Any) -> list[str]:
+    validation = context.validation
+    if validation is None:
+        return ["validation: none recorded"]
+    issues = list(validation.issues or [])
+    lines = [f"validation: quality {validation.quality_score}/100, {'valid' if validation.is_valid else 'NOT valid (has errors)'}"]
+    for severity, label in (("error", "ERROR"), ("warning", "warning")):
+        for issue in [i for i in issues if i.severity == severity][:20]:
+            hint = f" -- suggestion: {issue.suggestion}" if issue.suggestion else ""
+            lines.append(f"  {label} [{issue.category}] {issue.message}{hint}")
+    infos = [i for i in issues if i.severity == "info"]
+    if infos:
+        lines.append(f"  ({len(infos)} info note(s) not listed)")
+    flagged = list((validation.metric_provenance or {}).get("flagged") or [])
+    if flagged:
+        lines.append(
+            "  UNVERIFIED NUMBERS still in the draft after the grounding pass (not traceable to the source "
+            f"resume): {', '.join(str(f) for f in flagged)}. Tell the user."
+        )
+    else:
+        lines.append("  grounding: no unverified numbers remain. (What the grounding pass removed is not recorded.)")
+    return lines
+
+
 @mcp.tool()
-def google_sign_in(sign_out: bool = False) -> str:
+def tailor_draft(run_id: str, offset: int = 0) -> str:
+    """Read the finished tailored resume of a `tailor_start` run, in chat. Read-only: writes nothing, calls no model, no Google.
+
+    Shows role/company, the ATS score if scored, the validation issues and
+    warnings (plus any unverified numbers the grounding pass left in), then
+    the FULL tailored resume text, paginated under the response cap by lines.
+    If a "more" note appears, call again with the offset it names until you
+    have shown the whole draft -- every page is reachable. Also returns the
+    `draft_id` that `tailor_publish` requires.
+
+    SHOW THE DRAFT (and any issues) TO THE USER. Call `tailor_publish` only
+    after they explicitly approve this draft in chat. If the run was already
+    published, the Google Doc URL is shown instead.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    refusal, row, context = _completed_tailor_run(run_id, user_id, "read")
+    if refusal:
+        return refusal
+
+    text = context.tailored_resume
+    lines = text.split("\n")
+    start = max(0, int(offset))
+    if start >= len(lines):
+        return f"offset {start} is past the end of the draft ({len(lines)} lines)."
+    draft_id = _draft_id(text)
+    request = context.request
+    head = [
+        f"Tailored draft for {request.job_title or 'the role'} at {request.company or 'the company'} "
+        f"(run_id: {run_id}, draft_id: {draft_id})"
+    ]
+    if start == 0:
+        head.append(f"ATS score: {context.ats_score}" if context.ats_score is not None else "ATS score: not scored")
+        head.extend(_render_validation(context))
+        head.append(f"published: {context.doc_url}" if context.doc_url else "published: no")
+    head_text = "\n".join(head)
+
+    body, next_offset, has_more = paginate_text_blocks(
+        lines, offset=start, max_tokens=max(1, TOKEN_CAP - _DRAFT_OVERHEAD_TOKENS - estimate_tokens(head_text)), sep="\n"
+    )
+    out = f"{head_text}\n\n--- draft (lines {start + 1}-{next_offset} of {len(lines)}) ---\n{body}\n--- end of page ---"
+    if has_more:
+        out += (
+            f"\n\n{len(lines) - next_offset} more line(s). Call tailor_draft({run_id!r}, offset={next_offset}) "
+            "to continue, and show the user the whole draft."
+        )
+    elif context.doc_url:
+        out += f"\n\nAlready published: {context.doc_url}"
+    else:
+        out += (
+            "\n\nShow this draft to the user. Only after they explicitly approve it, call "
+            f"tailor_publish(run_id={run_id!r}, draft_id={draft_id!r}). Publishing is not applying: "
+            "pass mark_applied=True only if they have actually applied."
+        )
+    return out
+
+
+_DRAFT_OVERHEAD_TOKENS = 600  # the paging note and instructions appended after the page
+
+
+_PUBLISH_NEEDS_WRITE = (
+    "Cannot publish: the saved Google login is read-only (or there is none), and publishing writes to the "
+    "user's Google Drive. Do NOT sign in on your own: ask the user whether they want to grant write access "
+    "to Drive and Docs, and only if they agree call google_sign_in(allow_publish=True) (it opens a browser "
+    "consent), then call tailor_publish again."
+)
+
+
+def _persist_publish(run_id: str, context: Any) -> Optional[str]:
+    """Save the publish results into the run row. Returns an error string, never raises."""
+    try:
+        user_store.update_pipeline_run(run_id, context=tailor_context_to_dict(context))
+        return None
+    except Exception as exc:  # the doc already exists: report it rather than lose it
+        return str(exc)
+
+
+@mcp.tool()
+def tailor_publish(run_id: str, draft_id: str, mark_applied: bool = False) -> str:
+    """WRITES to the user's Google Drive: publish an approved tailored draft as a Google Doc. Requires the user's explicit approval of THIS draft in chat.
+
+    Call only after `tailor_draft(run_id)` was shown to the user and they
+    said to publish it. `draft_id` is the fingerprint `tailor_draft` printed;
+    a mismatch (or a draft that changed) is refused, which is how this proves
+    the draft was read. It copies the user's source resume Doc into a
+    per-job subfolder of their Drive folder and writes the tailored text into
+    the COPY -- the original resume is never modified. No model is called.
+
+    Idempotent: a run that already has a Doc returns its URL instead of
+    creating a second one. `mark_applied` (default False) additionally
+    records the role in the application tracker as "applied" -- publishing a
+    doc is NOT applying, so pass True only if the user says they applied.
+    Calling again with mark_applied=True on a published run records only the
+    application.
+
+    Needs a saved Google login with write scopes. If it only has read access
+    this returns a message instead -- ask the user first, then call
+    `google_sign_in(allow_publish=True)`; this tool never opens that consent.
+    """
+    try:
+        user_id = resolve_user_id()
+    except UserResolutionError as exc:
+        return f"User not resolved: {exc}"
+    refusal, row, context = _completed_tailor_run(run_id, user_id, "publish")
+    if refusal:
+        return refusal
+
+    expected = _draft_id(context.tailored_resume)
+    if (draft_id or "").strip().lower() != expected:
+        return (
+            f"Refusing to publish: draft_id {draft_id!r} does not match this run's draft. Call "
+            f"tailor_draft({run_id!r}), show the user the draft, and use the draft_id it prints."
+        )
+
+    mark_applied = bool(mark_applied)
+    already_published = bool(context.doc_url)
+    if already_published and (not mark_applied or context.application_id):
+        note = f" Application #{context.application_id} is already recorded." if context.application_id else ""
+        return f"Already published, no new Doc created: {context.doc_url}.{note}"
+
+    context.request.track_application = mark_applied
+    pipeline = build_publish_pipeline()
+    notes: list[str] = []
+
+    if not already_published:
+        if not google_login.has_publish_access():
+            return _PUBLISH_NEEDS_WRITE
+        try:
+            google_services = google_login.get_google_services(interactive=False)
+        except google_login.GoogleLoginError as exc:
+            return f"Cannot publish: {exc}"
+        if not google_services:
+            return _PUBLISH_NEEDS_WRITE
+        context.services = PipelineServices(llm_service=_prepare_only_llm(), google_services=google_services)
+        try:
+            pipeline.run(context, only=["save_to_google"])
+        except PipelineError as exc:
+            return _publish_error_message(exc)
+        # The Doc exists from here on: record it before anything else can fail,
+        # so a retry returns this URL instead of making a duplicate.
+        failure = _persist_publish(run_id, context)
+        if failure:
+            notes.append(
+                f"WARNING: the Doc was created ({context.doc_url}) but could not be saved to the run ({failure}); "
+                "do not publish again -- tell the user."
+            )
+        later = ["generate_diff", "track_application"]
+    else:
+        later = ["track_application"]
+
+    try:
+        records = {r.name: r for r in pipeline.run(context, only=later).steps}
+    except Exception as exc:  # best effort: the Doc is already safe
+        records = {}
+        notes.append(f"Follow-up steps failed ({exc}).")
+    failure = _persist_publish(run_id, context)
+    if failure:
+        notes.append(f"WARNING: results could not be saved to the run ({failure}).")
+
+    lines = [f"Published: {context.doc_url}" if not already_published else f"Already published: {context.doc_url}"]
+    if "generate_diff" in later:
+        diff = records.get("generate_diff")
+        if context.diff_path:
+            lines.append(f"Diff written to {context.diff_path}")
+        elif diff and diff.status == "failed":
+            lines.append(f"(diff not written: {diff.error})")
+    if mark_applied:
+        track = records.get("track_application")
+        if context.application_id:
+            lines.append(f"Recorded as applied (application #{context.application_id}).")
+        else:
+            lines.append(
+                f"NOT recorded as applied: {(track.error if track else None) or 'tracker step did not run'}. "
+                "Call tailor_publish again with mark_applied=True to retry; no second Doc will be made."
+            )
+    else:
+        lines.append("Not marked as applied (publishing a Doc is not applying).")
+    return "\n".join(lines + notes)
+
+
+def _publish_error_message(exc: PipelineError) -> str:
+    code = getattr(exc, "code", "")
+    if code == "no_folder":
+        return "Cannot publish: no Drive folder is configured. Set GOOGLE_FOLDER_ID in .env (the folder tailored resumes are saved under)."
+    if code == "no_source_doc":
+        return "Cannot publish: no source resume Doc is configured. Set RESUME_DOC_ID in .env."
+    if code == "no_google_session":
+        return _PUBLISH_NEEDS_WRITE
+    return f"Publishing failed, nothing was recorded: {exc}"
+
+
+@mcp.tool()
+def google_sign_in(sign_out: bool = False, allow_publish: bool = False) -> str:
     """Sign in to Google so fit and tailor runs can read your resume Google Doc.
 
     Opens Google's sign-in page in your default browser and waits (up to 5
@@ -2828,6 +3084,12 @@ def google_sign_in(sign_out: bool = False) -> str:
     when needed. Call it up front to get sign-in out of the way, or with
     `sign_out=True` to forget the saved login. If it reports the port is busy,
     stop the Resume Agent web app for a moment and call again.
+
+    `allow_publish=True` is a separate opt-in that runs a second browser
+    consent for WRITE access to Drive and Docs, which `tailor_publish` needs.
+    Never pass it without asking the user first. Read-only tools keep working
+    with the upgraded login. If the user unticks write access on Google's
+    page, this reports publishing is not enabled and the old login is kept.
     """
     if sign_out:
         return "Signed out of Google." if google_login.sign_out() else "Was not signed in."
@@ -2836,6 +3098,14 @@ def google_sign_in(sign_out: bool = False) -> str:
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
     already = google_login.is_signed_in()
+    if allow_publish:
+        if google_login.has_publish_access():
+            return "Already signed in to Google with publishing enabled."
+        try:
+            _google_services(user_id, allow_publish=True)
+        except ResumeUnavailable as exc:
+            return str(exc)
+        return "Signed in to Google with publishing enabled. tailor_publish can now write approved drafts to Drive."
     try:
         _google_services(user_id)
     except ResumeUnavailable as exc:

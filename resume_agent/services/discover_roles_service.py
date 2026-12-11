@@ -18,6 +18,7 @@ from ..storage.user_store import get_db_connection
 from ..storage.user_store import (
     get_discovered_role_for_user,
     link_discovered_role_strategy_brief_for_user,
+    list_companies,
     list_discovered_role_feedback_for_user,
     list_discovered_roles_for_user,
     mark_discovered_role_opened_in_tailor_for_user,
@@ -42,7 +43,7 @@ from .discovery.role_families import (
     classify_archetype,
     matched_family_variant,
 )
-from .discovery.source_catalog import SourceCatalogError, load_source_catalog
+from .discovery.source_catalog import SourceCatalogError, load_source_catalog, merge_company_rows
 from ..llm.session_executor import PreparedTask, accept_completion, CompletionInvalid
 
 DISCOVERY_PROMPT_VERSION = "v1"
@@ -135,6 +136,13 @@ class DiscoverRolesService:
         if settings.discover_provider == "ats_api":
             try:
                 catalog = load_source_catalog()
+                # Companies resolved by `company_add` live in the database; fold
+                # them in so the sweep actually polls them. A database failure
+                # must not take discovery down: the curated catalog still works.
+                try:
+                    catalog = merge_company_rows(catalog, list_companies(enabled=True))
+                except Exception as exc:
+                    logger.warning("Added companies unavailable; using the curated catalog only", error=str(exc))
                 return ATSAPIProvider(catalog=catalog, cache=self.cache)
             except SourceCatalogError as exc:
                 self.provider_error = str(exc)
@@ -164,7 +172,9 @@ class DiscoverRolesService:
     def _query_cache_key(self, user_id: int, normalized: dict[str, Any]) -> str:
         catalog_hash = None
         if getattr(self.provider, "name", None) == "ats_api":
-            catalog_hash = getattr(self.provider, "catalog_hash", None)
+            # The effective catalog, so a newly added company is not hidden by
+            # a cached query. (Fakes without `query_hash` fall back to the YAML one.)
+            catalog_hash = getattr(self.provider, "query_hash", None) or getattr(self.provider, "catalog_hash", None)
         payload = json.dumps(
             {
                 "user_id": user_id,

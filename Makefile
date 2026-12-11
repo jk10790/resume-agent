@@ -16,7 +16,7 @@ help:
 	@echo "  make format     - Format code"
 	@echo "  make clean      - Clean cache and build files"
 	@echo "  make setup      - Run setup script"
-	@echo "  make export-catalog - Write the companies table back to config/discovery_sources.yml"
+	@echo "  make export-catalog - Write the curated catalog plus company_add additions to config/discovery_sources.yml"
 
 install:
 	$(PYTHON) -m pip install -r requirements.txt
@@ -86,7 +86,7 @@ setup:
 	$(PYTHON) scripts/setup_env.py
 
 export-catalog:
-	@echo "Exporting the companies table back to config/discovery_sources.yml..."
+	@echo "Exporting the curated catalog plus company_add additions to config/discovery_sources.yml..."
 	$(PYTHON) -c "from resume_agent.services.discovery.company_resolver import export_catalog_to_yaml; export_catalog_to_yaml('config/discovery_sources.yml')"
 
 ui: ## Run FastAPI + React UI (new)

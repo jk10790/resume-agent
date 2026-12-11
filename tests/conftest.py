@@ -43,6 +43,11 @@ def _clear_sqlite_state():
             "job_strategy_briefs",
             "discovered_role_feedback",
             "discovered_roles",
+            # `companies` now feeds every search (company_add rows are merged
+            # into the catalog), so a row left behind would leak into the next
+            # test's sweep. Evidence first: it references companies.
+            "company_evidence",
+            "companies",
             "cache_entries",
         ):
             try:

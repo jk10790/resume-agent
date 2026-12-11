@@ -144,7 +144,9 @@ def test_google_sign_in_tool_registered():
 
     names = {t.name for t in asyncio.run(m.mcp.list_tools())}
     assert "google_sign_in" in names
-    # 34 = 32 + brief_compile_prepare + brief_compile_record. 32 was 31 +
+    # 36 = 34 + tailor_draft + tailor_publish: the tailoring workflow now
+    # finishes in chat (show draft, user approves, publish to Google Docs)
+    # because the web page for a run shows only its status. 34 = 32 + brief_compile_prepare + brief_compile_record. 32 was 31 +
     # brief_propose_edit_record, the phase-2 half added when brief_propose_edit
     # became a prepare/record pair so the three-dismissal threshold is enforced
     # on the agent path. The two compile tools close a hole where a brief
@@ -152,7 +154,7 @@ def test_google_sign_in_tool_registered():
     # brief with no rules and discover_search filtered nothing; brief_accept
     # now refuses an uncompiled version. Hardcoded on purpose: a silent change
     # in the tool surface should fail loudly here.
-    assert len(names) == 34
+    assert len(names) == 36
 
 
 def test_mcp_main_moves_stdout_logging_to_stderr(monkeypatch):
@@ -240,3 +242,148 @@ def test_saved_token_reloads_with_its_own_scopes(tmp_path, monkeypatch):
 
     assert loaded is not None and loaded.token == "t"
     assert set(loaded.scopes) == set(wider)
+
+
+# --------------------------------------------------------------- publish scopes
+#
+# Read-only is the default everywhere; write scopes are a separate opt-in, and
+# "can publish" is decided from what Google GRANTED, not what was requested.
+
+WRITE = list(google_login.PUBLISH_SCOPES)
+
+
+def _creds(granted, requested=None, *, expired=False):
+    from google.oauth2.credentials import Credentials
+
+    return Credentials(
+        token="t", refresh_token="r", token_uri="https://oauth2.googleapis.com/token",
+        client_id="c", client_secret="s", scopes=requested or granted, granted_scopes=granted,
+        expiry=_naive_utc_in(hours=-1 if expired else 1),
+    )
+
+
+@pytest.fixture
+def token_path(tmp_path, monkeypatch):
+    path = tmp_path / "tok.json"
+    monkeypatch.setattr(google_login, "TOKEN_PATH", path)
+    return path
+
+
+def test_publish_scopes_are_the_two_the_web_app_requests():
+    from resume_agent.storage import google_oauth
+
+    assert set(google_login.PUBLISH_SCOPES) == {
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/documents",
+    }
+    assert set(google_login.PUBLISH_SCOPES) <= set(google_oauth.SCOPES)
+    assert not set(google_login.SCOPES) & set(google_login.PUBLISH_SCOPES)
+
+
+def test_granted_scopes_not_requested_scopes_decide_publish_access(token_path):
+    # Requested write, but the user unticked Drive on Google's page: not enabled.
+    google_login._save_credentials(_creds(granted=[WRITE[1]], requested=WRITE))
+    assert google_login.has_publish_access() is False
+    google_login._save_credentials(_creds(granted=WRITE))
+    assert google_login.has_publish_access() is True
+    assert google_login.get_credentials(interactive=False) is not None  # read-only tools still work
+
+
+def test_an_old_token_file_with_no_granted_scopes_counts_as_read_only(token_path):
+    import json as _json
+
+    token_path.write_text(_json.dumps(
+        {"token": "t", "refresh_token": "r", "client_id": "c", "client_secret": "s",
+         "scopes": WRITE, "expiry": _naive_utc_in(hours=1).isoformat() + "Z"}
+    ))
+    assert google_login.has_publish_access() is False
+
+
+def test_no_saved_login_is_not_publish_enabled(token_path):
+    assert google_login.has_publish_access() is False
+
+
+def test_default_sign_in_requests_read_only_and_publish_requests_write(token_path, monkeypatch):
+    asked = []
+
+    def fake_flow(login_hint=None, scopes=None):
+        asked.append(scopes)
+        return _creds(granted=scopes or google_login.SCOPES)
+
+    monkeypatch.setattr(google_login, "_run_browser_flow", fake_flow)
+    google_login.get_credentials()
+    assert asked == [None]  # default path: the flow's own read-only SCOPES
+    token_path.unlink()
+    google_login.get_credentials(allow_publish=True)
+    assert asked[-1] == WRITE
+    assert google_login.has_publish_access() is True
+
+
+def test_cancelled_upgrade_keeps_the_existing_read_only_token(token_path, monkeypatch):
+    google_login._save_credentials(_creds(granted=google_login.SCOPES))
+    before = token_path.read_bytes()
+
+    def cancelled(**kwargs):
+        raise google_login.GoogleLoginError("Google sign-in did not complete (access_denied).")
+
+    monkeypatch.setattr(google_login, "_run_browser_flow", cancelled)
+    with pytest.raises(google_login.GoogleLoginError, match="access_denied"):
+        google_login.get_credentials(allow_publish=True)
+    assert token_path.read_bytes() == before
+    assert google_login.has_publish_access() is False and google_login.is_signed_in()
+
+
+def test_unticked_write_access_reports_publishing_not_enabled_and_keeps_old_token(token_path, monkeypatch):
+    google_login._save_credentials(_creds(granted=google_login.SCOPES))
+    before = token_path.read_bytes()
+    monkeypatch.setattr(google_login, "_run_browser_flow", lambda **k: _creds(granted=[WRITE[1]], requested=WRITE))
+    with pytest.raises(google_login.GoogleLoginError, match="Publishing is not enabled"):
+        google_login.get_credentials(allow_publish=True)
+    assert token_path.read_bytes() == before
+
+
+def test_an_already_publish_enabled_login_is_not_asked_again(token_path, monkeypatch):
+    google_login._save_credentials(_creds(granted=WRITE))
+    monkeypatch.setattr(google_login, "_run_browser_flow", lambda **k: pytest.fail("browser flow ran"))
+    assert google_login.get_credentials(allow_publish=True) is not None
+
+
+def test_token_refresh_keeps_the_granted_scopes(token_path, monkeypatch):
+    from google.oauth2.credentials import Credentials
+
+    google_login._save_credentials(_creds(granted=WRITE, expired=True))
+
+    def fake_refresh(self, request):
+        self.token = "refreshed"
+        self.expiry = _naive_utc_in(hours=1)  # Google's reply carried no `scope`
+
+    monkeypatch.setattr(Credentials, "refresh", fake_refresh)
+    refreshed = google_login._load_saved_credentials()
+    assert refreshed.token == "refreshed"
+    import json as _json
+
+    assert set(_json.loads(token_path.read_text())["granted_scopes"]) == set(WRITE)  # the refresh rewrote the file
+    assert google_login.has_publish_access() is True
+
+
+def test_browser_consent_for_publish_asks_for_the_write_scopes(monkeypatch, local_redirect):
+    seen = _fake_browser(monkeypatch, lambda q: f"{q['redirect_uri']}?state={q['state']}&code=abc123")
+    from google_auth_oauthlib.flow import Flow
+
+    monkeypatch.setattr(Flow, "fetch_token", lambda self, **k: None)
+    monkeypatch.setattr(Flow, "credentials", property(lambda self: "CREDS"))
+    google_login._run_browser_flow(scopes=google_login.PUBLISH_SCOPES)
+    assert set(seen["scope"].split()) == set(google_login.PUBLISH_SCOPES)
+
+
+def test_google_sign_in_tool_allow_publish_routes_to_the_opt_in(monkeypatch, token_path):
+    from resume_agent.agent import mcp_discovery as m
+
+    monkeypatch.setattr(m, "resolve_user_id", lambda: 1)
+    monkeypatch.setattr(m, "get_db_connection", lambda: type("C", (), {"execute": lambda *a: type("R", (), {"fetchone": lambda self: None})()})())
+    seen = []
+    monkeypatch.setattr(google_login, "get_google_services", lambda **k: seen.append(k) or ("d", "s"))
+    assert "publishing enabled" in m.google_sign_in(allow_publish=True)
+    assert seen[-1]["allow_publish"] is True
+    m.google_sign_in()
+    assert "allow_publish" not in seen[-1]  # the default path never asks for write scopes

@@ -34,7 +34,12 @@ class ATSAPIProvider:
         self._refresh = False
         self.catalog = catalog
         self.cache = cache or get_cache_store()
+        # Two hashes on purpose. `catalog_hash` (the YAML alone) keys the feed
+        # cache: it only needs to refetch when the guardrails change, and adding
+        # a company must not invalidate every cached feed. `query_hash` also
+        # covers added companies, and keys whole-search results.
         self.catalog_hash = catalog.catalog_hash
+        self.query_hash = catalog.query_hash
 
     def fetch_stubs(self, criteria: dict[str, Any], max_results: int) -> list[dict[str, Any]]:
         # An explicit refresh has to reach the feed cache. Busting only the
@@ -404,7 +409,12 @@ def detect_api(company: TrackedCompany) -> Optional[dict[str, str]]:
     lever_match = re.search(r"jobs\.lever\.co/([^/?#]+)", url)
     if lever_match:
         return {"type": "lever", "url": f"https://api.lever.co/v0/postings/{lever_match.group(1)}?mode=json"}
-    greenhouse_match = re.search(r"job-boards(?:\.eu)?\.greenhouse\.io/([^/?#]+)", url)
+    # job-boards.greenhouse.io, boards.greenhouse.io (classic) and the .eu
+    # variants. An `/embed/job_board?for=<token>` URL carries its token in the
+    # query, and must never yield the path segment "embed".
+    greenhouse_match = re.search(r"(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/[^?#]*\?(?:[^#]*&)?for=([^&#]+)", url)
+    if not greenhouse_match:
+        greenhouse_match = re.search(r"(?:job-)?boards(?:\.eu)?\.greenhouse\.io/(?!embed(?:/|$|\?|#))([^/?#]+)", url)
     if greenhouse_match:
         return {"type": "greenhouse", "url": f"https://boards-api.greenhouse.io/v1/boards/{greenhouse_match.group(1)}/jobs"}
     return None

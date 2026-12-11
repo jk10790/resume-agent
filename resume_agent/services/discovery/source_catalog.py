@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -89,8 +90,21 @@ class SourceCatalog:
     title_guardrails: TitleGuardrails
     body_guardrails: BodyGuardrails
     tracked_companies: list[TrackedCompany]
+    # Hash of the YAML file alone. It keys the per-company feed cache, which only
+    # needs to refetch when the guardrails that prune feed bodies change.
     catalog_hash: str
     source_path: str
+    # Hash of the companies merged in from the `companies` table, "" when none
+    # were. Kept apart from `catalog_hash` so that adding one company changes the
+    # query cache key without invalidating every cached feed.
+    added_companies_hash: str = ""
+
+    @property
+    def query_hash(self) -> str:
+        """Identity of the *effective* catalog, for caching whole search results."""
+        if not self.added_companies_hash:
+            return self.catalog_hash
+        return sha256(f"{self.catalog_hash}|{self.added_companies_hash}".encode("utf-8")).hexdigest()
 
     def enabled_companies(self) -> list[TrackedCompany]:
         return [company for company in self.tracked_companies if company.enabled]
@@ -147,6 +161,65 @@ def _load_company(raw: object, index: int) -> TrackedCompany:
     if not company.api_url:
         raise SourceCatalogError(f"tracked_companies[{index}].api_url is required.")
     return company
+
+
+def select_added_companies(catalog: SourceCatalog, rows: list[dict]) -> list[TrackedCompany]:
+    """The `companies` table rows that join `catalog` as extra tracked companies.
+
+    The single rule for what a table row contributes, shared by the search path
+    (`merge_company_rows`) and `export_catalog_to_yaml`. A row is skipped when it
+    is disabled, has no resolved board (`company_research_record` writes bare
+    name-only rows), names a provider this app cannot read, or duplicates an
+    ENABLED curated entry by name or api_url -- the curated entry wins. A
+    disabled curated entry blocks nothing: the user explicitly added the row.
+    """
+    taken_names = {c.name.casefold() for c in catalog.tracked_companies if c.enabled}
+    taken_urls = {c.api_url for c in catalog.tracked_companies if c.enabled}
+    added: list[TrackedCompany] = []
+    for row in rows:
+        if not row.get("enabled"):
+            continue
+        name = str(row.get("name") or "").strip()
+        provider = str(row.get("provider") or "").strip().lower()
+        careers_url = str(row.get("careers_url") or "").strip()
+        api_url = str(row.get("api_url") or "").strip()
+        if not (name and provider and careers_url and api_url) or provider not in SUPPORTED_ATS_PROVIDERS:
+            continue
+        if name.casefold() in taken_names or api_url in taken_urls:
+            continue
+        taken_names.add(name.casefold())
+        taken_urls.add(api_url)
+        added.append(
+            TrackedCompany(
+                name=name,
+                enabled=True,
+                provider=provider,
+                careers_url=careers_url,
+                api_url=api_url,
+                tags=[str(tag) for tag in (row.get("tags") or [])],
+                sponsorship_policy=str(row.get("sponsorship_policy") or "unknown").strip().lower() or "unknown",
+            )
+        )
+    return added
+
+
+def merge_company_rows(catalog: SourceCatalog, rows: list[dict]) -> SourceCatalog:
+    """`catalog` plus the table rows `select_added_companies` accepts.
+
+    Returns a new catalog. The loaded one is a shared, cached object and is never
+    mutated; with nothing to add it is returned as is.
+    """
+    added = select_added_companies(catalog, rows)
+    if not added:
+        return catalog
+    fingerprint = json.dumps(
+        [[c.name, c.provider, c.careers_url, c.api_url, c.tags, c.sponsorship_policy] for c in added]
+    )
+    return replace(
+        catalog,
+        tracked_companies=[*catalog.tracked_companies, *added],
+        added_companies_hash=sha256(fingerprint.encode("utf-8")).hexdigest(),
+    )
 
 
 # Parsed catalogs keyed by path and file stamp. A DiscoverRolesService is built

@@ -5,8 +5,8 @@ answers two questions:
 
 1. Given a bare company name or a careers URL, is there a public ATS board for
    it? (`resolve_company`)
-2. Can the `companies` table be written back out in the YAML's own format, so
-   the catalog stays reviewable in a diff? (`export_catalog_to_yaml`)
+2. Can the `companies` table's additions be written out after the curated
+   YAML entries, so the catalog stays reviewable in a diff? (`export_catalog_to_yaml`)
 
 No credentialed scraping happens here. Every probe below is a plain GET against
 a documented, public ATS list endpoint -- the same ones `ats_provider.py`
@@ -16,7 +16,7 @@ already reads at search time.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -28,7 +28,7 @@ from ...config import settings
 from ...storage.user_store import list_companies, upsert_company
 from ...utils.logger import logger
 from .ats_provider import detect_api
-from .source_catalog import SourceCatalog, TrackedCompany, load_source_catalog
+from .source_catalog import SourceCatalog, TrackedCompany, load_source_catalog, select_added_companies
 
 _USER_AGENT = "ResumeAgent-CompanyResolver/1.0"
 
@@ -44,7 +44,7 @@ _USER_AGENT = "ResumeAgent-CompanyResolver/1.0"
 _PROBE_PROVIDERS: tuple[tuple[str, str, str], ...] = (
     (
         "greenhouse",
-        "https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true",
+        "https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
         "https://job-boards.greenhouse.io/{token}",
     ),
     (
@@ -271,36 +271,18 @@ def resolve_company(
     return ResolutionResult(resolved=False, name=raw, attempts=attempts)
 
 
-def _to_yaml_entry(company: dict[str, Any]) -> dict[str, Any]:
-    """One `companies` row, shaped exactly like a `tracked_companies` entry.
-
-    Field set and order matches `source_catalog._load_company`'s expectations
-    (and the hand-authored YAML's own order) so a round-tripped file loads
-    identically to a hand-edited one. Bookkeeping columns the YAML has never
-    carried (added_by, added_at, id) are dropped.
-    """
-    return {
-        "name": company["name"],
-        "enabled": bool(company["enabled"]),
-        "provider": company.get("provider") or "",
-        "careers_url": company.get("careers_url") or "",
-        "api_url": company.get("api_url") or "",
-        "tags": list(company.get("tags") or []),
-        "sponsorship_policy": company.get("sponsorship_policy") or "unknown",
-    }
-
-
 def export_catalog_to_yaml(path: str | Path, *, source_yaml_path: Optional[str] = None) -> None:
-    """Write the `companies` table back out in the catalog YAML's own format.
+    """Write the curated catalog plus the `companies` table's additions to `path`.
 
-    Guardrails stay untouched: `title_guardrails` and `body_guardrails` are
-    regexes under human review, not data derived from any table, so they are
-    read verbatim from the source YAML (default: the configured
-    `discovery_sources.yml`) and carried through byte-for-byte as parsed
-    values. Only `tracked_companies` is regenerated, from the `companies`
-    table, in `list_companies()`'s deterministic (name-sorted) order -- so
-    two exports with no intervening writes to `companies` produce identical
-    output, which is what `make export-catalog`'s reviewable diff depends on.
+    The curated `tracked_companies` in the source YAML (default: the configured
+    `discovery_sources.yml`) are kept as parsed, in their order, and only the
+    rows `select_added_companies` would merge into a search -- the same rule
+    `discover_search` applies -- are appended after them, in the table's
+    deterministic (name-sorted) order. Rows that rule skips (bare research rows,
+    duplicates of a curated entry) are not written. The guardrails are carried
+    through as parsed values. So two exports with no intervening writes to
+    `companies` are identical, and exporting never removes a curated entry.
+    Comments and formatting in the source file are not preserved.
     """
     source_path = Path(source_yaml_path or settings.resolved_discover_source_config_path)
     raw_text = source_path.read_text(encoding="utf-8")
@@ -308,8 +290,8 @@ def export_catalog_to_yaml(path: str | Path, *, source_yaml_path: Optional[str] 
     if not isinstance(payload, dict):
         raise ValueError(f"{source_path} is not a YAML mapping; cannot export a catalog onto it")
 
-    companies = list_companies()
-    payload["tracked_companies"] = [_to_yaml_entry(company) for company in companies]
+    added = select_added_companies(load_source_catalog(str(source_path)), list_companies())
+    payload["tracked_companies"] = [*(payload.get("tracked_companies") or []), *(asdict(c) for c in added)]
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,4 +299,4 @@ def export_catalog_to_yaml(path: str | Path, *, source_yaml_path: Optional[str] 
         yaml.safe_dump(payload, sort_keys=False, allow_unicode=True, width=1000),
         encoding="utf-8",
     )
-    logger.info("Exported catalog", path=str(out_path), companies=len(companies))
+    logger.info("Exported catalog", path=str(out_path), added=len(added))

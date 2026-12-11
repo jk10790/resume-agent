@@ -35,31 +35,6 @@ def _seed_from_catalog(catalog=None) -> None:
         )
 
 
-@pytest.fixture(autouse=True)
-def _clear_companies_table():
-    """The shared conftest fixture doesn't sweep `companies` / `company_evidence`
-    (they belong to WP4, added after that fixture's table list was written), so
-    this module clears them itself to keep tests independent of run order and
-    of each other -- notably the idempotency and round-trip tests, which need
-    to know the table starts empty.
-    """
-    conn = user_store.get_db_connection()
-    try:
-        conn.execute("DELETE FROM company_evidence")
-        conn.execute("DELETE FROM companies")
-        conn.commit()
-    finally:
-        conn.close()
-    yield
-    conn = user_store.get_db_connection()
-    try:
-        conn.execute("DELETE FROM company_evidence")
-        conn.execute("DELETE FROM companies")
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _fake_response(status_code: int, payload=None):
     response = Mock()
     response.ok = 200 <= status_code < 300
@@ -115,7 +90,7 @@ def test_resolve_company_datadog_resolves_a_real_board_and_writes_a_session_row(
 
     def fake_get(url, headers=None, timeout=None):
         calls.append(url)
-        assert url == "https://boards-api.greenhouse.io/v1/boards/datadog/jobs?content=true"
+        assert url == "https://boards-api.greenhouse.io/v1/boards/datadog/jobs"
         return _fake_response(200, _DATADOG_GREENHOUSE_PAYLOAD)
 
     monkeypatch.setattr(company_resolver.requests, "get", fake_get)
@@ -127,7 +102,7 @@ def test_resolve_company_datadog_resolves_a_real_board_and_writes_a_session_row(
     assert result.company["name"] == "Datadog"
     assert result.company["provider"] == "greenhouse"
     assert result.company["added_by"] == "session"
-    assert result.company["api_url"] == "https://boards-api.greenhouse.io/v1/boards/datadog/jobs?content=true"
+    assert result.company["api_url"] == "https://boards-api.greenhouse.io/v1/boards/datadog/jobs"
     assert result.company["careers_url"] == "https://job-boards.greenhouse.io/datadog"
     # Only the first probe (greenhouse, the first entry in _PROBE_PROVIDERS,
     # for the single candidate token "datadog") should have been needed.
@@ -217,41 +192,80 @@ def test_seeding_never_downgrades_a_session_added_company(monkeypatch):
     assert user_store.get_company("Capital One")["added_by"] == "session"
 
 
+def _source_entries() -> list[dict]:
+    return yaml.safe_load(Path("config/discovery_sources.yml").read_text())["tracked_companies"]
+
+
 def test_export_catalog_round_trips(tmp_path: Path):
-    """Acceptance criterion: `export_catalog_to_yaml` round-trips -- export,
-    re-seed, export again, byte-identical.
-    """
+    """Export, re-seed, export again: byte-identical. Seeding the table from the
+    catalog adds nothing new, so the export is exactly the curated entries."""
     catalog = company_resolver.load_source_catalog()
-    expected_distinct = len({company.name.strip().lower() for company in catalog.tracked_companies})
     _seed_from_catalog(catalog)
 
     first_path = tmp_path / "export_1.yml"
     export_catalog_to_yaml(first_path)
 
     exported = yaml.safe_load(first_path.read_text())
-    # The source catalog has one
-    # case-only duplicate name ("Wayve" / "wayve"), so the distinct company
-    # count is 303, not the 304 raw entries in the YAML.
-    assert len(exported["tracked_companies"]) == expected_distinct
-    # Guardrails are carried through untouched from the source YAML.
+    # Every curated entry survives verbatim and in order -- including the
+    # case-only duplicate ("Wayve" / "wayve") the table collapses.
+    assert exported["tracked_companies"] == _source_entries()
+    assert len(exported["tracked_companies"]) == len(catalog.tracked_companies)
     source = yaml.safe_load(Path("config/discovery_sources.yml").read_text())
     assert exported["title_guardrails"] == source["title_guardrails"]
     assert exported["body_guardrails"] == source["body_guardrails"]
 
-    # Re-seed from the same source catalog. This must be a no-op on the table
-    # (idempotency, tested separately above) so the second export matches.
     _seed_from_catalog(catalog)
-
     second_path = tmp_path / "export_2.yml"
     export_catalog_to_yaml(second_path)
 
     assert first_path.read_text() == second_path.read_text()
 
 
-def test_export_catalog_excludes_companies_with_no_row(tmp_path: Path):
-    # An empty companies table exports an empty tracked_companies list, not an
-    # error -- export is a pure reflection of the table, whatever it holds.
+def test_export_catalog_with_an_empty_table_keeps_every_curated_entry(tmp_path: Path):
+    # The old export replaced tracked_companies with the table alone, so an empty
+    # table wiped the 300+ curated entries. It must not.
     out_path = tmp_path / "empty_export.yml"
     export_catalog_to_yaml(out_path)
     exported = yaml.safe_load(out_path.read_text())
-    assert exported["tracked_companies"] == []
+    assert exported["tracked_companies"] == _source_entries()
+    assert len(exported["tracked_companies"]) > 100
+
+
+def test_export_catalog_appends_added_companies_after_the_curated_ones(tmp_path: Path):
+    curated = _source_entries()
+    user_store.upsert_company(
+        "Zeta Added Co",
+        provider="greenhouse",
+        careers_url="https://job-boards.greenhouse.io/zetaadded",
+        api_url="https://boards-api.greenhouse.io/v1/boards/zetaadded/jobs",
+        tags=["resolved"],
+        sponsorship_policy="unknown",
+        added_by="session",
+    )
+    # Rows the merge rule skips must not be written either: a bare research row,
+    # and a row duplicating a curated company by name.
+    user_store.upsert_company("Bare Research Co", added_by="session")
+    user_store.upsert_company(
+        curated[0]["name"].upper(),
+        provider="greenhouse",
+        careers_url="https://job-boards.greenhouse.io/dupe",
+        api_url="https://boards-api.greenhouse.io/v1/boards/dupe/jobs",
+        added_by="session",
+    )
+
+    out_path = tmp_path / "export_added.yml"
+    export_catalog_to_yaml(out_path)
+    exported = yaml.safe_load(out_path.read_text())["tracked_companies"]
+
+    assert exported[: len(curated)] == curated
+    assert exported[len(curated) :] == [
+        {
+            "name": "Zeta Added Co",
+            "enabled": True,
+            "provider": "greenhouse",
+            "careers_url": "https://job-boards.greenhouse.io/zetaadded",
+            "api_url": "https://boards-api.greenhouse.io/v1/boards/zetaadded/jobs",
+            "tags": ["resolved"],
+            "sponsorship_policy": "unknown",
+        }
+    ]
