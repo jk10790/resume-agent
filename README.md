@@ -206,7 +206,7 @@ resume-agent/
 │   ├── prompts/library/    # One Markdown file per LLM task (tier declared in frontmatter)
 │   ├── pipelines/          # Fit/tailor/publish, session suspend/resume (resumable.py)
 │   ├── validation/         # Deterministic grounding rules
-│   ├── review/, skills/    # Review bundles, ATS parsing, skill helpers
+│   ├── review/             # Review bundles, ATS parsing
 │   ├── services/           # LLM, brief, discovery (services/discovery/)
 │   ├── storage/, tracking/, utils/, config.py
 ├── docs/ARCHITECTURE.md    # The design doc
@@ -237,4 +237,4 @@ resume-agent/
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

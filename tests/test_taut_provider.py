@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+pytest.importorskip("taut")
+
 from resume_agent.services.llm_providers import TautProvider, create_provider
 from resume_agent.services.llm_service import LLMService
 from resume_agent.utils.exceptions import LLMError
