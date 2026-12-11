@@ -169,7 +169,7 @@ class DiscoverRolesService:
         if not settings.discover_enabled or not self.provider:
             raise DiscoverConfigError(DISCOVER_STATUS_REASONS["provider_missing"])
 
-    def _query_cache_key(self, user_id: int, normalized: dict[str, Any]) -> str:
+    def _query_cache_key(self, user_id: int, normalized: dict[str, Any], compiled_brief: Any = None) -> str:
         catalog_hash = None
         if getattr(self.provider, "name", None) == "ats_api":
             # The effective catalog, so a newly added company is not hidden by
@@ -182,6 +182,14 @@ class DiscoverRolesService:
                 "role_expansion_version": settings.discover_role_expansion_version,
                 "provider": self.provider.name if self.provider else "none",
                 "catalog_hash": catalog_hash,
+                # The brief's hard filters shape what a search returns, so a
+                # different brief must not read another brief's cached ids.
+                # None (no brief) is a distinct value from any brief.
+                "brief": (
+                    None
+                    if compiled_brief is None
+                    else json.dumps(getattr(compiled_brief, "raw", None), sort_keys=True, default=str)
+                ),
             },
             sort_keys=True,
         )
@@ -736,7 +744,7 @@ class DiscoverRolesService:
         if not normalized["search_intent"] and not normalized["role_families"]:
             raise ValueError("Add search intent or at least one role family.")
 
-        search_key = self._query_cache_key(user_id, normalized)
+        search_key = self._query_cache_key(user_id, normalized, compiled_brief)
         warnings: list[str] = []
         cached_entry = None if normalized["refresh"] else self.cache.peek("discover_query", search_key, include_expired=True)
         cached = cached_entry["payload"] if cached_entry and not cached_entry["is_expired"] else None

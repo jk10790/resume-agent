@@ -37,9 +37,11 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
+from ..config import settings
 from ..llm.session_executor import PreparedTask, accept_completion
 from ..storage import user_store
 from ..utils.logger import logger
+from .discovery.ats_provider import _WORK_MODE_RE
 from .discovery.role_families import ROLE_FAMILY_EXPANSIONS
 
 # Three or more dismissals citing the *same* stated reason before a brief edit
@@ -322,6 +324,93 @@ def _normalise_location(value: Any) -> str:
     return _LOCATION_SEPARATORS.sub(" ", str(value or "").lower()).strip()
 
 
+# --- Remote roles located abroad -------------------------------------------
+# A remote posting still names where the employer can hire. "Romania (Remote)"
+# must not satisfy a brief whose places are all in the US. This function never
+# invents a rejection, though: a segment counts as foreign only if it names a
+# place on the lists below, so a place nobody listed is kept.
+_US_STATE_NAMES = (
+    "alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|"
+    "illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|"
+    "mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|"
+    "north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|"
+    "utah|vermont|virginia|washington|west virginia|wisconsin|wyoming|district of columbia"
+)
+_US_STATE_CODES = frozenset(
+    "al ak az ar ca co ct de fl ga hi id il in ia ks ky la me md ma mi mn ms mo mt ne nv nh nj nm ny nc nd oh ok "
+    "or pa ri sc sd tn tx ut vt va wa wv wi wy dc".split()
+)
+# Countries and regions are kept apart from cities: a code ("CA", "IN", "DE")
+# beside a country name is that country's code, not a US state.
+_FOREIGN_COUNTRIES = (
+    "canada|mexico|brazil|argentina|colombia|chile|peru|uk|united kingdom|england|scotland|wales|ireland|germany|"
+    "france|spain|portugal|italy|netherlands|belgium|poland|romania|bulgaria|ukraine|czechia|czech republic|"
+    "hungary|greece|turkey|sweden|norway|denmark|finland|switzerland|austria|estonia|latvia|lithuania|serbia|"
+    "croatia|india|pakistan|bangladesh|sri lanka|china|japan|south korea|korea|singapore|philippines|vietnam|"
+    "indonesia|malaysia|thailand|taiwan|hong kong|australia|new zealand|israel|uae|united arab emirates|"
+    "saudi arabia|egypt|nigeria|kenya|south africa|ghana|morocco|emea|apac|latam|latin america|south america|"
+    "europe|eu|european union|dach|nordics|anz|asia|africa|middle east|oceania"
+)
+_FOREIGN_CITIES = (
+    "london|dublin|paris|berlin|munich|amsterdam|madrid|barcelona|lisbon|warsaw|krakow|bucharest|prague|vienna|"
+    "stockholm|copenhagen|zurich|toronto|vancouver|montreal|ottawa|calgary|bangalore|bengaluru|mumbai|delhi|"
+    "hyderabad|pune|chennai|sydney|melbourne|tokyo|seoul|tel aviv|dubai|sao paulo|mexico city|buenos aires|"
+    "manila|jakarta|kuala lumpur|bangkok|hanoi|lagos|nairobi|cairo|cape town|johannesburg"
+)
+
+
+def _word_regex(pipe_separated: str) -> "re.Pattern[str]":
+    return re.compile(r"\b(?:" + "|".join(re.escape(n) for n in pipe_separated.split("|")) + r")\b")
+
+
+_US_STATE_RE = _word_regex(_US_STATE_NAMES)
+_FOREIGN_COUNTRY_RE = _word_regex(_FOREIGN_COUNTRIES)
+_FOREIGN_CITY_RE = _word_regex(_FOREIGN_CITIES)
+_US_CODE_RE = re.compile(r",\s*([a-z]{2})\b")
+# "Latin America" / "South America" are not the US.
+_US_AMERICA_RE = re.compile(r"(?<!latin )(?<!south )\bamericas?\b|\bamer\b")
+_LOCATION_SEGMENTS = re.compile(r"[;|]")
+
+
+def _remote_scope_terms_regex() -> "re.Pattern[str]":
+    """US-or-anywhere scope words, from `settings.discover_remote_scope_terms`
+    (the list the ATS include-location gate already uses), word-bounded."""
+    terms = settings.discover_remote_scope_terms_list
+    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(t) for t in terms) + r")(?!\w)") if terms else re.compile(r"(?!)")
+
+
+def _foreign_remote_segments(location: str, included_keys: List[str]) -> List[str]:
+    """Segments of a remote role's location that name only places outside the brief.
+
+    Returns the foreign segments when *every* segment left after stripping
+    work-mode words is foreign, else []. A segment is fine when it contains an
+    included place, carries a US marker, or names no listed foreign place.
+    """
+    segments = []
+    for raw in _LOCATION_SEGMENTS.split(location):
+        text = re.sub(r"\s+", " ", _WORK_MODE_RE.sub(" ", raw.lower())).strip(" ,-/()[]:.")
+        if text:
+            segments.append(text)
+    scope_re = _remote_scope_terms_regex()
+    foreign: List[str] = []
+    for text in segments:
+        key = _normalise_location(text)
+        if any(inc in key for inc in included_keys):
+            return []
+        has_country = bool(_FOREIGN_COUNTRY_RE.search(text))
+        has_city = bool(_FOREIGN_CITY_RE.search(text))
+        if _US_STATE_RE.search(text) or _US_AMERICA_RE.search(text) or scope_re.search(text):
+            return []
+        code = _US_CODE_RE.search(text)
+        if code and code.group(1) in _US_STATE_CODES and not has_country:
+            return []
+        if has_country or has_city:
+            foreign.append(text)
+        else:
+            return []
+    return foreign
+
+
 def _infer_title_seniority(title: str) -> Optional[str]:
     for band, pattern in _SENIORITY_TITLE_PATTERNS:
         if pattern.search(title or ""):
@@ -356,6 +445,15 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
     seniority floor, title_positive, remote mode, locations, avoid/must-have
     keywords. Returns `FilterVerdict(accepted=True)` only if every applicable
     check passes.
+
+    Locations: an onsite/hybrid role must contain one of `include_locations`.
+    A remote role passes that list unchecked unless the list names a specific
+    place (not only "remote") and every ";"/"|"-separated segment of the role's
+    location (work-mode words stripped, empty ones dropped) names a recognised
+    foreign country, region or city -- "Romania (Remote)" and "Remote; EMEA" are
+    rejected against a US brief. A segment with an included place or a US marker
+    (state, "US", "Americas", "Worldwide"...), or naming no listed foreign place,
+    keeps the role: an unknown location is never grounds for a rejection.
 
     Seniority floor is deliberately checked *before* title_positive. A brief
     that sets `level.floor: staff` compiles to both `seniority: staff` and
@@ -455,6 +553,21 @@ def evaluate_hard_filters(compiled: CompiledBrief, role: Dict[str, Any]) -> Filt
             )
             return FilterVerdict(
                 False, clause, f"location '{location}' matches none of {compiled.include_locations}"
+            )
+    if included_keys and is_remote and location_key:
+        # Work-mode words ("remote") are not places; a brief naming only those
+        # has no place to hold a remote role to.
+        places = [k for k in (_normalise_location(_WORK_MODE_RE.sub(" ", i)) for i in included_keys) if k]
+        foreign = _foreign_remote_segments(location, places) if places else []
+        if foreign:
+            clause = _find_clause(
+                compiled, ["include", "location", "remote"], f"location must be one of {compiled.include_locations}"
+            )
+            return FilterVerdict(
+                False,
+                clause,
+                f"remote role located outside the brief's places: '{location}' names only {foreign}, "
+                f"none of {compiled.include_locations}",
             )
 
     for keyword in compiled.avoid_keywords:
