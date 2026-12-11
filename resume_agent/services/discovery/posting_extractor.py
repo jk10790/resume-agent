@@ -9,6 +9,8 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
+from ...utils.posting_age import relative_posted_label  # noqa: F401  (re-exported)
+
 
 KNOWN_ATS_DOMAINS = {
     "boards.greenhouse.io",
@@ -50,21 +52,6 @@ def source_quality_for_domain(domain: str) -> str:
     if domain.startswith("jobs.") or domain.startswith("careers."):
         return "company_public"
     return "general_web"
-
-
-def relative_posted_label(posted_at: str | None) -> str | None:
-    if not posted_at:
-        return None
-    try:
-        dt = datetime.fromisoformat(posted_at.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    age = datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
-    if age < timedelta(days=1):
-        hours = max(1, int(age.total_seconds() // 3600))
-        return f"{hours} hour{'s' if hours != 1 else ''} ago"
-    days = max(1, age.days)
-    return f"{days} day{'s' if days != 1 else ''} ago"
 
 
 @dataclass
@@ -299,9 +286,8 @@ def extract_posting_from_html(url: str, html: str, matched_title_variant: str | 
 
     apply_url = apply_url.strip() if isinstance(apply_url, str) and apply_url.strip() else None
     canonical_url = normalize_url(apply_url or url)
-    posted_label = posted_at[:10] if posted_at else None
-    if not posted_label:
-        posted_label = relative_posted_label(posted_at)
+    # Same relative format everywhere; the store recomputes it on every read.
+    posted_label = relative_posted_label(posted_at) or (posted_at[:10] if posted_at else None)
     readable_text = _clean_text(visible_text)
     raw_text_hash = sha256(readable_text.encode("utf-8")).hexdigest() if readable_text else None
 

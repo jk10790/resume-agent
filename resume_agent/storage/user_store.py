@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..config import settings
+from ..utils.posting_age import relative_posted_label
 
 
 DB_PATH = settings.resolved_application_db_path
@@ -775,6 +776,10 @@ def _normalize_discovered_role_row(row: sqlite3.Row) -> Dict[str, Any]:
         payload["fit_evaluation"] = _json_loads(payload.pop("fit_evaluation_json") or "null", None)
     if payload.get("fit_should_apply") is not None:
         payload["fit_should_apply"] = bool(payload["fit_should_apply"])
+    # The stored label is the age at save time and goes stale; recompute it from
+    # posted_at on every read. It remains only as the fallback for rows with no
+    # parseable posted_at.
+    payload["posted_label"] = relative_posted_label(payload.get("posted_at")) or payload.get("posted_label")
     return payload
 
 
