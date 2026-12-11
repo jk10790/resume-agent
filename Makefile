@@ -1,6 +1,6 @@
 # Makefile for common tasks
 
-.PHONY: help install test test-integration test-frontend-playwright test-backend-api test-all lint format clean setup ui api frontend dev stop export-catalog
+.PHONY: help install test test-all lint format clean setup ui api frontend dev stop export-catalog
 
 PYTHON ?= $(shell if [ -x "./.venv/bin/python" ]; then printf '%s' "./.venv/bin/python"; else command -v python; fi)
 
@@ -25,46 +25,8 @@ install:
 test:
 	pytest -v
 
-test-integration:
-	@echo "Running E2E integration tests (requires INTEGRATION_TESTS=true)"
-	INTEGRATION_TESTS=true pytest tests/test_integration_e2e.py -v -s
-
-
-test-frontend-playwright:
-	@echo "Running React UI Playwright tests (requires UI_TESTS=true)"
-	@echo ""
-	@echo "⚠️  IMPORTANT: Both servers must be running before tests:"
-	@echo "   1. Start backend:  make api (or: python -m uvicorn api.main:app --reload --port 8000)"
-	@echo "   2. Start frontend: make frontend (or: cd frontend && npm run dev)"
-	@echo "   3. Then run: UI_TESTS=true pytest tests/test_frontend_playwright.py -v"
-	@echo ""
-	@if ! lsof -ti:8000 > /dev/null 2>&1; then \
-		echo "❌ Backend server (port 8000) is NOT running!"; \
-		echo "   Start it with: make api"; \
-		echo ""; \
-	fi
-	@if ! lsof -ti:3000 > /dev/null 2>&1; then \
-		echo "❌ Frontend server (port 3000) is NOT running!"; \
-		echo "   Start it with: make frontend"; \
-		echo ""; \
-	fi
-	@if lsof -ti:8000 > /dev/null 2>&1 && lsof -ti:3000 > /dev/null 2>&1; then \
-		echo "✓ Both servers are running. Starting tests..."; \
-		echo ""; \
-		UI_TESTS=true pytest tests/test_frontend_playwright.py -v -s; \
-	else \
-		echo "⚠️  Please start both servers first, then run tests again."; \
-		exit 1; \
-	fi
-
-test-backend-api:
-	@echo "Running backend API integration tests"
-	pytest tests/test_backend_api_integration.py -v
-
 test-all:
 	pytest -v
-	@echo "\nTo run integration tests: make test-integration"
-		@echo "To run React UI tests: make test-frontend-playwright"
 
 lint:
 	@echo "Linting with flake8..."

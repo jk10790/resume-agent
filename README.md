@@ -15,9 +15,10 @@ An AI-powered resume tailoring and job application assistant that helps you:
 - **Google Docs integration** – Read/write resumes via Google Docs (OAuth or file-based auth)
 - **Application tracking** – SQLite-backed application tracker
 - **Change logging** – Markdown diffs of resume changes
-- **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude)
+- **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude), optional taut
 - **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 - **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)). Fit and tailoring answers are checked by code: every must-have in the posting must be answered with a verbatim resume quote, years are counted from your resume's dates, the score is capped when a hard requirement is not shown, and drafts get a recruiter-search check (no ATS score)
+- **Claude Code plugin** – a standalone plugin version of the MCP server lives at [jk10790/job-search-mcp](https://github.com/jk10790/job-search-mcp)
 - **Prompt library** – one Markdown file per LLM task, each declaring its model tier ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 
 ## Quick Start
@@ -72,14 +73,10 @@ Run: `ollama serve` and `ollama pull llama2`
 `ANTHROPIC_API_KEY=<your_key>`  
 `ANTHROPIC_MODEL=claude-sonnet-4-20250514`
 
-**Model choice**  
-Yes – a more capable model generally follows instructions more reliably (e.g. “replace this word”, “break these sentences”) and can improve resume quality and tailoring. You’re already on Groq’s strongest option (`llama-3.3-70b-versatile`). For even more consistent instruction-following you can switch to OpenAI:
+**Taut (optional)**  
+`LLM_PROVIDER=taut` routes calls through the taut middleware (tiered models, cost accounting). taut is not on PyPI: it needs a local editable install (`pip install -e ../taut`; see `requirements.txt`).
 
-- **OpenAI `gpt-4o`** – Best instruction-following and nuance; higher cost.  
-  In `.env`: `LLM_PROVIDER=openai`, `OPENAI_API_KEY=<key>`, `OPENAI_MODEL=gpt-4o`
-- **OpenAI `gpt-4o-mini`** – Good balance of cost and quality (default if you only set `LLM_PROVIDER=openai`).
-
-So: **better LLM → better understanding and more reliable edits**; the app supports Groq (current) and OpenAI so you can switch via `.env` without code changes.
+A more capable model generally follows edit instructions more reliably. Switching providers needs only `.env` changes, e.g. `OPENAI_MODEL=gpt-4o`.
 
 ### Google API (web app only)
 
@@ -138,7 +135,7 @@ To run them separately: `make api` (port 8000) and `make frontend` (port 3000).
 
 ### Command line
 
-The CLI only reads the application tracker. The `evaluate`, `tailor` and `apply` subcommands exist but exit immediately with "Google Drive/Docs are available only via the web app"; use the web UI for those.
+The CLI only reads the application tracker. The `evaluate`, `tailor` and `apply` subcommands exist but exit with status 1 after printing "Google Drive/Docs are available only via the web app." (no resume work is done); use the web UI for those.
 
 ```bash
 # List / search / stats
@@ -192,16 +189,10 @@ pytest tests/ -v
 **Test layout**
 
 - **Decisions, not just behaviour:** `test_task_registry.py` (model-tier policy over every task), `test_validation.py` (grounding rules), `test_pipelines.py` (step ordering and cost), `test_brief_service.py` (a brief clause removes roles)
-- **E2E (real APIs):** `test_northstar_e2e.py`, `test_integration_e2e.py` – needs provider credentials
-- **React UI (Playwright):** `test_frontend_playwright.py` – start backend and frontend (`make api`, `make frontend`), then:  
-  `UI_TESTS=true pytest tests/test_frontend_playwright.py -v`
+- **E2E (real APIs):** `test_northstar_e2e.py` – needs provider credentials
+- `test_taut_provider.py` is skipped when taut is not installed
 
-**Make targets**
-
-- `make test` – all tests  
-- `make test-integration` – E2E with real APIs  
-- `make test-frontend-playwright` – React Playwright (checks that servers are up)  
-- `make test-backend-api` – backend API integration suite  
+`make test` runs all tests (`make test-all` is equivalent).
 
 ## Project structure
 
@@ -238,11 +229,10 @@ resume-agent/
 **Google OAuth**  
 - *redirect_uri_mismatch* – Use exactly `http://localhost:8000/api/auth/google/callback` in Cloud Console and `.env`.  
 - *Access blocked / invalid request* – Add test users in OAuth consent screen; add required scopes.  
-- *deleted_client* – Remove `token.json` and re-run file-based auth if using legacy flow.
 
 **LLM**  
 - *Missing API key* – Set the key for your provider (`GROQ_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`).  
-- *Provider not found* – Set `LLM_PROVIDER` to `groq`, `ollama`, `openai`, or `anthropic`.
+- *Provider not found* – Set `LLM_PROVIDER` to `groq`, `ollama`, `openai`, `anthropic`, or `taut`.
 
 **General**  
 - `.env` must be in project root. Paths in config resolve relative to project root.
