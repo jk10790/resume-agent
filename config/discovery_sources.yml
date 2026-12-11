@@ -76,7 +76,7 @@ tracked_companies:
   tags:
   - developer-tools
   - product
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: Datadog
   enabled: true
   provider: greenhouse
@@ -130,7 +130,7 @@ tracked_companies:
   tags:
   - search
   - platform
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: Temporal
   enabled: true
   provider: ashby
@@ -518,7 +518,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/openai?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: affirm
   enabled: true
   provider: greenhouse
@@ -550,7 +550,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/axon/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: harvey
   enabled: true
   provider: ashby
@@ -582,7 +582,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/robinhood/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: upstart
   enabled: true
   provider: greenhouse
@@ -590,7 +590,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/upstart/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: verkada
   enabled: true
   provider: greenhouse
@@ -614,7 +614,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/sonyinteractiveentertainmentglobal/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: drweng
   enabled: true
   provider: greenhouse
@@ -622,7 +622,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/drweng/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: canonical
   enabled: true
   provider: greenhouse
@@ -654,7 +654,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/flyzipline/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: gusto
   enabled: true
   provider: greenhouse
@@ -694,7 +694,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/coupang/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: ripple
   enabled: true
   provider: greenhouse
@@ -750,7 +750,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/archer56/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: fivetran
   enabled: true
   provider: greenhouse
@@ -830,7 +830,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/chime/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: drata
   enabled: true
   provider: ashby
@@ -918,7 +918,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/instacart/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: ramp
   enabled: true
   provider: ashby
@@ -926,7 +926,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/ramp?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: relativity
   enabled: true
   provider: greenhouse
@@ -1006,7 +1006,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/faire/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: hinge-health
   enabled: true
   provider: ashby
@@ -1030,7 +1030,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/point72/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: trm-labs
   enabled: true
   provider: ashby
@@ -1054,7 +1054,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/attentive/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: braze
   enabled: true
   provider: greenhouse
@@ -1070,7 +1070,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/launchdarkly/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: liveviewtechnologiesinc
   enabled: true
   provider: greenhouse
@@ -1078,7 +1078,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/liveviewtechnologiesinc/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: sentry
   enabled: true
   provider: ashby
@@ -1150,7 +1150,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/oscar/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: polymarket
   enabled: true
   provider: ashby
@@ -1190,7 +1190,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/cresta/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: cribl
   enabled: true
   provider: greenhouse
@@ -1430,7 +1430,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/2k/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: abnormalsecurity
   enabled: true
   provider: greenhouse
@@ -1470,7 +1470,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/diligentcorporation/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: goteleport
   enabled: true
   provider: ashby
@@ -1766,7 +1766,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/handshake?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: heygen
   enabled: true
   provider: greenhouse
@@ -1934,7 +1934,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/assembledhq?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: babylist
   enabled: true
   provider: greenhouse
@@ -2038,7 +2038,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/imprint?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: invisibletech
   enabled: true
   provider: greenhouse
@@ -2398,7 +2398,7 @@ tracked_companies:
   api_url: https://api.ashbyhq.com/posting-api/job-board/frontcareers?includeCompensation=true
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: harnessinc
   enabled: true
   provider: greenhouse
@@ -2406,7 +2406,7 @@ tracked_companies:
   api_url: https://boards-api.greenhouse.io/v1/boards/harnessinc/jobs
   tags:
   - harvested
-  sponsorship_policy: unknown
+  sponsorship_policy: 'yes'
 - name: haydenai
   enabled: true
   provider: ashby
