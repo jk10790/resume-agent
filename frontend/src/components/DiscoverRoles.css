@@ -5,7 +5,9 @@
    part of the same product rather than a bolted-on tab.
    ========================================================================== */
 
-.discover-page {
+/* The modal portals to document.body, outside .discover-page, so the tokens must be declared on both. */
+.discover-page,
+.discover-modal-backdrop {
   --d-ink: #17373d;
   --d-ink-soft: #40585e;
   --d-muted: #6b7f85;
@@ -23,7 +25,9 @@
   --d-radius-md: 18px;
   --d-radius-sm: 12px;
   --d-shadow: 0 14px 34px rgba(34, 41, 47, 0.06);
+}
 
+.discover-page {
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
@@ -271,7 +275,8 @@
   box-shadow: none;
 }
 
-.discover-page :focus-visible {
+.discover-page :focus-visible,
+.discover-modal-backdrop :focus-visible {
   outline: 2px solid var(--d-accent);
   outline-offset: 2px;
 }
@@ -850,7 +855,10 @@
 @media (prefers-reduced-motion: reduce) {
   .discover-page *,
   .discover-page *::before,
-  .discover-page *::after {
+  .discover-page *::after,
+  .discover-modal-backdrop *,
+  .discover-modal-backdrop *::before,
+  .discover-modal-backdrop *::after {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
