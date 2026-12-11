@@ -47,10 +47,12 @@ reached by signing in, `ingest_posting` refuses it.
 
 from __future__ import annotations
 
+import ipaddress
 import re
-from typing import Any, Optional
+import socket
+from typing import Any, Callable, Optional
 from urllib import robotparser
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -75,6 +77,60 @@ _robots_cache: dict[str, robotparser.RobotFileParser] = {}
 
 class PostingFetchBlocked(RuntimeError):
     """Raised when a fetch is refused: robots.txt disallow, or an out-of-scope host."""
+
+
+_MAX_REDIRECTS = 5
+
+
+def require_public_url(url: str) -> None:
+    """Refuse anything but http(s) to a host whose every address is publicly routable.
+
+    URLs reach this server from web content, so a link to localhost or a cloud
+    metadata address must not be fetched. A host that re-resolves differently
+    between this check and the connection (DNS rebinding) is not covered.
+    """
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        raise PostingFetchBlocked("that link is not a valid URL") from None
+    if parsed.scheme not in ("http", "https"):
+        raise PostingFetchBlocked(f"only http and https links can be fetched, not {parsed.scheme or 'this'}")
+    host = parsed.hostname
+    if not host:
+        raise PostingFetchBlocked("that link has no host")
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, port)}
+    except (OSError, UnicodeError):
+        raise PostingFetchBlocked(f"could not resolve {host}") from None
+    for address in addresses:
+        try:
+            public = ipaddress.ip_address(address.split("%")[0]).is_global
+        except ValueError:
+            public = False
+        if not public:
+            raise PostingFetchBlocked(f"{host} is not a public address, so it will not be fetched")
+
+
+def get_public(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: int,
+    check: Optional[Callable[[str], None]] = None,
+) -> requests.Response:
+    """GET `url`, following up to 5 redirects by hand so every hop is checked before it is requested."""
+    for _ in range(_MAX_REDIRECTS + 1):
+        require_public_url(url)
+        if check:
+            check(url)
+        response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+        location = response.headers.get("Location")
+        if response.is_redirect and location:
+            url = urljoin(url, location)
+            continue
+        return response
+    raise PostingFetchBlocked("too many redirects")
 
 
 def _domain(url: str) -> str:
@@ -130,11 +186,11 @@ def fetch_posting_html(url: str, *, timeout: int = 20) -> str:
     of scope or robots.txt disallows the path. This is the only place in the
     ingest path that touches the network.
     """
-    _check_fetch_allowed(url)
-    response = requests.get(
+    response = get_public(
         url,
         headers={"User-Agent": _USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
         timeout=timeout,
+        check=_check_fetch_allowed,
     )
     response.raise_for_status()
     return response.text

@@ -53,7 +53,9 @@ Register it with:
     claude mcp add northstar-jobs -- /path/to/.venv/bin/python -m resume_agent.agent.mcp_discovery
 
 The user is resolved from RESUME_AGENT_USER_EMAIL, or automatically when the
-local database holds exactly one user.
+local database holds exactly one user (a fresh install gets a local one). No
+Google project, login or OAuth is involved: the resume is saved locally with
+`resume_save` (see `resume_agent/storage/resume_store.py`).
 """
 
 from __future__ import annotations
@@ -72,13 +74,13 @@ from urllib.parse import urlparse
 import requests
 from mcp.server.fastmcp import FastMCP
 
-from ..config import settings
+from ..config import PROJECT_ROOT, settings
 from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion, prepare_task
 from ..pipelines import resumable
 from ..pipelines.context import PipelineServices, TailorRequest
-from ..llm.pipeline import PipelineError
 from ..pipelines.context_serialization import tailor_context_from_dict, tailor_context_to_dict
-from ..pipelines.definitions import build_fit_pipeline, build_publish_pipeline, build_tailor_pipeline
+from ..pipelines.definitions import build_fit_pipeline, build_publish_pipeline
+from ..validation import requirements
 from ..services.brief_service import BriefError, BriefService
 from ..services.discover_roles_service import (
     DiscoverConfigError,
@@ -101,9 +103,8 @@ from ..services.discovery.posting_extractor import normalize_url, relative_poste
 from ..services.discovery.role_families import classify_archetype
 from ..services.discovery.source_catalog import SourceCatalogError, load_source_catalog
 from ..services.llm_service import extract_json_response
-from ..services.resume_source import ResumeUnavailable, normalize_doc_ids
-from . import google_login
-from ..storage import user_store
+from ..services.resume_source import ResumeUnavailable
+from ..storage import resume_store, user_store
 from ..storage.user_store import (
     get_company,
     get_db_connection,
@@ -124,6 +125,7 @@ from .tool_rendering import (
     paginate_text_blocks,
     render_resolution,
     render_role_detail,
+    sponsorship_summary,
     render_role_list,
     role_line,
 )
@@ -146,44 +148,69 @@ def resolve_user_id() -> int:
     """Find the local user these tools act for.
 
     The HTTP API reads this from a Google session, which a stdio MCP server has
-    no access to, so it is resolved from the database instead.
+    no access to, so it is resolved from the database instead: the user named by
+    RESUME_AGENT_USER_EMAIL; else the single user with a Google identity (so an
+    install that signed in to the web app resolves as before); else, with none
+    of those, the only user row; else -- a fresh install -- a new local user
+    with no Google identity.
     """
     email = os.environ.get("RESUME_AGENT_USER_EMAIL", "").strip()
     conn = get_db_connection()
-    if email:
-        row = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email.lower(),)).fetchone()
-        if not row:
-            raise UserResolutionError(f"No local user with email {email!r}.")
-        return int(row["id"])
-
-    rows = conn.execute("SELECT id, email FROM users WHERE google_sub IS NOT NULL").fetchall()
-    if len(rows) == 1:
-        return int(rows[0]["id"])
-    if not rows:
-        raise UserResolutionError("No signed-in local user. Sign in through the web UI once first.")
-    addresses = ", ".join(str(row["email"]) for row in rows)
-    raise UserResolutionError(f"Several local users ({addresses}). Set RESUME_AGENT_USER_EMAIL.")
-
-
-def _google_services(user_id: int, allow_publish: bool = False):
-    """Drive/Docs clients for reading the resume, signing in through the browser if needed.
-
-    `allow_publish=True` is only ever passed by `google_sign_in(allow_publish=True)`:
-    it runs the one-off write-scope consent. Every other caller stays read-only.
-
-    A stdio server cannot see the web app's Google session, so it keeps its own
-    login (see `google_login.py`). The first call opens Google's sign-in page and
-    blocks until you finish it; later calls reuse the saved, auto-refreshed token.
-    """
-    row = get_db_connection().execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
-    hint = str(row["email"]) if row and row["email"] else None
     try:
-        if allow_publish:
-            return google_login.get_google_services(interactive=True, login_hint=hint, allow_publish=True)
-        return google_login.get_google_services(interactive=True, login_hint=hint)
-    except google_login.GoogleLoginError as exc:
-        prefix = "Google sign-in with publishing access did not complete." if allow_publish else "Google sign-in needed to read your resume."
-        raise ResumeUnavailable(f"{prefix} {exc}", code="no_google_session") from exc
+        if email:
+            row = conn.execute("SELECT id FROM users WHERE lower(email) = ?", (email.lower(),)).fetchone()
+            if not row:
+                raise UserResolutionError(f"No local user with email {email!r}.")
+            return int(row["id"])
+
+        rows = conn.execute("SELECT id, email FROM users WHERE google_sub IS NOT NULL").fetchall()
+        if len(rows) == 1:
+            return int(rows[0]["id"])
+        if not rows:
+            rows = conn.execute("SELECT id, email FROM users").fetchall()
+            if len(rows) == 1:
+                return int(rows[0]["id"])
+            if not rows:
+                return int(user_store.create_local_user()["id"])
+        addresses = ", ".join(str(row["email"] or f"#{row['id']}") for row in rows)
+        raise UserResolutionError(f"Several local users ({addresses}). Set RESUME_AGENT_USER_EMAIL.")
+    finally:
+        conn.close()
+
+
+_NO_RESUME = (
+    "No resume saved yet. Call resume_save with one of: file_path=<a .pdf/.docx/.txt/.md file>, "
+    "text=<the pasted resume>, or, for a Google Doc, read it with your Google Drive connector and pass its "
+    "text with source=<the doc link>."
+)
+
+
+def _run_lacks_resume(row: Optional[dict]) -> bool:
+    """True for a run started before resumes were saved locally: no resume text on it, and the load step never ran."""
+    if not row:
+        return False
+    context = row.get("context") or {}
+    request = context.get("request") or {}
+    if not request:  # not a stored pipeline request at all: leave it to the pipeline to complain
+        return False
+    has_text = request.get("resume_text") or (context.get("fields") or {}).get("resume_text")
+    return not has_text and "load_resume" not in (row.get("completed_steps") or [])
+
+
+def _restart_message(start_tool: str) -> str:
+    return (
+        f"Not recorded: this run was started before resumes were saved locally and cannot continue; "
+        f"start again with {start_tool} (after resume_save)."
+    )
+
+
+def _saved_resume_text() -> Optional[str]:
+    """The saved resume's text, or None when there is none (or it cannot be read)."""
+    try:
+        saved = resume_store.load_resume()
+    except OSError:
+        return None
+    return saved.text if saved else None
 
 
 class BackendModelCallRefused(RuntimeError):
@@ -392,7 +419,7 @@ def discover_status() -> str:
         added = len(companies) - len(load_source_catalog().supported_companies())
         lines.append(
             f"catalog: {len(companies)} companies ({max(added, 0)} added via company_add), "
-            f"{sponsors} PERM-confirmed sponsors"
+            f"{sponsors} confirmed sponsors"
         )
 
     brief = _brief_service().get_active_brief(user_id)
@@ -594,7 +621,12 @@ def discover_role(role_id: int, text_offset: int = 0) -> str:
         freshness_summary = None
     freshness_summary = freshness_summary or "no sighting history recorded for this role yet"
 
-    return render_role_detail(role, freshness_summary=freshness_summary, text_offset=max(0, int(text_offset)))
+    return render_role_detail(
+        role,
+        freshness_summary=freshness_summary,
+        sponsorship_line=_sponsorship_line(role.get("company")),
+        text_offset=max(0, int(text_offset)),
+    )
 
 
 @mcp.tool()
@@ -1299,6 +1331,8 @@ def plan_search(intent: str) -> str:
     turn instead, exactly like every other `*_prepare` tool in this file
     (none of which use `ctx.elicit` either).
     """
+    if not (intent or "").strip():
+        return "plan_search needs an intent: say in a sentence what to search for, e.g. 'staff backend roles at fintech companies'."
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
@@ -1314,7 +1348,7 @@ def plan_search(intent: str) -> str:
         brief_yaml=facts.get("brief_body") or "(no accepted brief yet -- reason from stated intent alone)",
         catalog_summary=facts["catalog_summary"],
         last_sweep_summary=f"last inbox change: {last_sweep}" if last_sweep else "no sighting history recorded yet",
-        intent=intent or "(no stated intent -- reason from the active brief alone)",
+        intent=intent.strip(),
     )
     rendered = _capped_prepared_response(prepared, 1, "This should not happen for one plan; report it. Retry with")
     if rendered.startswith("Refusing to return this:"):
@@ -1416,6 +1450,80 @@ def triage_record(role_ids: list[int], token: str, completion: str) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# resume_save / resume_show -- the one resume fit and tailor runs use
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def resume_save(file_path: str = "", text: str = "", source: str = "") -> str:
+    """Save the user's resume locally (replacing any earlier one); fit and tailor runs use it. Pass EXACTLY ONE of file_path / text.
+
+    A user can give you their resume in three ways:
+    (a) a file they upload or point to (.pdf, .docx, .txt, .md) -> pass its
+        path as `file_path`;
+    (b) pasted text -> pass it as `text`;
+    (c) a Google Doc -> read it yourself with the user's Google Drive
+        connector, pass the document text as `text`, and the doc's link as
+        `source`. This server never talks to Google.
+    `source` is an optional label shown by `resume_show` (a file name is used
+    when you pass `file_path`).
+
+    The saved copy does not follow the original: if the user edits their
+    resume, call this again. Reply shows the character count and the first
+    lines -- check them with the user (a scanned PDF or odd layout can read
+    badly). Runs already started keep the text they started with.
+    """
+    has_file, has_text = bool((file_path or "").strip()), bool((text or "").strip())
+    if has_file == has_text:
+        return "Pass exactly one of file_path or text."
+    try:
+        if has_file:
+            saved = resume_store.save_resume_from_file(file_path, source)
+        else:
+            saved = resume_store.save_resume(text, source)
+    except resume_store.ResumeStoreError as exc:
+        return f"Not saved: {exc}"
+    except OSError as exc:
+        return f"Not saved: could not write the resume ({type(exc).__name__})."
+    lines = saved.text.split("\n")
+    preview = "\n".join(line[:160] for line in lines[:15])
+    more = f"\n... ({len(lines) - 15} more lines)" if len(lines) > 15 else ""
+    return (
+        f"Saved resume from {saved.source}: {len(saved.text)} characters, {len(lines)} lines. "
+        "Fit and tailor runs started from now on use it; re-save after editing the original.\n"
+        f"--- first lines ---\n{preview}{more}"
+    )
+
+
+@mcp.tool()
+def resume_show(offset: int = 0) -> str:
+    """Show the saved resume: where it came from, when, and its text (paginated by lines).
+
+    Use it to check what fit and tailor runs will read. If nothing is saved it
+    says so; see `resume_save` for the three ways a user can provide one. If
+    a "more" note appears, call again with the offset it names.
+    """
+    try:
+        saved = resume_store.load_resume()
+    except OSError as exc:
+        return f"Could not read the saved resume ({type(exc).__name__})."
+    if saved is None:
+        return _NO_RESUME
+    lines = saved.text.split("\n")
+    start = max(0, int(offset))
+    if start >= len(lines):
+        return f"offset {start} is past the end of the resume ({len(lines)} lines)."
+    head = f"Saved resume: source {saved.source}; saved {saved.saved_at}; {len(saved.text)} characters, {len(lines)} lines."
+    body, next_offset, has_more = paginate_text_blocks(
+        lines, offset=start, max_tokens=max(1, TOKEN_CAP - 200 - estimate_tokens(head)), sep="\n"
+    )
+    out = f"{head}\n\n--- lines {start + 1}-{next_offset} of {len(lines)} ---\n{body}"
+    if has_more:
+        out += f"\n\n{len(lines) - next_offset} more line(s). Call resume_show(offset={next_offset}) to continue."
+    return out
+
+
 def _render_fit_suspended(role_id: int, suspended: resumable.Suspended) -> str:
     """A `resumable.Suspended` fit run, rendered like any other `*_prepare` response.
 
@@ -1440,18 +1548,38 @@ def _render_fit_suspended(role_id: int, suspended: resumable.Suspended) -> str:
     )
 
 
+def _sponsorship_line(company_name: object) -> str:
+    """The Labor Dept sponsorship line for `company_name`, "" when unknown. Never raises:
+    a missing catalog must not fail a fit that is already recorded."""
+    try:
+        name = str(company_name or "").strip().casefold()
+        catalog = getattr(_service().provider, "catalog", None)
+        if not name or catalog is None:
+            return ""
+        company = next((c for c in catalog.tracked_companies if c.name.casefold() == name), None)
+        return sponsorship_summary(company, catalog.sponsorship_period)
+    except Exception:
+        return ""
+
+
 def _render_fit_recorded(role_id: int, result: dict) -> str:
     evaluation = result["evaluation"]
-    return (
+    text = (
         f"fit recorded for [{role_id}]: {evaluation.get('score')}/10, should_apply={evaluation.get('should_apply')}\n"
         f"matching: {', '.join(evaluation.get('matching_areas') or []) or 'none'}\n"
         f"missing: {', '.join(evaluation.get('missing_areas') or []) or 'none'}"
     )
+    line = _sponsorship_line((result.get("role") or {}).get("company"))
+    text = f"{text}\n{line}" if line else text
+    return f"{text}\n\n{requirements.render_block(evaluation.get('requirement_report'))}"
 
 
 @mcp.tool()
 def fit_prepare(role_id: int) -> str:
     """Render the FIRST fit-evaluation question for YOU to answer -- part of a MULTI-TURN exchange.
+
+    Needs a saved resume (`resume_save`); the run keeps the exact text it started
+    with, so re-saving the resume mid-exchange does not change it.
 
     Prefer this over any server-side "evaluate fit" call -- there isn't one
     exposed here on purpose: fit judgement is meant to run under the user's
@@ -1475,8 +1603,11 @@ def fit_prepare(role_id: int) -> str:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
+    resume_text = _saved_resume_text()
+    if not resume_text:
+        return f"Cannot prepare: {_NO_RESUME}"
     try:
-        result = _service().start_role_fit(user_id, role_id, google_services=_google_services(user_id))
+        result = _service().start_role_fit(user_id, role_id, resume_text=resume_text)
     except KeyError:
         return f"No role {role_id}."
     except ResumeUnavailable as exc:
@@ -1511,10 +1642,11 @@ def fit_record(role_id: int, run_id: str, token: str, completion: str) -> str:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
+    row = resumable.get_run(run_id)
+    if row and _owns_run(row, user_id) and _run_lacks_resume(row):
+        return _restart_message("fit_prepare")
     try:
-        result = _service().continue_role_fit(
-            user_id, role_id, run_id, token, completion, google_services=_google_services(user_id)
-        )
+        result = _service().continue_role_fit(user_id, role_id, run_id, token, completion)
     except KeyError:
         return f"No role {role_id}."
     except (resumable.RunNotFound, resumable.WrongRun, ValueError, PermissionError) as exc:
@@ -1557,9 +1689,14 @@ def compare_roles(role_ids: list[int], offset: int = 0) -> str:
         return f"Too many role_ids ({len(role_ids)}); split into batches of at most {_MAX_ROLE_IDS_PER_CALL}."
 
     service = _service()
+    found = {role_id: service.get_role_detail(user_id, role_id) for role_id in dict.fromkeys(role_ids)}
+    try:
+        evidence_by_role = compute_freshness_for_roles([role for role in found.values() if role])
+    except Exception:
+        evidence_by_role = {}
     blocks: list[str] = []
     for role_id in role_ids:
-        role = service.get_role_detail(user_id, role_id)
+        role = found[role_id]
         if not role:
             blocks.append(f"[{role_id}] (not found)")
             continue
@@ -1572,13 +1709,7 @@ def compare_roles(role_ids: list[int], offset: int = 0) -> str:
         if role.get("triage_verdict"):
             triage = {"verdict": role.get("triage_verdict"), "reason": role.get("triage_reason")}
 
-        freshness_summary = None
-        freshness_raw = role.get("freshness_json")
-        if freshness_raw:
-            try:
-                freshness_summary = json.loads(freshness_raw).get("summary")
-            except (TypeError, ValueError, AttributeError):
-                freshness_summary = None
+        freshness_summary = (evidence_by_role.get(int(role_id)) or {}).get("summary")
 
         blocks.append(
             compare_row_block(
@@ -2139,16 +2270,20 @@ def web_research(question: str, budget: int = 5, urls: Optional[list[str]] = Non
         )
 
     pages_blocks: list[str] = []
+    failures: list[str] = []
     for url in urls[:budget]:
         try:
             html = fetch_posting_html(url)
         except PostingFetchBlocked as exc:
-            pages_blocks.append(f"URL: {url}\n(fetch refused: {exc})")
+            failures.append(f"URL: {url}\n(fetch refused: {exc})")
             continue
         except requests.RequestException as exc:
-            pages_blocks.append(f"URL: {url}\n(fetch failed: {exc})")
+            failures.append(f"URL: {url}\n(fetch failed: {exc})")
             continue
         pages_blocks.append(f"URL: {url}\n{_html_to_text(html)}")
+    if not pages_blocks:
+        return stored_block + "No page could be fetched, so there is nothing to research:\n\n" + "\n\n".join(failures)
+    pages_blocks += failures
 
     pages_text, _, has_more = paginate_text_blocks(pages_blocks, max_tokens=TOKEN_CAP - 3000)
     prepared = _prepare_only_llm().prepare_task(
@@ -2325,8 +2460,8 @@ def company_evidence_get(company: str) -> str:
 # ---------------------------------------------------------------------------
 #
 # The whole tailoring workflow finishes in chat: `tailor_start`/`tailor_record`
-# produce a draft, `tailor_draft` shows it, and only after the user explicitly
-# approves it does `tailor_publish` write it to their Google Drive. The web
+# produce a draft and `tailor_draft` shows it; once the user approves it,
+# `tailor_export` hands it over as a file. Nothing here touches Google. The web
 # page `/tailor/run/{run_id}` shows nothing but the run's status, so it is not
 # a review surface and nothing here points at it as one. `open_in_app` and
 # `tailor_status`'s fields mirror `GET /api/discover/tailor-runs/{run_id}` in
@@ -2334,22 +2469,15 @@ def company_evidence_get(company: str) -> str:
 # there, `_owns_run` here: an unowned or unknown run both look like "not
 # found", never a permission error). `tailor_start`/`tailor_record` are
 # `fit_prepare`/`fit_record`'s shape exactly, driving
-# `resume_agent.pipelines.resumable.start_tailor`/`resume` directly.
+# `resume_agent.pipelines.resumable.start_tailor`/`resume` directly, over the
+# saved resume text (`resume_save`) carried on the run's own request.
 # `tailor_dry_run` drives the SAME machinery over a smaller step list
 # (`resumable.TAILOR_PREVIEW_STEPS`) -- see its docstring.
-#
-# Only `tailor_publish` ever writes to Google, and only through
-# `build_publish_pipeline` (`save_to_google`: copy the source resume Doc into
-# the job's subfolder, then write the tailored text into the COPY -- never the
-# original). The tailoring pipelines themselves (`build_tailor_pipeline`, its
-# `TAILOR_PREVIEW_STEPS` subset) have no save step, so tailoring cannot write
-# to Google. Publishing needs write scopes the default read-only login lacks;
-# `tailor_publish` never opens that consent itself (see `google_login.py`).
 
 
 _PIPELINE_STEP_BUILDERS = {
     "evaluate_fit": build_fit_pipeline,
-    "tailor_resume": build_tailor_pipeline,
+    "tailor_resume": resumable.build_session_tailor_pipeline,
 }
 
 
@@ -2439,7 +2567,7 @@ def _render_tailor_suspended(pipeline_name: str, suspended: resumable.Suspended)
     else:
         tail.append(
             "Once it reports finished, call tailor_draft(run_id) to show the draft to the user; "
-            "nothing is published until they approve it."
+            "once approved, export it with tailor_export."
         )
     return rendered + "\n".join(tail)
 
@@ -2512,7 +2640,7 @@ def _role_id_from_run_row(row: dict) -> Optional[int]:
 
 @mcp.tool()
 def open_in_app(role_id: Optional[int] = None, run_id: Optional[str] = None, view: str = "role") -> str:
-    """Build a deep link into the web app. Not where a tailor draft is reviewed or published -- use tailor_draft / tailor_publish.
+    """Build a deep link into the web app. Not where a tailor draft is reviewed -- use tailor_draft.
 
     Two views, chosen by `view`: "role" (the default) needs `role_id` and
     returns `/discover/role/{id}` -- the same posting `discover_role` renders
@@ -2520,8 +2648,7 @@ def open_in_app(role_id: Optional[int] = None, run_id: Optional[str] = None, vie
     in. "tailor" needs `run_id` (from `tailor_start`/`tailor_record`) and
     returns `/tailor/run/{run_id}`, a page that shows only the run's status
     ("completed" and nothing else) -- it cannot show or publish the draft.
-    Read the draft with `tailor_draft(run_id)` and publish it with
-    `tailor_publish`. There is no link for a `tailor_dry_run` preview run.
+    Read the draft with `tailor_draft(run_id)`. There is no link for a `tailor_dry_run` preview run.
 
     Both are checked against the CURRENT user before a link is handed back --
     a `role_id` that does not exist, or belongs to someone else, refuses
@@ -2565,7 +2692,7 @@ def tailor_start(role_id: int) -> str:
     Prefer `tailor_dry_run` first when you only want to know whether tailoring
     is worth it: that one also runs a real tailoring pass and is also
     multi-turn, but writes nothing (no strategy brief, no persisted draft) and
-    shows the change as a diff instead of a draft you can publish. Call THIS once
+    shows the change as a diff instead of a draft you can export. Call THIS once
     you want an actual reviewable, persisted draft.
 
     Drives the tailor pipeline (`resume_agent.pipelines.resumable.start_tailor`)
@@ -2584,12 +2711,14 @@ def tailor_start(role_id: int) -> str:
     check that does not consume a completion.
 
     When the run finishes, call `tailor_draft(run_id)`, show the draft to the
-    user, and only after they explicitly approve it call `tailor_publish`
-    (which writes to their Google Drive).
+    user, and once approved, export it with `tailor_export`.
+
+    Needs a saved resume (`resume_save`). The text is copied into the run when
+    it starts, so re-saving mid-run does not change this run.
 
     This writes a run row (and, if enabled, a strategy brief), unlike
-    `tailor_dry_run`. It never writes to Google: `build_tailor_pipeline` has no
-    publish step; only `tailor_publish` does.
+    `tailor_dry_run`. It never writes to Google or anywhere else outside the
+    local database.
     """
     try:
         user_id = resolve_user_id()
@@ -2606,18 +2735,20 @@ def tailor_start(role_id: int) -> str:
     if not jd_text:
         return "This role has no stored job description text to tailor against. Open the posting instead."
 
-    doc_ids = normalize_doc_ids([settings.resume_doc_id])
+    resume_text = _saved_resume_text()
+    if not resume_text:
+        return f"Cannot start: {_NO_RESUME}"
     request = TailorRequest(
         jd_text=jd_text,
         company=role.get("company") or "",
         job_title=role.get("job_title") or "",
         job_url=role.get("apply_url") or role.get("canonical_url"),
-        resume_doc_id=doc_ids[0] if doc_ids else None,
+        resume_text=resume_text,
         local_user_id=user_id,
         discovered_role_id=role_id,
     )
     try:
-        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm())
         result = resumable.start_tailor(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"
@@ -2655,7 +2786,7 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
 
     What "finished" means depends on which tool started the run: a
     `tailor_start` run points you at `tailor_draft(run_id)` to read the draft
-    (then `tailor_publish` once the user approves); a `tailor_dry_run` run
+    (then `tailor_export` once the user approves); a `tailor_dry_run` run
     instead renders the proposed diff as text right here, since a preview
     has nothing to publish.
 
@@ -2676,8 +2807,10 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
         return f"No tailor run {run_id!r}."
 
     pipeline_name = row.get("pipeline") or ""
+    if _run_lacks_resume(row):
+        return _restart_message("tailor_dry_run" if pipeline_name == "tailor_preview" else "tailor_start")
     try:
-        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm())
         result = resumable.resume(run_id, token, completion, services)
     except (resumable.RunNotFound, resumable.WrongRun, ValueError) as exc:
         return f"Not recorded: {exc}"
@@ -2694,7 +2827,7 @@ def tailor_record(run_id: str, token: str, completion: str) -> str:
 
     return (
         f"tailor run {run_id} finished -- call tailor_draft(run_id={run_id!r}) to read the draft, show it to "
-        "the user, and publish only after they approve it."
+        "the user, and once approved, export it with tailor_export."
     )
 
 
@@ -2759,7 +2892,7 @@ def tailor_dry_run(role_id: int) -> str:
     token=<prepare_token above>, completion=<your JSON answer>)`; once
     finished, `tailor_record` renders the proposed change as a unified diff
     against the original resume, capped and paginated, right there in its
-    response -- a preview run has nothing to publish.
+    response -- a preview run has nothing to export.
 
     ASSUMPTION, written down per the plan's rule 6
     (docs/northstar_implementation_plan.md, "Rules of engagement" #6):
@@ -2776,8 +2909,10 @@ def tailor_dry_run(role_id: int) -> str:
     pass whose result is shown and then discarded.
 
     Call `tailor_start` for an actual persisted draft once this preview says
-    it's worth it; that one is read with `tailor_draft` and published with
-    `tailor_publish` after the user approves.
+    it's worth it; that one is read with `tailor_draft` and, once the user
+    approves, exported with `tailor_export`.
+
+    Needs a saved resume (`resume_save`).
     """
     try:
         user_id = resolve_user_id()
@@ -2794,18 +2929,20 @@ def tailor_dry_run(role_id: int) -> str:
     if not jd_text:
         return "This role has no stored job description text to tailor against. Open the posting instead."
 
-    doc_ids = normalize_doc_ids([settings.resume_doc_id])
+    resume_text = _saved_resume_text()
+    if not resume_text:
+        return f"Cannot start: {_NO_RESUME}"
     request = TailorRequest(
         jd_text=jd_text,
         company=role.get("company") or "",
         job_title=role.get("job_title") or "",
         job_url=role.get("apply_url") or role.get("canonical_url"),
-        resume_doc_id=doc_ids[0] if doc_ids else None,
+        resume_text=resume_text,
         local_user_id=user_id,
         discovered_role_id=role_id,
     )
     try:
-        services = PipelineServices(llm_service=_prepare_only_llm(), google_services=_google_services(user_id))
+        services = PipelineServices(llm_service=_prepare_only_llm())
         result = resumable.start_tailor_preview(request, services, user_id=user_id)
     except ResumeUnavailable as exc:
         return f"Cannot start: {exc}"
@@ -2821,7 +2958,7 @@ def tailor_dry_run(role_id: int) -> str:
 
 
 def _draft_id(tailored_text: str) -> str:
-    """Short fingerprint of the exact draft text. `tailor_publish` demands it back, which proves the caller read THIS draft."""
+    """Short fingerprint of the exact draft text. `tailor_export` demands it back, which proves the caller read THIS draft."""
     return hashlib.sha256((tailored_text or "").encode("utf-8")).hexdigest()[:12]
 
 
@@ -2829,8 +2966,8 @@ def _completed_tailor_run(run_id: str, user_id: int, tool: str):
     """`(refusal, row, context)` for a finished, owned `tailor_start` run; the context is rehydrated through `tailor_context_from_dict`.
 
     Unknown and unowned runs give the same "No tailor run" reply as the other
-    tailor tools. The services are prepare-only with no Google: nothing here
-    can call a model or Google.
+    tailor tools. The services are prepare-only: nothing here
+    can call a model.
     """
     row = resumable.get_run(run_id)
     if not row or not _owns_run(row, user_id):
@@ -2848,7 +2985,7 @@ def _completed_tailor_run(run_id: str, user_id: int, tool: str):
             f"Run {run_id} is not finished (status: {row.get('status')}). Finish it with tailor_record "
             f"first; check tailor_status({run_id!r})."
         ), None, None
-    services = PipelineServices(llm_service=_prepare_only_llm(), google_services=None)
+    services = PipelineServices(llm_service=_prepare_only_llm())
     context = tailor_context_from_dict(row.get("context") or {}, services=services)
     if not (context.tailored_resume or "").strip():
         return f"Run {run_id} finished but holds no tailored resume text.", None, None
@@ -2879,20 +3016,43 @@ def _render_validation(context: Any) -> list[str]:
     return lines
 
 
+def _requirement_block(context: Any) -> str:
+    """Requirement check, recruiter search and the draft's additions, all computed by code from the stored run.
+
+    The must-have verdicts stay based on the ORIGINAL resume (they were recorded
+    at fit time); only the search and the additions are recomputed on the draft.
+    """
+    report = getattr(context.evaluation, "requirement_report", None)
+    if not report:
+        return requirements.render_block(None)
+    jd = context.analyzed_jd
+    draft = context.tailored_resume or ""
+    title = (context.request.job_title or getattr(jd, "job_title", "") or "").strip()
+    search = requirements.recruiter_search(draft, getattr(jd, "must_haves", None) or [], title)
+    flagged = list((getattr(context.validation, "metric_provenance", None) or {}).get("flagged") or [])
+    new = requirements.new_in_draft(
+        context.original_resume_text or context.resume_text or "",
+        draft,
+        list(getattr(context.profile_context, "confirmed_skills", None) or []),
+        flagged,
+    )
+    return requirements.render_block(report, search, new)
+
+
 @mcp.tool()
 def tailor_draft(run_id: str, offset: int = 0) -> str:
-    """Read the finished tailored resume of a `tailor_start` run, in chat. Read-only: writes nothing, calls no model, no Google.
+    """Read the finished tailored resume of a `tailor_start` run, in chat. Read-only: writes nothing, calls no model.
 
-    Shows role/company, the ATS score if scored, the validation issues and
-    warnings (plus any unverified numbers the grounding pass left in), then
-    the FULL tailored resume text, paginated under the response cap by lines.
+    Shows role/company, a code-written requirement check (must-haves, recruiter
+    search, what the draft adds that is not in the resume; show it unchanged),
+    the validation issues and warnings (plus any unverified numbers the
+    grounding pass left in), then the FULL tailored resume text, paginated under the response cap by lines.
     If a "more" note appears, call again with the offset it names until you
     have shown the whole draft -- every page is reachable. Also returns the
-    `draft_id` that `tailor_publish` requires.
+    `draft_id` that `tailor_export` requires.
 
-    SHOW THE DRAFT (and any issues) TO THE USER. Call `tailor_publish` only
-    after they explicitly approve this draft in chat. If the run was already
-    published, the Google Doc URL is shown instead.
+    SHOW THE DRAFT (and any issues) TO THE USER. Once they approve this draft,
+    export it with `tailor_export`.
     """
     try:
         user_id = resolve_user_id()
@@ -2914,9 +3074,8 @@ def tailor_draft(run_id: str, offset: int = 0) -> str:
         f"(run_id: {run_id}, draft_id: {draft_id})"
     ]
     if start == 0:
-        head.append(f"ATS score: {context.ats_score}" if context.ats_score is not None else "ATS score: not scored")
+        head.append(_requirement_block(context))
         head.extend(_render_validation(context))
-        head.append(f"published: {context.doc_url}" if context.doc_url else "published: no")
     head_text = "\n".join(head)
 
     body, next_offset, has_more = paginate_text_blocks(
@@ -2928,13 +3087,10 @@ def tailor_draft(run_id: str, offset: int = 0) -> str:
             f"\n\n{len(lines) - next_offset} more line(s). Call tailor_draft({run_id!r}, offset={next_offset}) "
             "to continue, and show the user the whole draft."
         )
-    elif context.doc_url:
-        out += f"\n\nAlready published: {context.doc_url}"
     else:
         out += (
-            "\n\nShow this draft to the user. Only after they explicitly approve it, call "
-            f"tailor_publish(run_id={run_id!r}, draft_id={draft_id!r}). Publishing is not applying: "
-            "pass mark_applied=True only if they have actually applied."
+            "\n\nShow this draft to the user. Once they approve it, ask whether they want docx, pdf or both, "
+            f"then export it with tailor_export(run_id={run_id!r}, draft_id={draft_id!r}, formats='docx,pdf')."
         )
     return out
 
@@ -2942,175 +3098,102 @@ def tailor_draft(run_id: str, offset: int = 0) -> str:
 _DRAFT_OVERHEAD_TOKENS = 600  # the paging note and instructions appended after the page
 
 
-_PUBLISH_NEEDS_WRITE = (
-    "Cannot publish: the saved Google login is read-only (or there is none), and publishing writes to the "
-    "user's Google Drive. Do NOT sign in on your own: ask the user whether they want to grant write access "
-    "to Drive and Docs, and only if they agree call google_sign_in(allow_publish=True) (it opens a browser "
-    "consent), then call tailor_publish again."
-)
+_EXPORT_FORMATS = ("docx", "pdf")
 
 
-def _persist_publish(run_id: str, context: Any) -> Optional[str]:
-    """Save the publish results into the run row. Returns an error string, never raises."""
-    try:
-        user_store.update_pipeline_run(run_id, context=tailor_context_to_dict(context))
-        return None
-    except Exception as exc:  # the doc already exists: report it rather than lose it
-        return str(exc)
+def _export_dir():
+    from pathlib import Path
+
+    override = os.environ.get("NORTHSTAR_EXPORT_DIR", "").strip()
+    return Path(override).expanduser() if override else PROJECT_ROOT / "exports"
 
 
 @mcp.tool()
-def tailor_publish(run_id: str, draft_id: str, mark_applied: bool = False) -> str:
-    """WRITES to the user's Google Drive: publish an approved tailored draft as a Google Doc. Requires the user's explicit approval of THIS draft in chat.
+def tailor_export(run_id: str, draft_id: str, formats: str = "docx,pdf", mark_applied: bool = False) -> str:
+    """Write an approved tailored draft to local .docx and/or .pdf files. Only after the user explicitly approved THIS draft in chat.
 
     Call only after `tailor_draft(run_id)` was shown to the user and they
-    said to publish it. `draft_id` is the fingerprint `tailor_draft` printed;
-    a mismatch (or a draft that changed) is refused, which is how this proves
-    the draft was read. It copies the user's source resume Doc into a
-    per-job subfolder of their Drive folder and writes the tailored text into
-    the COPY -- the original resume is never modified. No model is called.
+    approved it. ASK which format(s) they want -- docx, pdf or both -- and pass
+    them comma-separated in `formats`. `draft_id` is the fingerprint
+    `tailor_draft` printed; a mismatch is refused, which is how this proves the
+    draft was read. No model is called and nothing is sent anywhere: files go
+    to the `exports/` folder of this project (or `NORTHSTAR_EXPORT_DIR`),
+    never overwriting an earlier export.
 
-    Idempotent: a run that already has a Doc returns its URL instead of
-    creating a second one. `mark_applied` (default False) additionally
-    records the role in the application tracker as "applied" -- publishing a
-    doc is NOT applying, so pass True only if the user says they applied.
-    Calling again with mark_applied=True on a published run records only the
-    application.
+    `mark_applied` (default False) additionally records the role as "applied"
+    in the application tracker -- exporting is NOT applying, so pass True only
+    if the user says they applied. A role already recorded is just reported.
 
-    Needs a saved Google login with write scopes. If it only has read access
-    this returns a message instead -- ask the user first, then call
-    `google_sign_in(allow_publish=True)`; this tool never opens that consent.
+    The reply lists the absolute file paths. Give them to the user. Then OFFER,
+    do not do: saving them to Google Drive. Only if the user says yes, upload
+    with the user's own Google Drive connector if one is connected (the DOCX can
+    become an editable Google Doc; the PDF stays a PDF); if there is none, say
+    they can connect one in Claude. This server never talks to Google. Never
+    upload unasked.
     """
     try:
         user_id = resolve_user_id()
     except UserResolutionError as exc:
         return f"User not resolved: {exc}"
-    refusal, row, context = _completed_tailor_run(run_id, user_id, "publish")
+    refusal, row, context = _completed_tailor_run(run_id, user_id, "export")
     if refusal:
         return refusal
 
-    expected = _draft_id(context.tailored_resume)
-    if (draft_id or "").strip().lower() != expected:
+    if (draft_id or "").strip().lower() != _draft_id(context.tailored_resume):
         return (
-            f"Refusing to publish: draft_id {draft_id!r} does not match this run's draft. Call "
+            f"Refusing to export: draft_id {draft_id!r} does not match this run's draft. Call "
             f"tailor_draft({run_id!r}), show the user the draft, and use the draft_id it prints."
         )
+    wanted = [f.strip().lower() for f in str(formats or "").split(",") if f.strip()]
+    if not wanted or any(f not in _EXPORT_FORMATS for f in wanted) or len(set(wanted)) != len(wanted):
+        return f"formats must be docx, pdf or docx,pdf (got {formats!r}). Ask the user which they want."
 
-    mark_applied = bool(mark_applied)
-    already_published = bool(context.doc_url)
-    if already_published and (not mark_applied or context.application_id):
-        note = f" Application #{context.application_id} is already recorded." if context.application_id else ""
-        return f"Already published, no new Doc created: {context.doc_url}.{note}"
-
-    context.request.track_application = mark_applied
-    pipeline = build_publish_pipeline()
-    notes: list[str] = []
-
-    if not already_published:
-        if not google_login.has_publish_access():
-            return _PUBLISH_NEEDS_WRITE
-        try:
-            google_services = google_login.get_google_services(interactive=False)
-        except google_login.GoogleLoginError as exc:
-            return f"Cannot publish: {exc}"
-        if not google_services:
-            return _PUBLISH_NEEDS_WRITE
-        context.services = PipelineServices(llm_service=_prepare_only_llm(), google_services=google_services)
-        try:
-            pipeline.run(context, only=["save_to_google"])
-        except PipelineError as exc:
-            return _publish_error_message(exc)
-        # The Doc exists from here on: record it before anything else can fail,
-        # so a retry returns this URL instead of making a duplicate.
-        failure = _persist_publish(run_id, context)
-        if failure:
-            notes.append(
-                f"WARNING: the Doc was created ({context.doc_url}) but could not be saved to the run ({failure}); "
-                "do not publish again -- tell the user."
-            )
-        later = ["generate_diff", "track_application"]
-    else:
-        later = ["track_application"]
-
+    request = context.request
+    base_name = " - ".join(p for p in ((request.company or "").strip(), (request.job_title or "").strip()) if p) or "Tailored resume"
     try:
-        records = {r.name: r for r in pipeline.run(context, only=later).steps}
-    except Exception as exc:  # best effort: the Doc is already safe
-        records = {}
-        notes.append(f"Follow-up steps failed ({exc}).")
-    failure = _persist_publish(run_id, context)
-    if failure:
-        notes.append(f"WARNING: results could not be saved to the run ({failure}).")
+        from ..storage.resume_export import ResumeExportError, export_resume
 
-    lines = [f"Published: {context.doc_url}" if not already_published else f"Already published: {context.doc_url}"]
-    if "generate_diff" in later:
-        diff = records.get("generate_diff")
-        if context.diff_path:
-            lines.append(f"Diff written to {context.diff_path}")
-        elif diff and diff.status == "failed":
-            lines.append(f"(diff not written: {diff.error})")
+        paths = export_resume(context.tailored_resume, _export_dir(), base_name, formats=tuple(wanted))
+    except ResumeExportError as exc:
+        return f"Not exported: {exc}"
+    except OSError as exc:
+        return f"Not exported: could not write the files ({type(exc).__name__})."
+
+    lines = ["Exported:"] + [f"  {p.resolve()}" for p in paths]
     if mark_applied:
-        track = records.get("track_application")
-        if context.application_id:
-            lines.append(f"Recorded as applied (application #{context.application_id}).")
-        else:
-            lines.append(
-                f"NOT recorded as applied: {(track.error if track else None) or 'tracker step did not run'}. "
-                "Call tailor_publish again with mark_applied=True to retry; no second Doc will be made."
-            )
+        lines.append(_record_applied(run_id, context))
     else:
-        lines.append("Not marked as applied (publishing a Doc is not applying).")
-    return "\n".join(lines + notes)
+        lines.append("Not marked as applied (exporting is not applying).")
+    lines.append(
+        "Give these files to the user. Then OFFER (do not do) saving them to Google Drive: only if they say yes, "
+        "upload with their own Google Drive connector if connected (DOCX can become an editable Google Doc, PDF "
+        "stays PDF); if none is connected, tell them they can connect one in Claude. Never upload unasked."
+    )
+    return "\n".join(lines)
 
 
-def _publish_error_message(exc: PipelineError) -> str:
-    code = getattr(exc, "code", "")
-    if code == "no_folder":
-        return "Cannot publish: no Drive folder is configured. Set GOOGLE_FOLDER_ID in .env (the folder tailored resumes are saved under)."
-    if code == "no_source_doc":
-        return "Cannot publish: no source resume Doc is configured. Set RESUME_DOC_ID in .env."
-    if code == "no_google_session":
-        return _PUBLISH_NEEDS_WRITE
-    return f"Publishing failed, nothing was recorded: {exc}"
+def _record_applied(run_id: str, context: Any) -> str:
+    """Record the run's role as applied in the application tracker; one line saying what happened. Never raises.
 
-
-@mcp.tool()
-def google_sign_in(sign_out: bool = False, allow_publish: bool = False) -> str:
-    """Sign in to Google so fit and tailor runs can read your resume Google Doc.
-
-    Opens Google's sign-in page in your default browser and waits (up to 5
-    minutes) for you to approve read-only Drive/Docs access. The login is saved
-    locally and refreshed automatically, so this is a one-time step -- and
-    `fit_prepare`, `tailor_start` and `tailor_dry_run` trigger it themselves
-    when needed. Call it up front to get sign-in out of the way, or with
-    `sign_out=True` to forget the saved login. If it reports the port is busy,
-    stop the Resume Agent web app for a moment and call again.
-
-    `allow_publish=True` is a separate opt-in that runs a second browser
-    consent for WRITE access to Drive and Docs, which `tailor_publish` needs.
-    Never pass it without asking the user first. Read-only tools keep working
-    with the upgraded login. If the user unticks write access on Google's
-    page, this reports publishing is not enabled and the old login is kept.
+    The `track_application` step of the publish pipeline, run alone: no
+    Google, no model. Idempotent -- a run that already has an application
+    reports it instead of recording another. For `tailor_export(mark_applied=True)`.
     """
-    if sign_out:
-        return "Signed out of Google." if google_login.sign_out() else "Was not signed in."
+    if context.application_id:
+        return f"Application #{context.application_id} is already recorded."
+    context.request.track_application = True
     try:
-        user_id = resolve_user_id()
-    except UserResolutionError as exc:
-        return f"User not resolved: {exc}"
-    already = google_login.is_signed_in()
-    if allow_publish:
-        if google_login.has_publish_access():
-            return "Already signed in to Google with publishing enabled."
-        try:
-            _google_services(user_id, allow_publish=True)
-        except ResumeUnavailable as exc:
-            return str(exc)
-        return "Signed in to Google with publishing enabled. tailor_publish can now write approved drafts to Drive."
+        records = {r.name: r for r in build_publish_pipeline().run(context, only=["track_application"]).steps}
+    except Exception as exc:  # bookkeeping: the caller's own work is already done
+        return f"NOT recorded as applied: {exc}"
+    if not context.application_id:
+        track = records.get("track_application")
+        return f"NOT recorded as applied: {(track.error if track else None) or 'the tracker step did not run'}."
     try:
-        _google_services(user_id)
-    except ResumeUnavailable as exc:
-        return str(exc)
-    return "Already signed in to Google." if already else "Signed in to Google. Fit and tailor runs can now read your resume."
+        user_store.update_pipeline_run(run_id, context=tailor_context_to_dict(context))
+    except Exception as exc:
+        return f"Recorded as applied (application #{context.application_id}), but could not be saved to the run ({exc})."
+    return f"Recorded as applied (application #{context.application_id})."
 
 
 def _move_console_logging_to_stderr() -> None:

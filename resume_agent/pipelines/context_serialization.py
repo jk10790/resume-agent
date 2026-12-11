@@ -65,6 +65,7 @@ _FIT_CONTEXT_FIELDS: Tuple[str, ...] = (
     "parsed_resume",
     "analyzed_jd",
     "evaluation",
+    "coverage_rejections",
 )
 _TAILOR_EXTRA_FIELDS: Tuple[str, ...] = (
     "original_resume_text",

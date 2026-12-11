@@ -138,21 +138,3 @@ def extract_metrics_from_user_answers(user_answers: Optional[Dict[str, Any]]) ->
                 if isinstance(item, str) and item.strip():
                     texts.append(item)
     return extract_metrics("\n".join(texts))
-
-
-def extract_metrics_from_memory(memory: Dict[str, Any]) -> List[MetricMatch]:
-    """Extract metrics from stored user memory (clarifications/answers)."""
-    if not memory:
-        return []
-
-    texts: List[str] = []
-    user_answers = memory.get("user_answers")
-    if isinstance(user_answers, dict):
-        texts.extend([str(v) for v in user_answers.values() if isinstance(v, str) and str(v).strip()])
-
-    for key in ("metrics_by_role", "metrics_details", "team_size", "project_scale", "notable_achievements"):
-        value = memory.get(key)
-        if isinstance(value, str) and value.strip():
-            texts.append(value)
-
-    return extract_metrics("\n".join(texts))

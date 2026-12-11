@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import socket
+
 import pytest
 
 from resume_agent.services.discovery import job_api_provider
@@ -434,3 +436,92 @@ def test_ats_and_ingest_paths_reject_the_same_clearance_gated_posting(monkeypatc
         # function, not just by a hand-picked check.
         filtered = prefilter_stub(stub, {}, catalog.title_guardrails, catalog.body_guardrails)
         assert filtered is None, f"{label} stub should be rejected by prefilter_stub"
+
+
+def _resolve_to(monkeypatch, mapping):
+    def _getaddrinfo(host, port, *a, **k):
+        if len(host) > 63 and "." not in host[:64]:
+            raise UnicodeError("label too long")
+        if host not in mapping:
+            raise socket.gaierror("no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (mapping[host], port or 0))]
+
+    monkeypatch.setattr(job_api_provider.socket, "getaddrinfo", _getaddrinfo)
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    _resolve_to(monkeypatch, {"careers.example.com": "93.184.216.34", "www.linkedin.com": "93.184.216.34"})
+
+
+class _Resp:
+    def __init__(self, status=200, location=None, text="ok"):
+        self.status_code, self.text = status, text
+        self.headers = {"Location": location} if location else {}
+        self.is_redirect = bool(location)
+
+    def raise_for_status(self):
+        pass
+
+
+def _no_robots(monkeypatch):
+    class _Allow:
+        def can_fetch(self, agent, url):
+            return True
+
+    monkeypatch.setattr(job_api_provider, "_robots_parser", lambda url: _Allow())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://169.254.169.254/latest",
+        "http://localhost:22/",
+        "http://127.0.0.1/",
+        "http://10.0.0.5/x",
+        "http://[::1]/",
+        "file:///etc/passwd",
+        "ftp://careers.example.com/x",
+        "http://careers.example.com:99999/",
+        "http://[bad/",
+        "http://" + "a" * 70 + ".example.com/",
+    ],
+)
+def test_fetch_posting_html_refuses_non_public_targets_without_connecting(monkeypatch, url):
+    _resolve_to(monkeypatch, {"localhost": "127.0.0.1"})
+    monkeypatch.setattr(
+        job_api_provider.requests, "get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("connected"))
+    )
+    with pytest.raises(PostingFetchBlocked):
+        job_api_provider.fetch_posting_html(url)
+
+
+def test_fetch_posting_html_refuses_a_host_that_resolves_privately(monkeypatch):
+    _resolve_to(monkeypatch, {"evil.example.com": "192.168.1.9"})
+    with pytest.raises(PostingFetchBlocked, match="not a public address"):
+        job_api_provider.fetch_posting_html("https://evil.example.com/job")
+
+
+def test_fetch_posting_html_checks_every_redirect_hop(monkeypatch):
+    _no_robots(monkeypatch)
+    calls = []
+
+    def _get(url, **kw):
+        calls.append((url, kw["allow_redirects"]))
+        return _Resp(302, location="http://169.254.169.254/latest")
+
+    monkeypatch.setattr(job_api_provider.requests, "get", _get)
+    with pytest.raises(PostingFetchBlocked):
+        job_api_provider.fetch_posting_html("https://careers.example.com/jobs/1")
+    assert calls == [("https://careers.example.com/jobs/1", False)]
+
+
+def test_fetch_posting_html_follows_a_public_redirect_and_caps_loops(monkeypatch):
+    _no_robots(monkeypatch)
+    hops = iter([_Resp(301, location="/jobs/2"), _Resp(200, text="<html>done</html>")])
+    monkeypatch.setattr(job_api_provider.requests, "get", lambda url, **kw: next(hops))
+    assert job_api_provider.fetch_posting_html("https://careers.example.com/jobs/1") == "<html>done</html>"
+
+    monkeypatch.setattr(job_api_provider.requests, "get", lambda url, **kw: _Resp(302, location="/again"))
+    with pytest.raises(PostingFetchBlocked, match="too many redirects"):
+        job_api_provider.fetch_posting_html("https://careers.example.com/jobs/1")

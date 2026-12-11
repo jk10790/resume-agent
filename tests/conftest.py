@@ -60,15 +60,43 @@ def _clear_sqlite_state():
         conn.close()
 
 
-@pytest.fixture(autouse=True)
-def _no_real_google_login(monkeypatch, tmp_path):
-    # The MCP server signs in to Google through a browser when a fit/tailor run
-    # needs the resume. Tests must never open a browser or read the real saved
-    # token: behave as the server did before sign-in existed (no services).
-    from resume_agent.agent import google_login
+@pytest.fixture(autouse=True, scope="session")
+def _guard_real_memory_file():
+    """The legacy machine-wide memory.json holds the user's own data: the suite must never touch it.
 
-    monkeypatch.setattr(google_login, "TOKEN_PATH", tmp_path / "google_token.json")
-    monkeypatch.setattr(google_login, "get_google_services", lambda *a, **k: None)
+    Only stat() is used (never the contents). Each test also gets a temp MEMORY_FILE below.
+    """
+    from resume_agent.storage import memory
+
+    real = memory.MEMORY_FILE
+
+    def _stamp():
+        try:
+            st = os.stat(real)
+            return (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
+
+    before = _stamp()
+    yield
+    assert _stamp() == before, f"the test suite modified the real memory file {real}"
+
+
+@pytest.fixture(autouse=True)
+def _temp_memory_file(monkeypatch, tmp_path):
+    from resume_agent.storage import memory
+
+    monkeypatch.setattr(memory, "MEMORY_FILE", str(tmp_path / "memory.json"))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_saved_resume(monkeypatch, tmp_path):
+    # The MCP server keeps ONE saved resume on disk. Tests must never read or
+    # write the real one: every test gets its own empty directory.
+    monkeypatch.setenv("NORTHSTAR_RESUME_DIR", str(tmp_path / "northstar_resume"))
+    monkeypatch.setenv("NORTHSTAR_EXPORT_DIR", str(tmp_path / "northstar_exports"))
+    # ...and never the developer's own MCP user selection.
+    monkeypatch.delenv("RESUME_AGENT_USER_EMAIL", raising=False)
 
 
 @pytest.fixture

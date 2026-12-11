@@ -139,7 +139,7 @@ def test_a_failed_live_search_after_switching_does_not_serve_the_old_briefs_resu
     search.active["brief"] = BRIEF_A
     assert "Romania (Remote)" in search()
 
-    def boom(self, normalized):
+    def boom(self, normalized, stub_filter=None):
         raise RuntimeError("feeds down")
 
     monkeypatch.setattr(DiscoverRolesService, "_search_ats_structured", boom)

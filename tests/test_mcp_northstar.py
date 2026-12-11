@@ -55,6 +55,14 @@ def _fixed_user(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _saved_resume():
+    """fit/tailor tools refuse without a saved resume; the conftest gives each test an empty store."""
+    from resume_agent.storage import resume_store
+
+    resume_store.save_resume("Jane Doe\nSenior Backend Engineer\n- Built Python services\n" + "Filler experience line.\n" * 10, "test fixture")
+
+
+@pytest.fixture(autouse=True)
 def _no_model_provider(monkeypatch):
     """No tool in this module may build a provider, not merely avoid calling one.
 
@@ -279,7 +287,7 @@ class _FakeATSProvider:
         self._stubs = stubs
         self.calls = 0
 
-    def fetch_stubs(self, _criteria, max_results):
+    def fetch_stubs(self, _criteria, max_results, stub_filter=None):
         self.calls += 1
         return self._stubs[:max_results]
 
@@ -500,11 +508,35 @@ def test_compare_roles_never_calls_a_model(monkeypatch):
     assert "not triaged" in rendered  # role 3's triage
 
 
+def test_compare_roles_reads_live_freshness_not_the_stored_column(monkeypatch):
+    roles = {1: _role(1, freshness_json=json.dumps({"summary": "stale"}))}
+    monkeypatch.setattr(
+        mcp_discovery,
+        "_service",
+        lambda: _StubService(get_role_detail=lambda user_id, role_id: roles.get(role_id)),
+    )
+    monkeypatch.setattr(
+        mcp_discovery,
+        "compute_freshness_for_roles",
+        lambda rs: {1: {"summary": "first seen 74 days ago"}},
+    )
+
+    rendered = mcp_discovery.compare_roles([1])
+
+    assert "first seen 74 days ago" in rendered
+    assert "stale" not in rendered
+
+
 def test_compare_roles_paginates_large_batches(monkeypatch):
     # compare_row_block renders freshness_summary, not possible_blockers -- inflate
     # the field the renderer actually shows, or pagination never triggers.
-    big_freshness = json.dumps({"summary": "open 90 days · " + ("reposted many times " * 100)})
-    roles = {i: _role(i, freshness_json=big_freshness) for i in range(300)}
+    big_summary = "first seen 90 days ago · " + ("reposted many times " * 100)
+    roles = {i: _role(i) for i in range(300)}
+    monkeypatch.setattr(
+        mcp_discovery,
+        "compute_freshness_for_roles",
+        lambda rs: {r["id"]: {"summary": big_summary} for r in rs},
+    )
     monkeypatch.setattr(
         mcp_discovery,
         "_service",
@@ -1828,6 +1860,19 @@ def test_web_research_without_urls_explains_the_division_of_labour_and_calls_no_
     assert "budget" in result.lower() or "3" in result
 
 
+def test_web_research_prepares_no_task_when_every_url_is_refused(monkeypatch):
+    def _refuse(url, **k):
+        raise PostingFetchBlocked("localhost is not a public address, so it will not be fetched")
+
+    monkeypatch.setattr(mcp_discovery, "fetch_posting_html", _refuse)
+    monkeypatch.setattr(mcp_discovery, "prepare_task", _raise_on_prepare_task)
+
+    result = mcp_discovery.web_research("anything?", urls=["http://localhost:22/"], company="Acme")
+
+    assert "No page could be fetched" in result
+    assert "fetch refused" in result and "http://localhost:22/" in result
+
+
 def test_web_research_fetches_given_urls_and_prepares_company_evidence(monkeypatch):
     fetched = []
 
@@ -2216,6 +2261,13 @@ def _stub_plan_dependencies(monkeypatch, *, brief_active=None):
         lambda: _StubService(get_status=lambda: {"enabled": True, "provider": "ats_api", "reason": None}, provider=_Provider()),
     )
     monkeypatch.setattr(mcp_discovery, "_brief_service", lambda: _StubBriefService(active=brief_active))
+
+
+@pytest.mark.parametrize("intent", ["", "   \n"])
+def test_plan_search_refuses_a_blank_intent(monkeypatch, intent):
+    monkeypatch.setattr(mcp_discovery, "prepare_task", _raise_on_prepare_task)
+
+    assert "needs an intent" in mcp_discovery.plan_search(intent)
 
 
 def test_plan_search_never_calls_a_model_when_discovery_is_disabled(monkeypatch):
@@ -2630,7 +2682,7 @@ def test_tailor_record_reports_a_review_url_when_a_real_tailor_run_finishes(monk
 
 
 def test_tailor_record_renders_a_diff_when_a_preview_run_finishes(monkeypatch):
-    row = _run_row("run-2", 4242, pipeline="tailor_preview", context={"request": {"discovered_role_id": 7}})
+    row = _run_row("run-2", 4242, pipeline="tailor_preview", context={"request": {"discovered_role_id": 7, "resume_text": "r"}})
     monkeypatch.setattr(mcp_discovery.resumable, "get_run", lambda run_id: row)
 
     class _FakeContext:
@@ -2853,6 +2905,7 @@ _PREVIEW_RESUME_TEXT = (
     "- Staff Engineer, Example Corp (2019-2024): built event-driven services "
     "in Python on Kafka and AWS.\n\n"
     "Skills: Python, Kafka, AWS, Kubernetes, PostgreSQL\n"
+    "Education: BSc Computer Science, Example University (2015).\n"
 )
 
 _PREVIEW_JD_TEXT = (
@@ -2911,6 +2964,17 @@ _PREVIEW_FIT_EVALUATE_JSON = {
     "missing_areas": ["No explicit distributed-systems keyword"],
 }
 
+_PREVIEW_JD_ANALYZE_JSON["must_haves"] = [
+    {"quote": "Python", "terms": ["Python"], "years": None, "kind": "skill"},
+    {"quote": "distributed systems", "terms": ["distributed systems"], "years": None, "kind": "skill"},
+    {"quote": "AWS", "terms": ["AWS"], "years": None, "kind": "skill"},
+]
+_PREVIEW_FIT_EVALUATE_JSON["requirement_checks"] = [
+    {"id": "M1", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+    {"id": "M2", "status": "not_shown", "resume_quotes": []},
+    {"id": "M3", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+]
+
 _PREVIEW_TAILORED_RESUME_TEXT = (
     "# Jane Doe\n"
     "Senior Backend Engineer\n\n"
@@ -2959,12 +3023,9 @@ def test_tailor_dry_run_runs_a_real_preview_via_suspend_resume_and_writes_nothin
     exception with nothing actually exercised.
     """
     get_cache_store().clear_all()
-    monkeypatch.setattr(
-        "resume_agent.services.resume_source.load_resume_text", lambda *a, **k: _PREVIEW_RESUME_TEXT
-    )
-    monkeypatch.setattr(
-        "resume_agent.services.resume_source.resume_source_cache_key", lambda *a, **k: "preview-test-cache-key"
-    )
+    from resume_agent.storage import resume_store
+
+    resume_store.save_resume(_PREVIEW_RESUME_TEXT, "test fixture")
     monkeypatch.setattr("resume_agent.services.profile_context_service.load_profile_context", lambda user_id: None)
 
     role = _role(

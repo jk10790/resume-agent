@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 from ..models.agent_models import AnalyzedJD, AnalyzedJDStructured
+from ..validation.requirements import check_must_haves
 import json
 import re
 
@@ -38,11 +39,14 @@ class JDAnalyzerAgent:
         """
         logger.info("JD Analyzer Agent: Starting analysis", jd_length=len(jd_text))
         
+        # A session run (answers checked by code) never reuses an analysis made without that check.
+        strict = getattr(self.llm_service, "strict_answers", False) is True
+
         # Check cache first
         if use_cache:
             from ..utils.agent_cache import get_agent_cache
             cache = get_agent_cache()
-            cached_data = cache.get_analyzed_jd(jd_text)
+            cached_data = cache.get_analyzed_jd(jd_text, strict=strict)
             if cached_data:
                 logger.info("JD Analyzer Agent: Using cached analyzed JD")
                 analyzed_data = cached_data
@@ -50,7 +54,7 @@ class JDAnalyzerAgent:
                 # Extract everything in ONE structured LLM call
                 analyzed_data = self._extract_all_structured(jd_text, job_title, company)
                 # Cache the result
-                cache.set_analyzed_jd(jd_text, analyzed_data)
+                cache.set_analyzed_jd(jd_text, analyzed_data, strict=strict)
         else:
             # Extract everything in ONE structured LLM call
             analyzed_data = self._extract_all_structured(jd_text, job_title, company)
@@ -117,6 +121,8 @@ class JDAnalyzerAgent:
             industry=role_info.get("industry"),
             team_size=role_info.get("team_size"),
             summary=role_info.get("summary", ""),
+            must_haves=analyzed_data.get("must_haves") or [],
+            must_have_audit=analyzed_data.get("must_have_audit") or {},
             raw_text=jd_text
         )
         
@@ -149,7 +155,12 @@ class JDAnalyzerAgent:
 
         parsed_structured = AnalyzedJDStructured.model_validate(parsed_dict)
         logger.info("JD Analyzer Agent: Structured extraction validated")
+        # Verified against the posting by code. A session run has already rejected
+        # a bad list; here (hosted model) unusable entries are simply dropped.
+        must_haves = check_must_haves(jd_text, parsed_dict.get("must_haves"))
         return {
+            "must_haves": must_haves.items,
+            "must_have_audit": {"section_found": must_haves.section_found, "uncovered": must_haves.uncovered},
             "requirements": parsed_structured.requirements.model_dump(),
             "responsibilities": parsed_structured.responsibilities,
             "technologies": parsed_structured.technologies.model_dump(),

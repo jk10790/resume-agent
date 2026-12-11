@@ -13,7 +13,8 @@ from resume_agent.services.discover_roles_service import (
     DiscoverRolesService,
 )
 from resume_agent.llm.pipeline import PipelineError
-from resume_agent.pipelines.definitions import build_fit_pipeline, build_tailor_pipeline
+from resume_agent.pipelines.definitions import build_fit_pipeline
+from resume_agent.pipelines import resumable
 from resume_agent.pipelines.resumable import get_run as get_pipeline_run_status
 from resume_agent.services.resume_source import ResumeUnavailable
 from resume_agent.services.llm_service import LLMService
@@ -184,7 +185,8 @@ async def open_discovered_role_in_tailor(role_id: int, request: Request):
 
 _PIPELINE_STEP_BUILDERS = {
     "evaluate_fit": build_fit_pipeline,
-    "tailor_resume": build_tailor_pipeline,
+    # The runs listed here are session runs, which have no score_ats step.
+    "tailor_resume": resumable.build_session_tailor_pipeline,
 }
 
 

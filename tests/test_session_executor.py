@@ -50,6 +50,7 @@ FIT_EVALUATE_VARS = dict(
     required_experience_years=5,
     matching_summary="Python, AWS",
     missing_summary="Kubernetes",
+    must_haves_block='M1: "Python"',
 )
 
 VALID_FIT_JSON = {
@@ -57,6 +58,7 @@ VALID_FIT_JSON = {
     "should_apply": True,
     "confidence": 0.9,
     "recommendations": ["Emphasise Kafka experience"],
+    "requirement_checks": [],
     "matching_areas": ["Python: resume shows 8 years"],
     "missing_areas": ["Kubernetes not mentioned"],
 }
@@ -278,7 +280,15 @@ def test_accept_completion_rejects_an_unrecognised_token():
     with pytest.raises(CompletionInvalid) as exc_info:
         accept_completion("not-a-real-token", json.dumps(VALID_FIT_JSON))
 
-    assert "not a recognised token" in str(exc_info.value) or "recognised" in str(exc_info.value)
+    assert "not a recognised token" in str(exc_info.value)
+
+
+def test_unrecognised_token_message_has_no_codec_noise():
+    with pytest.raises(CompletionInvalid) as exc_info:
+        accept_completion("\xff\xfe-not-a-token", json.dumps(VALID_FIT_JSON))
+
+    assert "codec" not in str(exc_info.value)
+    assert "utf-8" not in str(exc_info.value)
 
 
 def test_accept_completion_rejects_an_expired_token(monkeypatch):

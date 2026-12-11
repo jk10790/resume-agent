@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from resume_agent.agents.fit_evaluator_agent import FitEvaluatorAgent
-from resume_agent.llm.pipeline import PipelineError
+from resume_agent.llm.pipeline import PipelineError, PipelineSuspended
 from resume_agent.utils.exceptions import FitEvaluationUnavailable, LLMError
 
 
@@ -58,6 +58,23 @@ def test_response_without_json_raises_rather_than_defaulting():
 
     with pytest.raises(FitEvaluationUnavailable):
         agent.evaluate_fit(_resume(), _jd())
+
+
+def test_a_suspension_propagates_unwrapped_and_is_not_logged_as_an_error(monkeypatch):
+    from resume_agent.agents import fit_evaluator_agent
+
+    errors = []
+    monkeypatch.setattr(fit_evaluator_agent.logger, "error", lambda *a, **k: errors.append(a))
+    suspended = PipelineSuspended("waiting on a session completion")
+    llm = Mock()
+    llm.run_task = Mock(side_effect=suspended)
+    agent = FitEvaluatorAgent(llm)
+
+    with pytest.raises(PipelineSuspended) as excinfo:
+        agent.evaluate_fit(_resume(), _jd())
+
+    assert excinfo.value is suspended
+    assert errors == []
 
 
 def test_a_scored_response_still_comes_through():

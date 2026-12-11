@@ -115,6 +115,17 @@ FIT_EVALUATE_JSON = {
     "missing_areas": ["No explicit distributed-systems keyword"],
 }
 
+JD_ANALYZE_JSON["must_haves"] = [
+    {"quote": "Python", "terms": ["Python"], "years": None, "kind": "skill"},
+    {"quote": "distributed systems", "terms": ["distributed systems"], "years": None, "kind": "skill"},
+    {"quote": "AWS", "terms": ["AWS"], "years": None, "kind": "skill"},
+]
+FIT_EVALUATE_JSON["requirement_checks"] = [
+    {"id": "M1", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+    {"id": "M2", "status": "not_shown", "resume_quotes": []},
+    {"id": "M3", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+]
+
 
 class FakeATSProvider:
     """A provider that never actually gets asked to search -- these tests
@@ -381,11 +392,17 @@ def test_continue_role_fit_is_byte_identical_to_evaluate_role_fit():
     first = service_b.start_role_fit(user_b["id"], role_b["id"], llm_service=llm_b)
     result_b, _requested = _drive_role_fit(service_b, user_b["id"], role_b["id"], first, llm_b)
 
+    # the session path alone adds the code-built requirement report
+    report_b = result_b["evaluation"].pop("requirement_report", None)
+    assert report_b is not None and "requirement_report" not in result_a["evaluation"]
     assert result_a["evaluation"] == result_b["evaluation"]
+    stored_b_eval = user_store.get_discovered_role_for_user(user_b["id"], role_b["id"])["fit_evaluation"]
+    assert stored_b_eval.pop("requirement_report") == report_b
     stored_a = user_store.get_discovered_role_for_user(user_a["id"], role_a["id"])
     stored_b = user_store.get_discovered_role_for_user(user_b["id"], role_b["id"])
     assert stored_a["fit_score"] == stored_b["fit_score"]
     assert stored_a["fit_should_apply"] == stored_b["fit_should_apply"]
+    stored_b["fit_evaluation"].pop("requirement_report", None)
     assert stored_a["fit_evaluation"] == stored_b["fit_evaluation"]
 
 

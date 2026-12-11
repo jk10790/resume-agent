@@ -65,6 +65,7 @@ class FitContext:
     parsed_resume: Optional[Any] = None
     analyzed_jd: Optional[Any] = None
     evaluation: Optional[Any] = None
+    coverage_rejections: int = 0  # session path: how many times the must-have list was sent back for coverage
 
 @dataclass
 class TailorContext:
@@ -82,6 +83,7 @@ class TailorContext:
     evaluation: Optional[Any] = None
     strategy_brief: Optional[Any] = None
     strategy_brief_id: Optional[int] = None
+    coverage_rejections: int = 0
 
     tailored_resume: Optional[str] = None
     current_draft_text: Optional[str] = None

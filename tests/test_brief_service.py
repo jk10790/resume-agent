@@ -649,7 +649,7 @@ def test_a_brief_clause_actually_removes_roles_from_a_sweep(monkeypatch):
     service._query_cache_key = lambda *a: "k"
     service._rank_role = lambda role, n: (1.0, [], [])
     service._enrich_roles = lambda ranked: ranked
-    service._search_ats_structured = lambda n: [
+    service._search_ats_structured = lambda n, stub_filter=None: [
         {"job_title": "Staff Software Engineer", "company": "Acme", "raw_text": "kafka distributed systems"},
         {"job_title": "Engineering Manager", "company": "Acme", "raw_text": "lead a team"},
     ]
@@ -686,7 +686,7 @@ def test_a_sweep_without_a_brief_is_unfiltered(monkeypatch):
     service._query_cache_key = lambda *a: "k"
     service._rank_role = lambda role, n: (1.0, [], [])
     service._enrich_roles = lambda ranked: ranked
-    service._search_ats_structured = lambda n: [
+    service._search_ats_structured = lambda n, stub_filter=None: [
         {"job_title": "Engineering Manager", "company": "Acme", "raw_text": "lead a team"},
     ]
     monkeypatch.setattr(
@@ -773,7 +773,7 @@ def _run_sweep(monkeypatch, payload, roles):
     service._query_cache_key = lambda *a: "k"
     service._rank_role = lambda role, n: (1.0, [], [])
     service._enrich_roles = lambda ranked: ranked
-    service._search_ats_structured = lambda n: [dict(r) for r in roles]
+    service._search_ats_structured = lambda n, stub_filter=None: [dict(r) for r in roles]
     monkeypatch.setattr(
         "resume_agent.services.discover_roles_service.save_or_merge_discovered_role_for_user",
         lambda _uid, role: {**role, "id": 1},
@@ -1100,3 +1100,14 @@ def test_the_users_own_brief_shape_admits_an_onsite_role_in_its_onsite_ok_list()
         STAFF_ROLE["job_title"],
     ]
     assert batch["rejected"] == []
+
+
+@pytest.mark.parametrize("body", ["::: not yaml [", "just a sentence of prose", "- a\n- b\n", "{unclosed: ["])
+def test_save_new_version_refuses_text_that_is_not_a_brief(body):
+    user = _make_user()
+    service = BriefService(FakeLLMService())
+
+    with pytest.raises(BriefError):
+        service.save_new_version(user["id"], body)
+
+    assert user_store.list_brief_versions(user["id"]) == []

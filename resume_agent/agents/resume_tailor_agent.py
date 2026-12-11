@@ -13,7 +13,6 @@ if TYPE_CHECKING:
 from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
-from ..storage.memory import load_memory
 from ..config import settings
 from ..utils.resume_document import parse_resume_document
 from ..utils.resume_parser import parse_resume_sections
@@ -42,6 +41,7 @@ class ResumeTailorAgent:
         current_draft_text: Optional[str] = None,
         preserve_sections: Optional[list[str]] = None,
         protected_entry_texts: Optional[list[str]] = None,
+        confirmed_metrics: Optional[list[dict]] = None,
     ) -> str:
         """
         Tailor resume based on all available information.
@@ -70,10 +70,16 @@ class ResumeTailorAgent:
             strategy_brief=strategy_brief,
         )
         
-        # Get user memory and clarifications
-        memory = load_memory()
-        clarification_lines = [f"- {k.replace('_', ' ').capitalize()}: {v}" for k, v in memory.items() if v and isinstance(v, str) and v.strip()]
-        clarifications = "\n".join(clarification_lines) if clarification_lines else "None"
+        # Only facts this user confirmed (their own DB records, passed in by the
+        # caller). Never a machine-wide file: it is not scoped to a user.
+        clarification_lines: list[str] = []
+        for record in confirmed_metrics or []:
+            line = str(record.get("line") or record.get("raw") or "").strip()
+            if line and f"- {line}" not in clarification_lines:
+                clarification_lines.append(f"- {line}")
+        clarifications = (
+            "Metrics the user has confirmed:\n" + "\n".join(clarification_lines) if clarification_lines else "None"
+        )
         
         # Add confirmed skills
         if self.confirmed_skills:

@@ -18,7 +18,7 @@ that your resume does not support.
 | surface | how you reach it | what it is for |
 |---|---|---|
 | **Web app** | `make ui`, FastAPI + React | reviewing drafts, approving, Drive save |
-| **`northstar-jobs` MCP server** | stdio, from a Claude Code session | discovery, tailoring and publishing run under your own subscription, no hosted API key: `tailor_start`/`tailor_record` build a draft, `tailor_draft` shows it in chat, `tailor_publish` writes it to Google Docs after you approve |
+| **`northstar-jobs` MCP server** | stdio, from a Claude Code session | discovery and tailoring run under your own subscription, no hosted API key, and no Google: `resume_save` keeps your resume locally, `tailor_start`/`tailor_record` build a draft, `tailor_draft` shows it in chat |
 
 Both call the same pipelines and the same prompt library. The MCP server exists
 because judgement is the expensive part: running it in your session means the
@@ -105,6 +105,30 @@ explicitly.
 suspend on a prepared prompt and resume when the session hands back a
 completion — this is what lets the MCP server run work on your model.
 
+**Must-haves (MCP/session path only).** Code instructs, verifies, rejects and
+reports; the model only reads and judges (`validation/requirements.py`, no model
+calls). `jd.analyze` also returns `must_haves`; code checks every quote and term
+is in the posting, then finds the posting's required section by heading and
+rejects a list that leaves required text uncovered (after two such rejections it
+is accepted and the leftover shows as "NOT CHECKED"). `fit.evaluate` must answer
+every `M<n>` with quotes copied from the resume; code counts years from the
+resume's dated jobs, downgrades a short `shown` to `partial`, and caps the score
+at 4 (`should_apply=false`) when a years/education/certification must-have is not
+shown. The report is stored in the evaluation (`requirement_report`, existing JSON
+column). `fit_record` and `tailor_draft` print one code-written block: the
+requirement check, a recruiter-search check of the draft (each must-have term
+word for word: job title / Skills / elsewhere / nowhere; no score), and what the
+draft adds that the original resume lacks. A session tailor run has no
+`score_ats`; the web pipeline keeps it and keeps its hosted-model validation
+lenient. A rejection leaves the run and token as they were, so the same token
+answers the retry. Analyzed-JD cache keys are versioned and split by path.
+Ways it can still be fooled: a quote that is real but irrelevant to the
+must-have, a posting whose required section has no heading or an unusual one,
+dates the parser cannot read ("years unknown" is shown, never guessed), years a
+resume states without dating ("13 years stated, not dated"), and a must-have
+the model splits or merges differently from the posting's own wording.
+Pinned by `test_requirements.py`.
+
 ---
 
 ## Grounding: the part that must not fail
@@ -138,33 +162,21 @@ known templates.
 
 ---
 
-## Google sign-in: two independent logins
+## Google and the resume
 
-The web app keeps its credentials in the browser session and nowhere else, so a
-stdio MCP server cannot see them. The server holds its own
-(`agent/google_login.py`): read-only Drive/Docs by default, saved owner-only to
-a git-ignored file, refreshed automatically.
-
-Publishing is a separate opt-in. `tailor_publish` needs write access to Drive
-and Docs (`drive` and `documents`, the same two scopes the web app requests;
-`drive.file` cannot see the existing resume Doc or folder). It never opens that
-consent itself: with a read-only login it tells the session to ask you, then
-call `google_sign_in(allow_publish=True)`. Write access is decided from the
-scopes Google actually *granted* (saved as `granted_scopes` in the token file;
-a file without it counts as read-only), so unticking it on Google's page leaves
-publishing off. A cancelled or partial upgrade keeps the old read-only token.
-`save_to_google` copies the source Doc and writes into the copy, never the
-original (`test_publish_never_writes_to_the_original_resume_doc`).
-
-They share one OAuth client, and Google grants per client cumulatively — so the
-token response carries the web app's broader scopes. oauthlib treats that as an
-error, which is why the exchange relaxes the scope check and reload honours the
-scopes in the file rather than the ones requested.
-
-They contend exactly once, over the callback port during the MCP's first
-sign-in. It fails before opening a browser and names both ways out: stop the web
-app for a few seconds, or set `NORTHSTAR_GOOGLE_REDIRECT_URI` to a second
-registered URI.
+Google is for the web app only: its sign-in, `storage/google_docs.py` and the
+Drive save live in `api/`. The MCP server needs no Google project, login or
+OAuth. Its resume is one local text copy (`storage/resume_store.py`, in
+`.northstar_resume/`, 0700/0600, git-ignored), saved with `resume_save` from a
+file (.txt, .md, .pdf, .docx), pasted text, or text Claude read from a Google
+Doc with its own Drive connector. Fit and tailor runs copy that text into the
+run's request (`FitRequest.resume_text`), so a run keeps the text it started
+with even if the saved resume changes, and the parse cache keys on the text
+(there is no Drive version to key on). The MCP user is resolved without a
+sign-in: `RESUME_AGENT_USER_EMAIL`, else the one Google user, else the only user
+row, else a new local user. `tailor_export` writes an approved draft to local
+.docx/.pdf (`storage/resume_export.py`); saving them to Drive is left to the
+session's own Drive connector, offered and never automatic.
 
 ## Storage
 
@@ -214,13 +226,10 @@ Entries that name no test (scheduled sweeps, browser deep links) are unpinned.
 - **Scheduled sweeps are not built.** No scheduler, no digest. Gated on the
   discovery tiers being in real use first; that gate is not met.
 - **The web page `/tailor/run/{run_id}` shows only the run's status.** It cannot
-  show or publish a draft, so the MCP workflow does not use it: review and
-  publish happen in chat (`tailor_draft`, `tailor_publish`). `/discover/role/{id}`
+  show a draft, so the MCP workflow does not use it: review happens in chat
+  (`tailor_draft`). `/discover/role/{id}`
   was exercised by hand with a locally minted session; no browser test covers
   either route.
-- **Publishing was never run against real Google.** Tests fake the Drive/Docs
-  helpers and the scope logic; whether `drive` + `documents` as granted through
-  the browser consent publish end to end is unverified.
 - **Triage verdicts were missing from `discover_list` and `discover_search`
   output (fixed).** `DISCOVERED_ROLE_LIST_COLUMNS` omitted `triage_verdict` and
   `triage_reason` while `tool_rendering.role_line` reads them, so a triaged role
@@ -237,5 +246,6 @@ Run `pytest tests/` for the current count; it is deliberately not recorded here.
 - `test_validation.py` — each grounding rule, including the ones added after a live run shipped a fabrication
 - `test_pipelines.py` — ordering, no duplicate derivation, per-step cost, and that every deferred import in `steps.py` resolves
 - `test_brief_service.py` — that a brief clause actually removes roles from a sweep
-- `test_google_login.py` — that the token exchange survives the shared client's broader grant
-- `test_tailor_publish.py` — the chat publish workflow: draft shown in full, draft_id gate, no duplicate Doc, write-scope opt-in
+- `test_resume_store.py`, `test_mcp_resume.py` — the local resume: file parsing and its limits, permissions, a run keeping its own text, fresh install, no Google modules imported
+- `test_requirements.py` — must-haves rejected, answered, years counted and score capped by code; recruiter search; strictness only on the session path
+- `test_tailor_draft.py` — the chat draft: shown in full, draft_id, and the applied-tracker helper

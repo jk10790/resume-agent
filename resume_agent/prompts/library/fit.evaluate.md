@@ -22,7 +22,13 @@ RULES:
    invented ones get written. Recommend what to emphasise or make concrete in
    words instead.
 
-6. Score guide:
+6. MUST-HAVES: the human message lists the posting's must-haves, numbered by code (M1, M2, ...). Answer EVERY one in requirement_checks, once each:
+   - shown: the resume supports it. partial: it supports part of it. not_shown: it does not.
+   - resume_quotes: for shown/partial, copy word for word the resume line(s) that support it, never reworded. A quote that is not in the resume is rejected. Do not add up years yourself: code counts them from the resume's dates.
+   - Years the resume does not show count as not shown. A technology listed only under Skills does not show years of use.
+   Code caps the score at 4 for a missing hard requirement, whatever score you give.
+
+7. Score guide:
    - 9-10: exceptional match
    - 7-8: strong match on core technical skills
    - 5-6: moderate; some technical skills missing but related experience present
@@ -36,7 +42,10 @@ Respond with valid JSON only:
     "confidence": <0.0-1.0>,
     "recommendations": ["...", ...],
     "matching_areas": ["Requirements the resume genuinely supports, quoting what supports them", ...],
-    "missing_areas": ["Requirements the resume does not support", ...]
+    "missing_areas": ["Requirements the resume does not support", ...],
+    "requirement_checks": [
+        {{"id": "M1", "status": "shown|partial|not_shown", "resume_quotes": ["<verbatim resume line>", ...]}}
+    ]
 }}
 
 ## Human template
@@ -56,6 +65,9 @@ JOB REQUIREMENTS:
 - Required Skills/Requirements: {required_skills}
 - Preferred Skills: {preferred_skills}
 - Required Experience: {required_experience_years} years
+
+MUST-HAVES (answer every one in requirement_checks):
+{must_haves_block}
 
 LITERAL MATCHING (case-insensitive):
 - Direct Matches: {matching_summary}

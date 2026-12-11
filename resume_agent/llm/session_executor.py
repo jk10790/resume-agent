@@ -321,7 +321,7 @@ def accept_completion(prepare_token: str, text: str) -> Any:
         envelope = _decode_token(prepare_token)
     except Exception as exc:
         raise CompletionInvalid(
-            f"prepare_token is not a recognised token ({exc}); call the *_prepare tool again"
+            "prepare_token is not a recognised token; call the *_prepare tool again"
         ) from exc
 
     missing_envelope_keys = [k for k in ("tid", "task", "h", "exp", "sig") if k not in envelope]

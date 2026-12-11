@@ -86,7 +86,7 @@ def test_age_comes_from_sighting_history_not_posted_at():
     evidence = compute_role_freshness(role, sightings, now=now)
     assert evidence["days_since_first_sighting"] == 10
     assert "posted 1 day" not in evidence["summary"]
-    assert "open 10 days" in evidence["summary"]
+    assert "first seen 10 days ago" in evidence["summary"]
 
 
 def test_age_is_none_with_no_sightings():
@@ -284,17 +284,17 @@ def test_summary_line_matches_the_documented_format():
         "board_duplicates": 7,
         "body_drift": False,
     }
-    assert summarize(evidence) == "open 94 days · reposted 2× · 7 near-identical reqs"
+    assert summarize(evidence) == "first seen 94 days ago · reposted 2× · 7 near-identical reqs"
 
 
 def test_summary_line_with_only_age():
     evidence = {"days_since_first_sighting": 3, "repost_count": 0, "resurrection_count": 0, "board_duplicates": 0, "body_drift": False}
-    assert summarize(evidence) == "open 3 days"
+    assert summarize(evidence) == "first seen 3 days ago"
 
 
 def test_summary_line_singular_day_and_single_duplicate():
     evidence = {"days_since_first_sighting": 1, "repost_count": 0, "resurrection_count": 0, "board_duplicates": 1, "body_drift": False}
-    assert summarize(evidence) == "open 1 day · 1 near-identical req"
+    assert summarize(evidence) == "first seen 1 day ago · 1 near-identical req"
 
 
 def test_summary_line_includes_resurrection_and_drift():
@@ -305,7 +305,7 @@ def test_summary_line_includes_resurrection_and_drift():
         "board_duplicates": 0,
         "body_drift": True,
     }
-    assert summarize(evidence) == "open 40 days · resurrected 1× · body changed without a new posting date"
+    assert summarize(evidence) == "first seen 40 days ago · resurrected 1× · body changed without a new posting date"
 
 
 def test_summary_line_unknown_age():
@@ -336,7 +336,7 @@ def test_compute_role_freshness_assembles_every_field():
     assert evidence["board_duplicates"] == 1
     assert evidence["resurrection_count"] == 0
     assert evidence["body_drift"] is False
-    assert evidence["summary"] == "open 94 days · reposted 1× · 1 near-identical req"
+    assert evidence["summary"] == "first seen 94 days ago · reposted 1× · 1 near-identical req"
 
 
 # ---------------------------------------------------------------------------
@@ -475,3 +475,8 @@ def test_compute_freshness_for_roles_batches_sightings_and_cross_references_boar
 
 def test_compute_freshness_for_roles_empty_input():
     assert compute_freshness_for_roles([]) == {}
+
+
+def test_summary_line_age_zero_reads_first_seen_today():
+    evidence = {"days_since_first_sighting": 0, "repost_count": 0, "resurrection_count": 0, "board_duplicates": 0, "body_drift": False}
+    assert summarize(evidence) == "first seen today"

@@ -174,10 +174,42 @@ def render_role_list(
 # ---------------------------------------------------------------------------
 
 
+# A company files "few" green cards when PERM is under 1/20 of its H-1B volume:
+# a handful of PERMs against hundreds of H-1Bs is noise, not a pipeline to a green card.
+FEW_PERM_RATIO = 20
+
+
+def sponsorship_summary(company: Any, period: str = "") -> str:
+    """One deterministic line on what a company's Labor Dept filings say, "" when it is not catalogued.
+
+    `company` is a `TrackedCompany` (or None). Display only: nothing here feeds
+    the fit score or the ranking.
+    """
+    if company is None:
+        return ""
+    h1b, perm = company.h1b_filings, company.perm_filings
+    if h1b is None and perm is None:
+        if company.sponsorship_policy == "yes":
+            return "sponsorship: marked as a sponsor, but no recent Labor Dept filings matched; ask the employer."
+        return "sponsorship: no Labor Dept filings matched; ask the employer."
+    h1b, perm = h1b or 0, perm or 0
+    if h1b >= 3 and perm * FEW_PERM_RATIO < h1b:
+        verdict = "Files H-1Bs, but few green cards."
+    elif perm >= 2:
+        verdict = "Files green cards."
+    else:
+        verdict = "Too few filings to judge."
+    source = f"US Labor Dept, {period}" if period else "US Labor Dept"
+    return (
+        f"sponsorship ({source}): {h1b} H-1B filings, {perm} green card (PERM) certifications. {verdict}"
+    )
+
+
 def render_role_detail(
     role: dict[str, Any],
     *,
     freshness_summary: Optional[str] = None,
+    sponsorship_line: Optional[str] = None,
     text_offset: int = 0,
     max_chars: int = 20_000,
 ) -> str:
@@ -208,6 +240,8 @@ def render_role_detail(
     head = "\n".join(f"{name}: {value}" for name, value in fields if value not in (None, ""))
     if freshness_summary:
         head += f"\nfreshness: {freshness_summary}"
+    if sponsorship_line:
+        head += f"\n{sponsorship_line}"
 
     raw_text = role.get("raw_text") or "(none captured)"
     window = raw_text[text_offset : text_offset + max_chars]

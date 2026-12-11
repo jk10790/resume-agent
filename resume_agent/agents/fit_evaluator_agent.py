@@ -5,6 +5,7 @@ This agent ONLY evaluates fit - it does NOT tailor or modify anything.
 """
 
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
+from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 from ..utils.exceptions import FitEvaluationUnavailable
@@ -26,6 +27,16 @@ def _summarize(items: list, limit: int) -> str:
     if len(items) > limit:
         head += f" (and {len(items) - limit} more)"
     return head or "None"
+
+
+def _must_haves_block(analyzed_jd: "AnalyzedJD") -> str:
+    """The numbered must-have list code built from the posting, one line each."""
+    items = getattr(analyzed_jd, "must_haves", None)
+    lines = []
+    for item in items if isinstance(items, list) else []:
+        years = f" [needs {item['years']:g} years]" if item.get("years") else ""
+        lines.append(f"{item['id']}: \"{item['quote']}\"{years}")
+    return "\n".join(lines) or "(none listed -- return requirement_checks as [])"
 
 
 def _case_insensitive_skill_match(resume_skills: set, jd_skills: set) -> tuple:
@@ -85,7 +96,8 @@ class FitEvaluatorAgent:
             confidence=fit_analysis.confidence,
             matching_areas=fit_analysis.matching_areas,
             missing_areas=fit_analysis.missing_areas,
-            recommendations=fit_analysis.recommendations
+            recommendations=fit_analysis.recommendations,
+            requirement_checks=fit_analysis.requirement_checks,
         )
         
         logger.info(
@@ -134,8 +146,13 @@ class FitEvaluatorAgent:
                 required_experience_years=analyzed_jd.required_experience_years or "Not specified",
                 matching_summary=", ".join(matching_skills[:10]) or "None",
                 missing_summary=", ".join(missing_required[:10]) or "None",
+                must_haves_block=_must_haves_block(analyzed_jd),
             )
             structured = FitAnalysisStructured.model_validate(data)
+        except PipelineSuspended:
+            # Not a failure: the run is waiting on a session completion. Let it
+            # propagate unwrapped so the caller can supply one.
+            raise
         except Exception as e:
             logger.error(f"Fit analysis failed: {e}", exc_info=True)
             # No usable judgement came back, so there is no score to report. The
@@ -156,4 +173,5 @@ class FitEvaluatorAgent:
             recommendations=structured.recommendations,
             matching_areas=structured.matching_areas,
             missing_areas=structured.missing_areas,
+            requirement_checks=structured.requirement_checks,
         )

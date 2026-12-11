@@ -7,6 +7,7 @@ input, because the engine will not run it out of order.
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
@@ -94,6 +95,7 @@ def evaluate_fit(context) -> Dict[str, Any]:
     evaluation = context.services.agent("fit_evaluator").evaluate_fit(
         context.parsed_resume, context.analyzed_jd
     )
+    raw_checks = list(getattr(evaluation, "requirement_checks", None) or [])
 
     preferences = getattr(context.profile_context, "target_archetype_preferences", None)
     if preferences:
@@ -110,6 +112,29 @@ def evaluate_fit(context) -> Dict[str, Any]:
             missing_areas=evaluation.missing_areas,
             recommendations=evaluation.recommendations[:8],
             reasoning=f"{evaluation.reasoning or ''} Target alignment: {alignment}.".strip(),
+        )
+
+    # Session path only (its answers were verified when recorded): code counts the
+    # years, downgrades, caps the score and writes the report. A hosted-model run
+    # keeps the model's own verdict untouched.
+    if getattr(context.services.llm_service, "strict_answers", False) is True:
+        from ..validation import requirements
+
+        report = requirements.build_report(
+            context.analyzed_jd.must_haves,
+            raw_checks,
+            context.resume_text or "",
+            model_score=evaluation.score,
+            model_should_apply=evaluation.should_apply,
+            audit=context.analyzed_jd.must_have_audit,
+        )
+        evaluation = evaluation.model_copy(
+            update={
+                "score": report["score"],
+                "should_apply": report["should_apply"],
+                "requirement_report": report,
+                "requirement_checks": [],
+            }
         )
 
     return {"evaluation": evaluation}
@@ -186,6 +211,8 @@ def tailor_resume(context: TailorContext) -> Dict[str, Any]:
         target_entry_text=request.target_entry_text,
         protected_entry_texts=request.protected_entry_texts,
         revert_target_entry=request.revert_target_entry,
+        preserve_sections=request.preserve_sections,
+        context_fingerprint=_tailoring_fingerprint(context),
     )
     cached = cache.get_tailored_result(context.resume_text, request.jd_text, **cache_args)
     if cached is not None:
@@ -223,6 +250,7 @@ def tailor_resume(context: TailorContext) -> Dict[str, Any]:
             current_draft_text=context.current_draft_text,
             preserve_sections=request.preserve_sections,
             protected_entry_texts=request.protected_entry_texts,
+            confirmed_metrics=getattr(context.profile_context, "confirmed_metric_records", None),
         )
         if sections and not request.target_entry_text:
             from ..utils.resume_parser import merge_resume_sections, parse_resume_sections
@@ -235,6 +263,25 @@ def tailor_resume(context: TailorContext) -> Dict[str, Any]:
 
     cache.set_tailored_result(context.resume_text, request.jd_text, result, **cache_args)
     return {"tailored_resume": result}
+
+
+def _tailoring_fingerprint(context: TailorContext) -> str:
+    """What besides the texts shapes a draft: whose it is, the facts they confirmed, and the strategy brief."""
+    profile = context.profile_context
+    brief = context.strategy_brief
+    if brief is not None and hasattr(brief, "model_dump"):
+        brief = {
+            k: v for k, v in brief.model_dump(mode="json").items() if k not in ("id", "created_at", "updated_at")
+        }
+    payload = {
+        "user": context.request.local_user_id,
+        "skills": sorted(str(x) for x in (getattr(profile, "confirmed_skills", None) or [])),
+        "metrics": sorted(
+            f"{r.get('normalized')}|{r.get('line')}" for r in (getattr(profile, "confirmed_metric_records", None) or [])
+        ),
+        "brief": brief,
+    }
+    return json.dumps(payload, sort_keys=True, default=str)
 
 
 def humanize(context: TailorContext) -> Dict[str, Any]:

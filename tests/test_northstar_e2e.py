@@ -70,6 +70,7 @@ RESUME_TEXT = (
     "- Staff Engineer, Example Corp (2019-2024): built event-driven services "
     "in Python on Kafka and AWS.\n\n"
     "Skills: Python, Kafka, AWS, Kubernetes, PostgreSQL\n"
+    "Education: BSc Computer Science, Example University (2015).\n"
 )
 
 # Long enough (>= discover_min_extracted_text_chars, 350) to satisfy the ATS
@@ -135,6 +136,17 @@ FIT_EVALUATE_JSON: Dict[str, Any] = {
     "matching_areas": ["Python: 5 years building backend services"],
     "missing_areas": ["No explicit distributed-systems keyword"],
 }
+
+JD_ANALYZE_JSON["must_haves"] = [
+    {"quote": "Python", "terms": ["Python"], "years": None, "kind": "skill"},
+    {"quote": "distributed systems", "terms": ["distributed systems"], "years": None, "kind": "skill"},
+    {"quote": "AWS", "terms": ["AWS"], "years": None, "kind": "skill"},
+]
+FIT_EVALUATE_JSON["requirement_checks"] = [
+    {"id": "M1", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+    {"id": "M2", "status": "not_shown", "resume_quotes": []},
+    {"id": "M3", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+]
 
 STRATEGY_BUILD_BRIEF_JSON: Dict[str, Any] = {
     "archetype": "software_engineering",
@@ -299,6 +311,13 @@ def keyless_settings(monkeypatch):
     monkeypatch.setattr(settings, "discover_provider", "ats_api")
     monkeypatch.setattr(settings, "discover_enabled", True)
     yield settings
+
+
+@pytest.fixture(autouse=True)
+def _saved_resume():
+    from resume_agent.storage import resume_store
+
+    resume_store.save_resume(RESUME_TEXT, "test fixture")
 
 
 @pytest.fixture(autouse=True)
@@ -479,8 +498,7 @@ def test_northstar_workflow_completes_with_no_hosted_key(keyless_settings):
             "strategy.build_brief",
             "tailor.medium",
             "resume.humanize",
-            "ats.score",
-        ]
+        ]  # no ats.score: the session path replaced it with the recruiter-search check
 
         context = tailor_result.context
         assert context.evaluation is not None
@@ -489,8 +507,7 @@ def test_northstar_workflow_completes_with_no_hosted_key(keyless_settings):
         assert context.strategy_brief.archetype == STRATEGY_BUILD_BRIEF_JSON["archetype"]
         assert context.tailored_resume
         assert context.tailored_resume.strip() == HUMANIZED_RESUME_TEXT.strip()
-        assert context.ats_score_object is not None
-        assert "Lead with the Kafka pipeline work" in context.ats_score_object.recommendations
+        assert context.ats_score_object is None  # session path: recruiter-search check, no ATS score
         assert context.validation is not None
 
         run_row = resumable.get_run(tailor_result.run_id)

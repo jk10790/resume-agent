@@ -3,7 +3,7 @@ Data models for resume agent using Pydantic for type safety and validation.
 """
 
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional, List
+from typing import Any, Dict, List, Optional
 from datetime import datetime
 from enum import Enum
 
@@ -67,6 +67,8 @@ class FitEvaluation(BaseModel):
     recommendations: List[str] = Field(default_factory=list, description="Recommendations")
     confidence: float = Field(default=0.8, ge=0.0, le=1.0, description="Confidence in evaluation")
     reasoning: Optional[str] = Field(None, description="Reasoning behind the score")
+    requirement_checks: List[Any] = Field(default_factory=list, description="The model's raw per-must-have verdicts (input to the report)")
+    requirement_report: Optional[Dict[str, Any]] = Field(None, description="Code-built requirement check; session path only")
     
     def to_display_string(self) -> str:
         """Convert to human-readable string"""

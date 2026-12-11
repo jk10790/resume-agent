@@ -77,6 +77,10 @@ class TrackedCompany:
     api_url: str
     tags: list[str]
     sponsorship_policy: str
+    # Certified Department of Labor filings in `SourceCatalog.sponsorship_period`;
+    # None when no filing matched. Display only: never used for scoring or ranking.
+    h1b_filings: int | None = None
+    perm_filings: int | None = None
 
     def topical_tags(self) -> set[str]:
         """Tags describing what the company does, minus how it got catalogued."""
@@ -98,6 +102,8 @@ class SourceCatalog:
     # were. Kept apart from `catalog_hash` so that adding one company changes the
     # query cache key without invalidating every cached feed.
     added_companies_hash: str = ""
+    # The filing window `h1b_filings` / `perm_filings` count, e.g. "Oct 2025 - Sep 2026".
+    sponsorship_period: str = ""
 
     @property
     def query_hash(self) -> str:
@@ -139,6 +145,15 @@ def _ensure_string_list(value: object, field_name: str) -> list[str]:
     return [item.strip() for item in value]
 
 
+def _filing_count(raw: dict, key: str, index: int) -> int | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SourceCatalogError(f"tracked_companies[{index}].{key} must be a non-negative integer.")
+    return value
+
+
 def _load_company(raw: object, index: int) -> TrackedCompany:
     if not isinstance(raw, dict):
         raise SourceCatalogError(f"tracked_companies[{index}] must be an object.")
@@ -151,6 +166,8 @@ def _load_company(raw: object, index: int) -> TrackedCompany:
         api_url=str(raw.get("api_url") or "").strip(),
         tags=_ensure_string_list(raw.get("tags"), f"tracked_companies[{index}].tags"),
         sponsorship_policy=str(raw.get("sponsorship_policy") or "unknown").strip().lower() or "unknown",
+        h1b_filings=_filing_count(raw, "h1b_filings", index),
+        perm_filings=_filing_count(raw, "perm_filings", index),
     )
     if not company.name:
         raise SourceCatalogError(f"tracked_companies[{index}].name is required.")
@@ -282,6 +299,7 @@ def load_source_catalog(path: str | None = None) -> SourceCatalog:
         tracked_companies=companies,
         catalog_hash=sha256(raw_text.encode("utf-8")).hexdigest(),
         source_path=str(catalog_path),
+        sponsorship_period=str(payload.get("sponsorship_period") or "").strip(),
     )
     if not catalog.supported_companies():
         raise SourceCatalogError("Discovery source config has no enabled supported ATS companies.")

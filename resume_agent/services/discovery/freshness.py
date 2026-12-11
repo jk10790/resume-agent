@@ -302,7 +302,7 @@ def board_duplicates(
 
 
 def summarize(evidence: Mapping[str, Any]) -> str:
-    """The one-line human summary, e.g. "open 94 days · reposted 2× · 7 near-identical reqs".
+    """The one-line human summary, e.g. "first seen 94 days ago · reposted 2× · 7 near-identical reqs".
 
     Pure formatting over an evidence dict -- safe to call again on a
     `freshness_json` blob pulled back out of storage without recomputing
@@ -314,7 +314,7 @@ def summarize(evidence: Mapping[str, Any]) -> str:
     if age is None:
         parts.append("age unknown")
     else:
-        parts.append(f"open {age} day{'' if age == 1 else 's'}")
+        parts.append("first seen today" if age == 0 else f"first seen {age} day{'' if age == 1 else 's'} ago")
 
     reposts = evidence.get("repost_count") or 0
     if reposts:

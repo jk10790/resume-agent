@@ -21,7 +21,6 @@ from ..models.agent_models import Severity, ValidationIssue
 from ..utils.metrics import (
     MetricMatch,
     extract_metrics,
-    extract_metrics_from_memory,
     normalize_metric_set,
 )
 
@@ -144,26 +143,25 @@ def check_metric_provenance(
     This is the check that catches an invented "reduced latency by 35%" no matter
     which prompt produced it, which is why it runs by default and for free.
     """
-    from ..storage.user_memory import get_verified_metrics, load_memory
+    from ..storage.user_memory import get_verified_metrics
 
     original_metrics = extract_metrics(original_resume)
 
     if user_metric_text:
         user_metrics = extract_metrics(user_metric_text)
     else:
+        # Only the caller's own confirmed records (or, with none given, the bound web
+        # user's). Never a machine-wide file: with no user there is nothing to trust.
         records = verified_metric_records if verified_metric_records is not None else get_verified_metrics()
-        if records:
-            user_metrics = [
-                MetricMatch(
-                    raw=str(record.get("raw", "")),
-                    normalized=str(record.get("normalized", "")),
-                    line=str(record.get("line", "")),
-                    category=str(record.get("category", "number")),
-                )
-                for record in records
-            ]
-        else:
-            user_metrics = extract_metrics_from_memory(load_memory())
+        user_metrics = [
+            MetricMatch(
+                raw=str(record.get("raw", "")),
+                normalized=str(record.get("normalized", "")),
+                line=str(record.get("line", "")),
+                category=str(record.get("category", "number")),
+            )
+            for record in records or []
+        ]
 
     allowed = normalize_metric_set(original_metrics + user_metrics)
     tailored_metrics = extract_metrics(tailored_resume)

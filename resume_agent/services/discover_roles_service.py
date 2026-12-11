@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import unescape
 from typing import Any, Iterable, Optional, Sequence
 from urllib.parse import urlparse
 import sqlite3
-
-import requests
 
 from ..config import settings
 from ..storage.cache_store import get_cache_store
@@ -31,8 +29,10 @@ from ..storage.user_store import (
     update_discovered_role_inbox_state_for_user,
 )
 from ..utils.logger import logger
-from .discovery.ats_provider import ATSAPIProvider
+from ..utils.posting_age import newest_first_key
+from .discovery.ats_provider import ATSAPIProvider, _infer_remote_mode
 from .discovery.freshness import compute_freshness_for_roles
+from .discovery.job_api_provider import get_public
 from .discovery.posting_extractor import (
     extract_posting_from_html,
     normalize_url,
@@ -178,7 +178,9 @@ class DiscoverRolesService:
         payload = json.dumps(
             {
                 "user_id": user_id,
-                "criteria": normalized,
+                # A refresh only skips the read; it must land on the key an
+                # ordinary search reads, or that search keeps serving old results.
+                "criteria": {key: value for key, value in normalized.items() if key != "refresh"},
                 "role_expansion_version": settings.discover_role_expansion_version,
                 "provider": self.provider.name if self.provider else "none",
                 "catalog_hash": catalog_hash,
@@ -214,11 +216,7 @@ class DiscoverRolesService:
         cached = self.cache.get("discover_page_fetch", cache_key)
         if cached:
             return cached.get("html")
-        response = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 ResumeAgent/1.0"},
-            timeout=20,
-        )
+        response = get_public(url, headers={"User-Agent": "Mozilla/5.0 ResumeAgent/1.0"}, timeout=20)
         response.raise_for_status()
         html = response.text
         self.cache.put(
@@ -762,8 +760,12 @@ class DiscoverRolesService:
                 "roles": roles,
             }
 
+        # Stubs the brief rejected before ranking, by url so each counts once.
+        early_rejected: dict[str, str] = {}
         try:
-            structured = self._search_ats_structured(normalized)
+            structured = self._search_ats_structured(
+                normalized, self._brief_stub_filter(compiled_brief, early_rejected)
+            )
         except Exception as exc:
             if stale_cached:
                 warnings.append("Showing previous results because live search failed.")
@@ -780,23 +782,25 @@ class DiscoverRolesService:
                 }
             raise exc
 
-        # The brief's hard filters run here, before ranking, so the survivor cap
-        # below is spent on roles that actually passed. Filtering after the cap
-        # would let rejects crowd out roles the user asked for.
+        # The brief's hard filters also run on the structured roles as the
+        # final check. The provider has already applied them to its stubs
+        # before spending its hydration budget and before its survivor cap
+        # (`early_rejected`), so the cap is not used up on rejected roles; this
+        # pass catches what a stub's own fields could not show.
         if compiled_brief is not None:
             from .brief_service import filter_roles
 
             partition = filter_roles(compiled_brief, structured)
             structured = partition["accepted"]
-            rejected = partition["rejected"]
-            if rejected:
+            clause_names = [*early_rejected.values(), *(entry.get("clause") for entry in partition["rejected"])]
+            if clause_names:
                 clauses: dict[str, int] = {}
-                for entry in rejected:
-                    clause = str(entry.get("clause") or "a brief clause")
+                for name in clause_names:
+                    clause = str(name or "a brief clause")
                     clauses[clause] = clauses.get(clause, 0) + 1
                 summary = "; ".join(f"{count} for {clause}" for clause, count in sorted(clauses.items()))
-                warnings.append(f"Dropped {len(rejected)} by your brief: {summary}")
-                logger.info("Brief hard filters applied", dropped=len(rejected), kept=len(structured))
+                warnings.append(f"Dropped {len(clause_names)} by your brief: {summary}")
+                logger.info("Brief hard filters applied", dropped=len(clause_names), kept=len(structured))
 
         ranked = []
         for role in structured:
@@ -812,8 +816,7 @@ class DiscoverRolesService:
         ranked.sort(
             key=lambda role: (
                 -float(role.get("rank_score") or 0.0),
-                role.get("posted_at") is None,
-                role.get("posted_at") or "",
+                newest_first_key(role.get("posted_at")),
                 str(role.get("company") or "").lower(),
                 str(role.get("job_title") or "").lower(),
             )
@@ -872,8 +875,7 @@ class DiscoverRolesService:
             key=lambda role: (
                 0 if role.get("inbox_state") == "shortlisted" else 1,
                 -float(role.get("rank_score") or 0.0),
-                role.get("posted_at") is None,
-                role.get("posted_at") or "",
+                newest_first_key(role.get("posted_at")),
                 str(role.get("company") or "").lower(),
                 str(role.get("job_title") or "").lower(),
             )
@@ -893,20 +895,68 @@ class DiscoverRolesService:
             "roles": stored_roles,
         }
 
-    def _search_ats_structured(self, normalized: dict[str, Any]) -> list[dict[str, Any]]:
+    def _brief_stub_filter(self, compiled_brief: Any, rejected: dict[str, str]):
+        """Predicate for `fetch_stubs`: the brief's hard filters on a stub's own fields.
+
+        Returns None without a brief. A rejected stub's clause is recorded in
+        `rejected` (by url). The verdict is never stricter than the final one on
+        the structured role, so a field the stub does not have yet is not judged:
+        - a stub still needing hydration has no resolved location, and
+          hydration can replace the feed's, so location and mode are blanked;
+        - a body shorter than the extraction minimum is not what the structured
+          role will carry (it is then fetched from the page), so must-have
+          keywords are skipped and avoid keywords see the title only.
+        """
+        if compiled_brief is None:
+            return None
+        from .brief_service import evaluate_hard_filters
+
+        without_must_have = replace(compiled_brief, must_have_keywords=[])
+
+        def accept(stub: dict[str, Any]) -> bool:
+            body = self._clean_text(stub.get("description_text") or stub.get("description_html") or "")
+            has_body = len(body) >= settings.discover_min_extracted_text_chars
+            hydrated = not stub.get("needs_hydration")
+            role = {
+                "job_title": stub.get("title"),
+                "location": stub.get("location") if hydrated else "",
+                "remote_mode": _infer_remote_mode(stub) if hydrated else "",
+                "raw_text": body if has_body else "",
+            }
+            verdict = evaluate_hard_filters(compiled_brief if has_body else without_must_have, role)
+            if not verdict.accepted:
+                rejected[str(stub.get("url"))] = verdict.clause
+            return verdict.accepted
+
+        return accept
+
+    def _search_ats_structured(self, normalized: dict[str, Any], stub_filter=None) -> list[dict[str, Any]]:
         # The ATS provider carries job bodies in the feed itself and bounds its
         # own detail fetches, so this is sized off the survivor budget rather
         # than a per-search fetch cap -- there is no separate search-and-scrape
         # request to throttle here.
-        stubs = self.provider.fetch_stubs(normalized, settings.discover_max_survivors)
+        # Only passed when there is a filter, so providers without the
+        # parameter (test fakes, other sources) are called as before.
+        extra = {"stub_filter": stub_filter} if stub_filter else {}
+        stubs = self.provider.fetch_stubs(normalized, settings.discover_max_survivors, **extra)
         structured: list[dict[str, Any]] = []
         seen_urls: set[str] = set()
+        attempted = failed = 0
         for stub in stubs:
             normalized_url = normalize_url(stub["url"])
             if normalized_url in seen_urls:
                 continue
             seen_urls.add(normalized_url)
-            posting = self._structured_from_ats_stub(stub, normalized)
+            attempted += 1
+            try:
+                posting = self._structured_from_ats_stub(stub, normalized)
+            except Exception as exc:
+                # One unreachable posting (a 403 on its page, say) must not
+                # abort the sweep over the rest.
+                failed += 1
+                last_error = exc
+                logger.warning("Skipping posting that failed to load", url=stub.get("url"), error=str(exc))
+                continue
             if not posting:
                 continue
             posting["matched_filters"] = list(dict.fromkeys([*(stub.get("matched_filters") or []), *(posting.get("matched_filters") or [])]))
@@ -914,6 +964,10 @@ class DiscoverRolesService:
             structured.append(posting)
             if len(structured) >= settings.discover_max_survivors:
                 break
+        if failed and failed == attempted:
+            # Nothing loaded at all: that is an outage, not one bad page, so let
+            # `search_roles` fall back to its stale cache.
+            raise last_error
         return structured
 
     def list_roles(
@@ -1129,9 +1183,14 @@ class DiscoverRolesService:
         google_services=None,
         resume_doc_id: str | None = None,
         preferred_resume_doc_id: str | None = None,
+        resume_text: str | None = None,
         llm_service=None,
     ):
         """Begin a resumable, genuinely keyless fit run for one discovered role.
+
+        `resume_text`, when given, is the resume itself (the MCP server passes its
+        saved one): the run uses it as is and never reads Google. It is stored on
+        the run's request, so every later `continue_role_fit` sees this same text.
 
         Builds the same `FitRequest` `evaluate_role_fit` builds, then
         hands it to `resumable.start_fit` instead of running any pipeline
@@ -1163,13 +1222,18 @@ class DiscoverRolesService:
                 code="no_jd_text",
             )
 
-        doc_ids = normalize_doc_ids([resume_doc_id, preferred_resume_doc_id, settings.resume_doc_id])
+        doc_ids = (
+            []
+            if resume_text
+            else normalize_doc_ids([resume_doc_id, preferred_resume_doc_id, settings.resume_doc_id])
+        )
         request = FitRequest(
             jd_text=jd_text,
             company=role.get("company") or "",
             job_title=role.get("job_title") or "",
             job_url=role.get("apply_url") or role.get("canonical_url"),
             resume_doc_id=doc_ids[0] if doc_ids else None,
+            resume_text=resume_text or None,
             local_user_id=user_id,
             discovered_role_id=role_id,
         )

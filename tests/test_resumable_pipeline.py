@@ -135,6 +135,17 @@ FIT_EVALUATE_JSON: Dict[str, Any] = {
     "missing_areas": ["No explicit distributed-systems keyword"],
 }
 
+JD_ANALYZE_JSON["must_haves"] = [
+    {"quote": "Python", "terms": ["Python"], "years": None, "kind": "skill"},
+    {"quote": "distributed systems", "terms": ["distributed systems"], "years": None, "kind": "skill"},
+    {"quote": "AWS", "terms": ["AWS"], "years": None, "kind": "skill"},
+]
+FIT_EVALUATE_JSON["requirement_checks"] = [
+    {"id": "M1", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+    {"id": "M2", "status": "not_shown", "resume_quotes": []},
+    {"id": "M3", "status": "shown", "resume_quotes": ["built event-driven services in Python on Kafka and AWS"]},
+]
+
 STRATEGY_BUILD_BRIEF_JSON: Dict[str, Any] = {
     "archetype": "software_engineering",
     "target_alignment": "primary",
@@ -168,7 +179,7 @@ STRATEGY_BUILD_BRIEF_JSON: Dict[str, Any] = {
 # unsupported claim -- `enforce_grounding` (steps.py) only calls the model
 # when a claim is flagged, and that call site is one whose broad
 # `except Exception` would silently swallow a `NeedsCompletion` rather than
-# suspend (see resumable.py's `_find_needs_completion` docstring). Keeping
+# suspend (enforce_grounding is not on the PipelineSuspended path). Keeping
 # this fixture clean keeps the test exercising the real suspend path instead
 # of masking it behind that pre-existing degrade.
 TAILORED_RESUME_TEXT = (
@@ -323,7 +334,10 @@ def test_fit_pipeline_resumable_matches_provider_backed_run():
     actual = result.context.evaluation
 
     assert actual is not None
-    assert actual.model_dump() == expected.model_dump()
+    # the session path alone adds the code-built requirement report
+    skip = {"requirement_report", "requirement_checks"}
+    assert actual.model_dump(exclude=skip) == expected.model_dump(exclude=skip)
+    assert actual.requirement_report is not None and expected.requirement_report is None
 
 
 def test_completed_step_is_never_recalled():
@@ -450,8 +464,7 @@ def test_tailor_pipeline_completes_via_suspend_resume():
         "strategy.build_brief",
         "tailor.medium",
         "resume.humanize",
-        "ats.score",
-    ]
+    ]  # no ats.score: the session path replaced it with the recruiter-search check
 
     assert isinstance(result, resumable.Finished)
     context = result.context
@@ -467,11 +480,8 @@ def test_tailor_pipeline_completes_via_suspend_resume():
     assert "Example Corp" in context.tailored_resume
     assert context.tailored_resume.strip() == HUMANIZED_RESUME_TEXT.strip()
 
-    # The ATS score's recommendation came from the fed-back completion, not
-    # the empty list `ATSScorerAgent._calculate_detailed_score` falls back to
-    # (alongside a placeholder 75/75) on a genuine provider failure.
-    assert context.ats_score_object is not None
-    assert "Lead with the Kafka pipeline work" in context.ats_score_object.recommendations
+    # The session path no longer scores ATS at all.
+    assert context.ats_score_object is None and context.ats_score is None
 
     assert context.validation is not None
 

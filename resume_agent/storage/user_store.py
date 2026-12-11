@@ -404,6 +404,19 @@ def upsert_google_user(*, google_sub: str, email: str, name: Optional[str], pict
         conn.close()
 
 
+def create_local_user() -> Dict[str, Any]:
+    """A user row with no Google identity (google_sub and email stay NULL), for installs that never sign in."""
+    now = _utcnow()
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute("INSERT INTO users (created_at, updated_at) VALUES (?, ?)", (now, now))
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return dict(row) if row else {}
+    finally:
+        conn.close()
+
+
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
     try:

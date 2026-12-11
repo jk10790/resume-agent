@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 
@@ -33,11 +33,24 @@ AGGREGATOR_DOMAINS = {
 
 
 def normalize_url(url: str) -> str:
+    """Scheme, host and path of `url`; the query and fragment are dropped.
+
+    One exception: a Greenhouse board embedded on a company's own site serves
+    every job from a single path and names the job only in `?gh_jid=<id>`, so
+    dropping it collapses all of that company's jobs into one URL. `gh_jid` is
+    kept (first non-empty value) unless the path already carries the id, which
+    keeps URLs like greenhouse.io/<co>/jobs/<id>?gh_jid=<id> as they were.
+    """
     parsed = urlparse((url or "").strip())
     scheme = parsed.scheme or "https"
     netloc = parsed.netloc.lower()
     path = parsed.path or "/"
-    return urlunparse((scheme, netloc, path.rstrip("/") or "/", "", "", ""))
+    path = path.rstrip("/") or "/"
+    query = ""
+    job_id = next((v.strip() for k, v in parse_qsl(parsed.query) if k == "gh_jid" and v.strip()), "")
+    if job_id and job_id not in path:
+        query = f"gh_jid={quote(job_id, safe='')}"
+    return urlunparse((scheme, netloc, path, "", query, ""))
 
 
 def extract_domain(url: str) -> str:

@@ -291,7 +291,7 @@ def export_catalog_to_yaml(path: str | Path, *, source_yaml_path: Optional[str] 
         raise ValueError(f"{source_path} is not a YAML mapping; cannot export a catalog onto it")
 
     added = select_added_companies(load_source_catalog(str(source_path)), list_companies())
-    payload["tracked_companies"] = [*(payload.get("tracked_companies") or []), *(asdict(c) for c in added)]
+    payload["tracked_companies"] = [*(payload.get("tracked_companies") or []), *({k: v for k, v in asdict(c).items() if v is not None} for c in added)]
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

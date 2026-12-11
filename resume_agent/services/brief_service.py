@@ -199,6 +199,9 @@ class FilterVerdict:
 # ---------------------------------------------------------------------------
 
 
+_BRIEF_KEY_RE = re.compile(r"^[A-Za-z_][\w -]*$")
+
+
 def _parse_brief_yaml(body_yaml: str) -> Dict[str, Any]:
     if not isinstance(body_yaml, str) or not body_yaml.strip():
         raise BriefError("brief body_yaml is empty")
@@ -209,6 +212,12 @@ def _parse_brief_yaml(body_yaml: str) -> Dict[str, Any]:
     if not isinstance(parsed, dict):
         raise BriefError(
             f"brief body_yaml must parse to a mapping, got {type(parsed).__name__}"
+        )
+    bad_keys = [key for key in parsed if not (isinstance(key, str) and _BRIEF_KEY_RE.match(key))]
+    if bad_keys:
+        raise BriefError(
+            f"brief body_yaml has top-level key(s) that are not plain words: {bad_keys!r}; "
+            "it looks like prose or broken YAML, not a brief"
         )
     return parsed
 
@@ -349,7 +358,17 @@ _FOREIGN_COUNTRIES = (
     "croatia|india|pakistan|bangladesh|sri lanka|china|japan|south korea|korea|singapore|philippines|vietnam|"
     "indonesia|malaysia|thailand|taiwan|hong kong|australia|new zealand|israel|uae|united arab emirates|"
     "saudi arabia|egypt|nigeria|kenya|south africa|ghana|morocco|emea|apac|latam|latin america|south america|"
-    "europe|eu|european union|dach|nordics|anz|asia|africa|middle east|oceania"
+    "europe|eu|european union|dach|nordics|anz|asia|africa|middle east|oceania|"
+    # Southeast and eastern Europe, the Caucasus and Central Asia, small states.
+    # Left out on purpose because they are also US places: georgia, jersey,
+    # lebanon, jordan, panama (city), and the like.
+    "albania|kosovo|moldova|montenegro|slovenia|slovakia|bosnia|bosnia and herzegovina|bosnia & herzegovina|"
+    "north macedonia|macedonia|armenia|malta|türkiye|turkiye|cyprus|luxembourg|iceland|belarus|kazakhstan|"
+    "uzbekistan|azerbaijan|kyrgyzstan|russia|liechtenstein|monaco|andorra|"
+    # Elsewhere.
+    "costa rica|ecuador|uruguay|paraguay|bolivia|venezuela|guatemala|dominican republic|el salvador|honduras|"
+    "qatar|kuwait|bahrain|oman|iraq|iran|tunisia|algeria|ethiopia|tanzania|uganda|rwanda|senegal|cameroon|"
+    "nepal|mongolia|cambodia|myanmar|afghanistan"
 )
 _FOREIGN_CITIES = (
     "london|dublin|paris|berlin|munich|amsterdam|madrid|barcelona|lisbon|warsaw|krakow|bucharest|prague|vienna|"

@@ -4,13 +4,14 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from html import unescape
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import requests
 
 from ...config import settings
 from ...storage.cache_store import SQLiteCacheStore, get_cache_store
+from ...utils.posting_age import newest_first_key
 from ...utils.logger import logger
 from .role_families import ROLE_FAMILY_EXPANSIONS, families_matching_intent
 from .source_catalog import (
@@ -41,7 +42,18 @@ class ATSAPIProvider:
         self.catalog_hash = catalog.catalog_hash
         self.query_hash = catalog.query_hash
 
-    def fetch_stubs(self, criteria: dict[str, Any], max_results: int) -> list[dict[str, Any]]:
+    def fetch_stubs(
+        self,
+        criteria: dict[str, Any],
+        max_results: int,
+        stub_filter: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Stubs worth structuring, best first, at most `max_results`.
+
+        `stub_filter` (optional) is the caller's extra hard filter. It runs
+        before the detail-fetch budget is spent and again before the cap, so
+        neither is used up on roles the caller is about to reject.
+        """
         # An explicit refresh has to reach the feed cache. Busting only the
         # query cache re-ranks the same stale feeds, so the button appears to
         # do nothing until the feed TTL lapses.
@@ -74,6 +86,8 @@ class ATSAPIProvider:
         # that survive, which then arrive with no body and get discarded for
         # being too short. Stubs with no location data yet are kept — only
         # hydration can tell where they are.
+        if stub_filter:
+            title_survivors = [stub for stub in title_survivors if stub_filter(stub)]
         hydration_candidates = [
             stub
             for stub in title_survivors
@@ -95,11 +109,12 @@ class ATSAPIProvider:
             if filtered:
                 survivors.append(filtered)
         survivors = dedupe_survivors(survivors)
+        if stub_filter:
+            survivors = [stub for stub in survivors if stub_filter(stub)]
         survivors.sort(
             key=lambda item: (
                 -float(item.get("prefilter_score") or 0.0),
-                item.get("posted_at") is None,
-                item.get("posted_at") or "",
+                newest_first_key(item.get("posted_at")),
                 str(item.get("company") or "").lower(),
                 str(item.get("title") or "").lower(),
             )
@@ -863,28 +878,36 @@ def dedupe_survivors(survivors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     id, so the canonical-url uniqueness the store enforces does not catch it.
     The best-scoring copy wins and absorbs the others' locations.
     """
-    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for stub in survivors:
         key = (
             str(stub.get("company") or "").strip().lower(),
             re.sub(r"\s+", " ", str(stub.get("title") or "")).strip().lower(),
         )
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = stub
-            continue
-        winner, loser = (
-            (existing, stub)
-            if float(existing.get("prefilter_score") or 0) >= float(stub.get("prefilter_score") or 0)
-            else (stub, existing)
-        )
-        winner["locations"] = list(dict.fromkeys([*(winner.get("locations") or []), *(loser.get("locations") or [])]))
-        winner["location"] = "; ".join(winner["locations"])
-        winner["duplicate_urls"] = list(
-            dict.fromkeys([*(winner.get("duplicate_urls") or []), *(loser.get("duplicate_urls") or []), loser.get("url")])
-        )
-        merged[key] = winner
-    return list(merged.values())
+        groups.setdefault(key, []).append(stub)
+    merged: list[dict[str, Any]] = []
+    for copies in groups.values():
+        # Highest score, then smallest url: the winner must not depend on the
+        # order threads finished in. Sorting first makes the merge order-free.
+        copies.sort(key=lambda s: (-float(s.get("prefilter_score") or 0), str(s.get("url") or "")))
+        winner, losers = copies[0], copies[1:]
+        if losers:
+            own = list(dict.fromkeys(winner.get("locations") or []))
+            rest = sorted({loc for loser in losers for loc in (loser.get("locations") or [])} - set(own))
+            winner["locations"] = [*own, *rest]
+            winner["location"] = "; ".join(winner["locations"])
+            winner["duplicate_urls"] = list(
+                dict.fromkeys(
+                    [
+                        *(winner.get("duplicate_urls") or []),
+                        *sorted(
+                            {u for loser in losers for u in [*(loser.get("duplicate_urls") or []), loser.get("url")] if u}
+                        ),
+                    ]
+                )
+            )
+        merged.append(winner)
+    return merged
 
 
 def passes_title_gate(

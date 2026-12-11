@@ -46,9 +46,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ..llm.pipeline import Pipeline, PipelineError, PipelineSuspended
-from ..llm.session_executor import PreparedTask, accept_completion
+from ..llm.session_executor import CompletionInvalid, PreparedTask, accept_completion
 from ..storage import user_store
 from ..utils.logger import logger
+from ..validation import requirements
 from .context import FitContext, FitRequest, PipelineServices, TailorContext, TailorRequest
 from .context_serialization import (
     fit_context_from_dict,
@@ -68,6 +69,7 @@ __all__ = [
     "start_tailor",
     "start_tailor_preview",
     "TAILOR_PREVIEW_STEPS",
+    "build_session_tailor_pipeline",
     "resume",
     "get_run",
 ]
@@ -134,40 +136,6 @@ class Finished:
 RunResult = Union[Suspended, Finished]
 
 
-def _find_needs_completion(exc: Optional[BaseException], *, max_depth: int = 8) -> Optional[NeedsCompletion]:
-    """Recover a buried `NeedsCompletion` from beneath a step's own wrapping.
-
-    Most call sites in `steps.py` let a `run_task` exception propagate
-    untouched, so `exc` usually already *is* the `NeedsCompletion`. One does
-    not: `FitEvaluatorAgent._analyze_fit` wraps any `run_task` failure as
-    `raise FitEvaluationUnavailable(...) from e` -- deliberately, so a real
-    provider failure never reports an invented score -- and `Pipeline.run`
-    then wraps *that* in a generic `PipelineError`. Both wraps use `from e`,
-    which sets `__cause__`, so walking it recovers the original
-    `NeedsCompletion` without touching `fit_evaluator_agent.py`.
-
-    Three agents (`ATSScorerAgent._calculate_detailed_score`,
-    `ResumeHumanizerAgent.humanize`, `ResumeTailorAgent.strip_unverified_metrics`)
-    catch a bare `Exception` around their `run_task` call and degrade to a
-    fallback value on a genuine provider failure -- a placeholder ATS score,
-    the un-humanized draft, `None`. Each now re-raises `PipelineSuspended`
-    (which `NeedsCompletion` is) ahead of that fallback, so a suspension still
-    reaches here as one; only a real failure degrades. `Pipeline.run` applies
-    the same distinction at the engine level for a step declared
-    `optional=True` (`score_ats`, `humanize` both are): it re-raises a
-    `PipelineSuspended` before ever consulting `optional`, so an optional step
-    can pause the run without a change here.
-    """
-    seen = exc
-    for _ in range(max_depth):
-        if seen is None:
-            return None
-        if isinstance(seen, NeedsCompletion):
-            return seen
-        seen = seen.__cause__
-    return None
-
-
 class _TapeLLMService:
     """Stands in for `PipelineServices.llm_service` during a resumable attempt.
 
@@ -188,6 +156,11 @@ class _TapeLLMService:
     counting keeps replay correct regardless of thread interleaving, with no
     dependence on wall-clock call order.
     """
+
+    # Agents read this: answers on this path were checked by code when recorded
+    # (`_check_answer`), so the analysis may rely on them and its cache is kept
+    # apart from the hosted-model one.
+    strict_answers = True
 
     def __init__(self, real: Any, tape: List[Dict[str, Any]]):
         self._real = real
@@ -266,9 +239,21 @@ def _build_tailor_preview_pipeline() -> Pipeline:
     return pipeline
 
 
+def build_session_tailor_pipeline() -> Pipeline:
+    """The tailor pipeline for a session run: no ATS score.
+
+    The recruiter-search check (validation/requirements.py) replaces it, run at
+    read time over the finished draft. The web path keeps `score_ats`.
+    """
+    full = build_tailor_pipeline()
+    pipeline = Pipeline("tailor_resume", [step for step in full.steps if step.name != "score_ats"])
+    pipeline.seeds = full.seeds
+    return pipeline
+
+
 _PIPELINE_BUILDERS: Dict[str, Callable[[], Pipeline]] = {
     "evaluate_fit": build_fit_pipeline,
-    "tailor_resume": build_tailor_pipeline,
+    "tailor_resume": build_session_tailor_pipeline,
     "tailor_preview": _build_tailor_preview_pipeline,
 }
 
@@ -330,10 +315,9 @@ def _attempt(
 
     try:
         pipeline.run(context, only=remaining, progress=_progress)
-    except PipelineError as exc:
-        needs = _find_needs_completion(exc)
-        if needs is None:
-            raise
+    except NeedsCompletion as needs:
+        # `Pipeline.run` re-raises a suspension untouched, and no agent wraps
+        # one, so the exception that reaches here is the NeedsCompletion itself.
         idx = remaining.index(needs.step) if needs.step in remaining else 0
         return completed + remaining[:idx], needs
 
@@ -452,6 +436,28 @@ def start_tailor_preview(request: TailorRequest, services: PipelineServices, *, 
     return _start("tailor_preview", request, services, user_id=user_id)
 
 
+def _check_answer(run_id: str, task_id: Optional[str], result: Any, row: Dict[str, Any]) -> None:
+    """Reject a session answer that drops or invents a must-have; strictness lives only on this path."""
+    context = row.get("context") or {}
+    fields = context.get("fields") or {}
+    if task_id == "jd.analyze" and isinstance(result, dict):
+        posting = (context.get("request") or {}).get("jd_text") or ""
+        check = requirements.check_must_haves(posting, result.get("must_haves"))
+        if check.problems:
+            raise CompletionInvalid(requirements.rejection_message(check, coverage=False))
+        tries = int(fields.get("coverage_rejections") or 0)
+        if (check.uncovered or check.empty) and tries < requirements.MAX_COVERAGE_REJECTIONS:
+            fields["coverage_rejections"] = tries + 1
+            context["fields"] = fields
+            user_store.update_pipeline_run(run_id, context=context)
+            raise CompletionInvalid(requirements.rejection_message(check, coverage=True))
+    elif task_id == "fit.evaluate" and isinstance(result, dict):
+        must_haves = (fields.get("analyzed_jd") or {}).get("must_haves") or []
+        _, problems = requirements.check_answers(must_haves, result.get("requirement_checks"), fields.get("resume_text") or "")
+        if problems:
+            raise CompletionInvalid(requirements.answers_message(problems, len(must_haves)))
+
+
 def resume(run_id: str, prepare_token: str, completion_text: str, services: PipelineServices) -> RunResult:
     """Answer the pending completion for `run_id` and continue the run.
 
@@ -483,6 +489,8 @@ def resume(run_id: str, prepare_token: str, completion_text: str, services: Pipe
         )
 
     result = accept_completion(prepare_token, completion_text)
+    # A rejection leaves the run and the token as they were: the same token answers the retry.
+    _check_answer(run_id, pending.get("task_id"), result, row)
 
     pipeline_name = row["pipeline"]
     tape = list(row.get("tape") or [])

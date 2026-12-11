@@ -80,7 +80,11 @@ tailoring_cache.json
 # Derived from DOL PERM disclosure data; regenerate with scripts/build_sponsors.py
 config/sponsors.json
 
-# northstar-jobs MCP Google login (resume_agent/agent/google_login.py)
+# northstar-jobs MCP: the one saved resume (resume_agent/storage/resume_store.py)
+.northstar_resume/
+# northstar-jobs MCP: tailor_export output
+exports/
+# Token file of an earlier MCP version that signed in to Google; keep it out of git
 .northstar_google_token.json
 
 # Stray committed virtualenv (removed)

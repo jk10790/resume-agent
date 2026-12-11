@@ -16,10 +16,12 @@ class AgentCache:
     ANALYZED_JD_NAMESPACE = "analyzed_jd"
     TAILORED_RESUME_NAMESPACE = "tailored_resume"
 
-    def __init__(self, cache_dir: Optional[str] = None):
-        # `cache_dir` is kept for backward compatibility; storage is now SQLite-backed.
+    # Bump to retire every earlier tailored entry (they were built without the
+    # run's user and confirmed facts in the key, some from a machine-wide file).
+    TAILORING_KEY_VERSION = "v2"
+
+    def __init__(self):
         self.cache_store = get_cache_store()
-        self.cache_dir = cache_dir
 
     def _hash_resume(self, resume_text: str) -> str:
         return hashlib.sha256(resume_text.encode()).hexdigest()[:16]
@@ -67,16 +69,22 @@ class AgentCache:
         )
         logger.debug("Cached parsed resume", cache_key=cache_key)
 
-    def get_analyzed_jd(self, jd_text: str) -> Optional[Dict[str, Any]]:
-        cache_key = self._hash_jd(jd_text)
+    def _analyzed_jd_key(self, jd_text: str, strict: bool) -> str:
+        # Versioned: analyses made before must-haves existed are never reused.
+        # `strict` (session path) keeps analyses whose must-haves code verified
+        # apart from those a hosted model produced unchecked.
+        return f"mh1{'s' if strict else ''}_{self._hash_jd(jd_text)}"
+
+    def get_analyzed_jd(self, jd_text: str, strict: bool = False) -> Optional[Dict[str, Any]]:
+        cache_key = self._analyzed_jd_key(jd_text, strict)
         cached = self.cache_store.get(self.ANALYZED_JD_NAMESPACE, cache_key)
         if cached:
             logger.info("Cache hit for analyzed JD", cache_key=cache_key)
             return cached.get("data")
         return None
 
-    def set_analyzed_jd(self, jd_text: str, analyzed_data: Dict[str, Any]):
-        cache_key = self._hash_jd(jd_text)
+    def set_analyzed_jd(self, jd_text: str, analyzed_data: Dict[str, Any], strict: bool = False):
+        cache_key = self._analyzed_jd_key(jd_text, strict)
         self.cache_store.put(
             self.ANALYZED_JD_NAMESPACE,
             cache_key,
@@ -95,6 +103,8 @@ class AgentCache:
         target_entry_text: Optional[str] = None,
         protected_entry_texts: Optional[List[str]] = None,
         revert_target_entry: bool = False,
+        preserve_sections: Optional[List[str]] = None,
+        context_fingerprint: Optional[str] = None,
     ) -> str:
         rh = self._hash_resume(resume_text)
         jh = self._hash_jd(jd_text)
@@ -112,7 +122,14 @@ class AgentCache:
             sections_key = ",".join(sorted(sections_to_tailor))
         intensity_n = (intensity or "medium").lower()
         revert_key = "revert" if revert_target_entry else "normal"
-        return f"{rh}_{jh}_{intensity_n}_{ref_h}_{draft_h}_{target_h}_{protected_h}_{sections_key}_{revert_key}"
+        preserve_h = hashlib.sha256(",".join(sorted(preserve_sections or [])).encode()).hexdigest()[:12]
+        # Who the draft was written for and what facts it could use: user id,
+        # confirmed skills/metrics and strategy brief (see steps.tailor_resume).
+        ctx_h = hashlib.sha256((context_fingerprint or "").encode()).hexdigest()[:16]
+        return (
+            f"{self.TAILORING_KEY_VERSION}_{rh}_{jh}_{intensity_n}_{ref_h}_{draft_h}_{target_h}_{protected_h}"
+            f"_{sections_key}_{revert_key}_{preserve_h}_{ctx_h}"
+        )
 
     def get_tailored_result(
         self,
@@ -125,9 +142,12 @@ class AgentCache:
         target_entry_text: Optional[str] = None,
         protected_entry_texts: Optional[List[str]] = None,
         revert_target_entry: bool = False,
+        preserve_sections: Optional[List[str]] = None,
+        context_fingerprint: Optional[str] = None,
     ) -> Optional[str]:
         key = self._tailoring_cache_key(
-            resume_text, jd_text, intensity or "medium", refinement_feedback, sections_to_tailor, current_draft_text, target_entry_text, protected_entry_texts, revert_target_entry
+            resume_text, jd_text, intensity or "medium", refinement_feedback, sections_to_tailor, current_draft_text, target_entry_text, protected_entry_texts, revert_target_entry,
+            preserve_sections, context_fingerprint,
         )
         entry = self.cache_store.get(self.TAILORED_RESUME_NAMESPACE, key)
         if entry and isinstance(entry.get("tailored_text"), str):
@@ -147,9 +167,12 @@ class AgentCache:
         target_entry_text: Optional[str] = None,
         protected_entry_texts: Optional[List[str]] = None,
         revert_target_entry: bool = False,
+        preserve_sections: Optional[List[str]] = None,
+        context_fingerprint: Optional[str] = None,
     ) -> None:
         key = self._tailoring_cache_key(
-            resume_text, jd_text, intensity or "medium", refinement_feedback, sections_to_tailor, current_draft_text, target_entry_text, protected_entry_texts, revert_target_entry
+            resume_text, jd_text, intensity or "medium", refinement_feedback, sections_to_tailor, current_draft_text, target_entry_text, protected_entry_texts, revert_target_entry,
+            preserve_sections, context_fingerprint,
         )
         self.cache_store.put(
             self.TAILORED_RESUME_NAMESPACE,

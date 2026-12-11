@@ -12,7 +12,7 @@ from .user_store import (
     replace_user_metric_records,
     save_improved_resume_for_user,
 )
-from ..utils.metrics import extract_metrics_from_memory, extract_metrics_from_user_answers
+from ..utils.metrics import extract_metrics_from_user_answers
 
 
 def _ensure_structure(memory: dict) -> dict:
@@ -35,24 +35,15 @@ def save_memory(memory: dict):
 
 
 def get_verified_metrics():
+    """The bound web user's confirmed metrics; empty when no user is bound. Never read from the legacy file."""
     user_id = get_current_user_id()
     if user_id:
         return get_user_metric_records(user_id, state="confirmed")
-    memory = load_memory()
-    return [
-        {
-            "raw": metric.raw,
-            "normalized": metric.normalized,
-            "line": metric.line,
-            "category": metric.category,
-            "source": "legacy_memory",
-            "state": "confirmed",
-        }
-        for metric in extract_metrics_from_memory(memory)
-    ]
+    return []
 
 
 def save_user_metric_answers(user_answers: dict):
+    """Store the bound web user's metric answers as confirmed records (no-op without a user)."""
     user_id = get_current_user_id()
     if user_id:
         existing_metrics = get_user_metric_records(user_id, state="confirmed")
@@ -75,14 +66,6 @@ def save_user_metric_answers(user_answers: dict):
             seen.add(normalized)
             merged_records.append(record)
         replace_user_metric_records(user_id, merged_records, state="confirmed", source="user_answers")
-
-    memory = load_memory()
-    memory["user_answers"] = user_answers
-    for key in ("metrics_by_role", "metrics_details", "team_size", "project_scale", "notable_achievements"):
-        value = user_answers.get(key)
-        if isinstance(value, str) and value.strip():
-            memory[key] = value.strip()
-    save_memory(memory)
     return get_verified_metrics()
 
 

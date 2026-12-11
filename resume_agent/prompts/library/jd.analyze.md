@@ -13,6 +13,15 @@ CRITICAL RULES:
 - Extract education requirements exactly as stated
 - Extract technologies, tools, and frameworks EXACTLY as mentioned
 
+MUST-HAVES (code checks this list against the posting and rejects it if wrong):
+- must_haves lists everything the posting REQUIRES (its Basic/Minimum/Required Qualifications, Requirements, "What you'll need"). Leave out anything marked Preferred or nice to have, benefits, and legal text.
+- ONE item per separately required thing. Split a list ("all of the following: A B C") into one item each; a years lead-in ("At least 7 years of experience in all of the following") gives that number to EVERY item under it.
+- quote: copied word for word from the posting (the whole item, including any parenthetical), never reworded. The posting may be one line with no line breaks: copy the span anyway.
+- terms: 1-4 short phrases (at most 4 words each), copied word for word from the posting, that a recruiter would search for.
+- years: the number the posting states for that item, else null. Never infer one.
+- kind: experience | skill | education | certification | other.
+- If the posting states no requirements at all, must_haves is [].
+
 Respond with valid JSON only in this EXACT structure:
 {{
     "requirements": {{
@@ -34,6 +43,9 @@ Respond with valid JSON only in this EXACT structure:
         "tools": ["Docker", "Jenkins", ...],
         "frameworks": ["Spring Boot", "React", ...]
     }},
+    "must_haves": [
+        {{"quote": "<verbatim span of the posting>", "terms": ["<verbatim 1-4 word phrase>"], "years": <number or null>, "kind": "experience|skill|education|certification|other"}}
+    ],
     "role_info": {{
         "job_title": "...",
         "company": "...",
