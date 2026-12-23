@@ -246,8 +246,6 @@ function describeStrategyEvent(event) {
 function TailorResume({
   loadBriefId = null,
   onConsumedLoadBrief = null,
-  discoverSeed = null,
-  onConsumedDiscoverSeed = null,
   onBrowseStrategies = null,
   onViewApplications = null,
 }) {
@@ -334,7 +332,6 @@ function TailorResume({
   const [qualityAnswers, setQualityAnswers] = useState({})  // User answers to clarifying questions
   const [qualityIssueResolutions, setQualityIssueResolutions] = useState({})
   const [editedImprovedResume, setEditedImprovedResume] = useState('')  // Editable improved resume
-  const [discoveryContext, setDiscoveryContext] = useState(null)
   const [savingImprovedResume, setSavingImprovedResume] = useState(false)
   const [updatingDoc, setUpdatingDoc] = useState(false)
   const [lastRecheckAt, setLastRecheckAt] = useState(null)
@@ -351,23 +348,6 @@ function TailorResume({
     const jobTitle = params.get('job_title')
     if (jobTitle) setJobTitle(decodeURIComponent(jobTitle))
   }, [])
-
-  useEffect(() => {
-    if (!discoverSeed) return
-    setCompany(discoverSeed.company || '')
-    setJobTitle(discoverSeed.job_title || '')
-    setJobUrl(discoverSeed.job_url || '')
-    setJdText(discoverSeed.jd_text || '')
-    setInputMethod('text')
-    setDiscoveryContext(discoverSeed)
-    // Fit already scored in Discover — don't pay for the same evaluation twice.
-    if (discoverSeed.fit_evaluation) setEvaluateFirst(false)
-    setError(null)
-    setResult(null)
-    if (typeof onConsumedDiscoverSeed === 'function') {
-      onConsumedDiscoverSeed()
-    }
-  }, [discoverSeed, onConsumedDiscoverSeed])
 
   const persistPreferredResume = useCallback(async (docId, docName) => {
     if (!isAuthenticated || !docId) return
@@ -1277,8 +1257,7 @@ function TailorResume({
                   evaluate_only: evaluateOnly,
                   track_application: trackApplication,
                   resume_doc_id: resumeDocId || null,
-                  save_folder_id: saveFolderId || null,
-                  discovered_role_id: discoveryContext?.discovered_role_id || null
+                  save_folder_id: saveFolderId || null
                 })
       })
 
@@ -1577,7 +1556,6 @@ function TailorResume({
     setJobTitle(brief.job_title || '')
     setJobUrl(brief.job_url || '')
     setJdText(brief.jd_text || '')
-    setDiscoveryContext(null)
     setProgress(null)
     setApprovalId(null)
     setApprovalRequired(false)
@@ -2290,30 +2268,6 @@ function TailorResume({
         </div>
       </div>
 
-      {discoveryContext && (
-        <div className="tailor-discovery-banner">
-          <div>
-            <strong>Discovery result loaded</strong>
-            <p>This role came from Discover. Review it, then click Tailor Resume to start the strategy-first workflow.</p>
-            {discoveryContext.fit_evaluation && (
-              <p className="tailor-discovery-fit">
-                Fit {discoveryContext.fit_evaluation.score}/10 — evaluated in Discover
-                {discoveryContext.fit_evaluation.should_apply === false && ', flagged as a weak match'}
-                . The fit check is switched off below so this run does not repeat it.
-              </p>
-            )}
-          </div>
-          <div className="tailor-discovery-meta">
-            <span>{discoveryContext.company || 'Unknown company'}</span>
-            <span>{discoveryContext.job_title || 'Untitled role'}</span>
-            <span>{discoveryContext.posted_label || 'Date unavailable'}</span>
-            {discoveryContext.location && <span>{discoveryContext.location}</span>}
-            {discoveryContext.remote_mode && <span>{discoveryContext.remote_mode}</span>}
-            {discoveryContext.compensation && <span>{discoveryContext.compensation}</span>}
-          </div>
-        </div>
-      )}
-      
       <div className="form-group">
         <label>Company Name (optional, for save folder naming)</label>
         <input

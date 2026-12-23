@@ -5,7 +5,6 @@ This agent ONLY evaluates fit - it does NOT tailor or modify anything.
 """
 
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
-from ..llm.pipeline import PipelineSuspended
 from ..services.llm_service import LLMService
 from ..utils.logger import logger
 from ..utils.exceptions import FitEvaluationUnavailable
@@ -97,7 +96,6 @@ class FitEvaluatorAgent:
             matching_areas=fit_analysis.matching_areas,
             missing_areas=fit_analysis.missing_areas,
             recommendations=fit_analysis.recommendations,
-            requirement_checks=fit_analysis.requirement_checks,
         )
         
         logger.info(
@@ -149,16 +147,12 @@ class FitEvaluatorAgent:
                 must_haves_block=_must_haves_block(analyzed_jd),
             )
             structured = FitAnalysisStructured.model_validate(data)
-        except PipelineSuspended:
-            # Not a failure: the run is waiting on a session completion. Let it
-            # propagate unwrapped so the caller can supply one.
-            raise
         except Exception as e:
             logger.error(f"Fit analysis failed: {e}", exc_info=True)
             # No usable judgement came back, so there is no score to report. The
             # local skill overlap alone cannot stand in for one: a 5/10 built
             # from it is indistinguishable from a real 5/10 by the time it
-            # reaches the UI or a persisted discovered_roles row.
+            # reaches the UI.
             raise FitEvaluationUnavailable(
                 f"The model did not return a usable fit analysis: {e}"
             ) from e
@@ -173,5 +167,4 @@ class FitEvaluatorAgent:
             recommendations=structured.recommendations,
             matching_areas=structured.matching_areas,
             missing_areas=structured.missing_areas,
-            requirement_checks=structured.requirement_checks,
         )

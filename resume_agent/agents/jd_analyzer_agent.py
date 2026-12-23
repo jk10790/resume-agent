@@ -39,14 +39,11 @@ class JDAnalyzerAgent:
         """
         logger.info("JD Analyzer Agent: Starting analysis", jd_length=len(jd_text))
         
-        # A session run (answers checked by code) never reuses an analysis made without that check.
-        strict = getattr(self.llm_service, "strict_answers", False) is True
-
         # Check cache first
         if use_cache:
             from ..utils.agent_cache import get_agent_cache
             cache = get_agent_cache()
-            cached_data = cache.get_analyzed_jd(jd_text, strict=strict)
+            cached_data = cache.get_analyzed_jd(jd_text)
             if cached_data:
                 logger.info("JD Analyzer Agent: Using cached analyzed JD")
                 analyzed_data = cached_data
@@ -54,7 +51,7 @@ class JDAnalyzerAgent:
                 # Extract everything in ONE structured LLM call
                 analyzed_data = self._extract_all_structured(jd_text, job_title, company)
                 # Cache the result
-                cache.set_analyzed_jd(jd_text, analyzed_data, strict=strict)
+                cache.set_analyzed_jd(jd_text, analyzed_data)
         else:
             # Extract everything in ONE structured LLM call
             analyzed_data = self._extract_all_structured(jd_text, job_title, company)
@@ -155,8 +152,7 @@ class JDAnalyzerAgent:
 
         parsed_structured = AnalyzedJDStructured.model_validate(parsed_dict)
         logger.info("JD Analyzer Agent: Structured extraction validated")
-        # Verified against the posting by code. A session run has already rejected
-        # a bad list; here (hosted model) unusable entries are simply dropped.
+        # Verified against the posting by code: unusable entries are dropped.
         must_haves = check_must_haves(jd_text, parsed_dict.get("must_haves"))
         return {
             "must_haves": must_haves.items,

@@ -17,9 +17,9 @@ _SEEDS = ("request", "services")
 def build_fit_pipeline() -> Pipeline:
     """Evaluate one role against the candidate's resume.
 
-    The high-volume path: a discovery sweep runs this once per role. Both
-    understanding steps are cached on their own inputs, so across a sweep the
-    resume parse is paid once and only the JD analysis and the judgement recur.
+    Both understanding steps are cached on their own inputs, so across several
+    roles the resume parse is paid once and only the JD analysis and the
+    judgement recur.
     """
     pipeline = Pipeline(
         "evaluate_fit",

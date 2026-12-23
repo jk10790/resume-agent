@@ -16,9 +16,7 @@ An AI-powered resume tailoring and job application assistant that helps you:
 - **Application tracking** – SQLite-backed application tracker
 - **Change logging** – Markdown diffs of resume changes
 - **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude), optional taut
-- **Discover roles** – Search public ATS feeds across a tracked company catalog, review candidates in a persistent inbox, shortlist/dismiss with feedback (`DISCOVER_ENABLED=true`, `DISCOVER_PROVIDER=ats_api`; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-- **Agentic discovery from a Claude Code session** – A stdio MCP server (`northstar-jobs`) exposes brief-driven search, triage, fit and tailoring so judgement runs under your own Claude subscription instead of a hosted API key ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)). Fit and tailoring answers are checked by code: every must-have in the posting must be answered with a verbatim resume quote, years are counted from your resume's dates, the score is capped when a hard requirement is not shown, and drafts get a recruiter-search check (no ATS score)
-- **Claude Code plugin** – a standalone plugin version of the MCP server lives at [jk10790/job-search-mcp](https://github.com/jk10790/job-search-mcp)
+- **Job search** – not in this app. Finding jobs, and fit checks and tailoring inside a Claude Code session, are a separate plugin: [jk10790/job-search-mcp](https://github.com/jk10790/job-search-mcp)
 - **Prompt library** – one Markdown file per LLM task, each declaring its model tier ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 
 ## Quick Start
@@ -29,7 +27,7 @@ An AI-powered resume tailoring and job application assistant that helps you:
 
 - Python 3.10+
 - An LLM provider: **Ollama**, **Groq**, **OpenAI**, or **Anthropic**
-- Google account (Drive + Docs) for the web app's resume storage (not needed for the Claude/MCP path below)
+- Google account (Drive + Docs) for the web app's resume storage
 - Node.js for the React frontend (if using Web UI)
 
 ### Installation
@@ -91,7 +89,7 @@ A more capable model generally follows edit instructions more reliably. Switchin
    SESSION_SECRET_KEY=your-random-secret-key
    ```
 
-No `credentials.json` or manual doc IDs needed for the Web UI. The `northstar-jobs` MCP server does not use any of this.
+No `credentials.json` or manual doc IDs needed for the Web UI.
 
 Google Drive and Docs are available only through the web app's Google sign-in. The CLI cannot use file-based Google auth.
 
@@ -108,16 +106,6 @@ python validate_app.py
 ```
 
 ## Usage
-
-### Using it from Claude (MCP)
-
-No Google project, login or OAuth is involved.
-
-```bash
-claude mcp add northstar-jobs -- /path/to/.venv/bin/python -m resume_agent.agent.mcp_discovery
-```
-
-Then, in a Claude session, give it your resume once: upload or point to a `.pdf`, `.docx`, `.txt` or `.md` file, paste the text, or (for a Google Doc) let Claude read it with your Google Drive connector. Claude saves it with `resume_save`; check it with `resume_show`. The copy lives in `.northstar_resume/` (git-ignored, owner-only; override with `NORTHSTAR_RESUME_DIR`). It does not follow the original, so ask Claude to save it again after you edit your resume. A fresh install needs no sign-in: a local user is created on first use. Once you approve a tailored draft, `tailor_export` writes it as `.docx` and/or `.pdf` into `exports/` (git-ignored; override with `NORTHSTAR_EXPORT_DIR`); Claude can then offer to put the files on your Drive using your own Drive connector.
 
 ### Web UI (recommended)
 
@@ -160,14 +148,6 @@ python main.py search "company name"
 - `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8000/api/auth/google/callback`)  
 - `SESSION_SECRET_KEY`
 
-**Discover roles** (optional)
-- `DISCOVER_ENABLED` – `true`/`false` (default `false`)
-- `DISCOVER_PROVIDER` – `ats_api` for the curated public-ATS catalog (default `none`)
-- `RESUME_AGENT_USER_EMAIL` – disambiguates the local user for the `northstar-jobs` MCP server when more than one exists
-- `NORTHSTAR_EXPORT_DIR` – where `tailor_export` writes files (default `exports/`)
-- `NORTHSTAR_RESUME_DIR` – where the MCP server keeps its saved resume (default `.northstar_resume/`)
-- See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-
 **Chrome extension**  
 - To use the [Chrome extension](chrome_extension/README.md) (evaluate fit from any job page), add your extension origin to CORS:  
   `API_CORS_ORIGINS=http://localhost:3000,chrome-extension://YOUR_EXTENSION_ID`  
@@ -188,8 +168,7 @@ pytest tests/ -v
 
 **Test layout**
 
-- **Decisions, not just behaviour:** `test_task_registry.py` (model-tier policy over every task), `test_validation.py` (grounding rules), `test_pipelines.py` (step ordering and cost), `test_brief_service.py` (a brief clause removes roles)
-- **E2E (real APIs):** `test_northstar_e2e.py` – needs provider credentials
+- **Decisions, not just behaviour:** `test_task_registry.py` (model-tier policy over every task), `test_validation.py` (grounding rules), `test_pipelines.py` (step ordering and cost)
 - `test_taut_provider.py` is skipped when taut is not installed
 
 `make test` runs all tests (`make test-all` is equivalent).
@@ -200,23 +179,22 @@ pytest tests/ -v
 resume-agent/
 ├── api/                    # FastAPI app
 │   ├── main.py
-│   └── routers/            # health, auth, applications, google_drive, discover
+│   └── routers/            # health, auth, applications, google_drive
 ├── resume_agent/
 │   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, quality, ATS scorer
-│   ├── agent/              # mcp_discovery.py (northstar-jobs MCP server)
+│   ├── agent/              # Claude Agent SDK tools (scripts/run_resume_agent.py)
 │   ├── models/             # Pydantic models
-│   ├── llm/                # Task registry, pipeline engine, session executor
+│   ├── llm/                # Task registry, pipeline engine
 │   ├── prompts/library/    # One Markdown file per LLM task (tier declared in frontmatter)
-│   ├── pipelines/          # Fit/tailor/publish, session suspend/resume (resumable.py)
+│   ├── pipelines/          # Fit/tailor/publish
 │   ├── validation/         # Deterministic grounding rules
 │   ├── review/             # Review bundles, ATS parsing
-│   ├── services/           # LLM, brief, discovery (services/discovery/)
+│   ├── services/           # LLM, strategy briefs, resume source
 │   ├── storage/, tracking/, utils/, config.py
 ├── docs/ARCHITECTURE.md    # The design doc
 ├── frontend/                # React (Vite) UI
 ├── chrome_extension/        # Fit evaluation from any job page
-├── config/                  # discovery_sources.yml (tracked company catalog)
-├── scripts/                 # setup_env, build_sponsors, prune_discovery_cache, run_resume_agent
+├── scripts/                 # setup_env, prune_cache, run_resume_agent
 ├── tests/
 ├── main.py                 # CLI entry
 ├── validate_app.py

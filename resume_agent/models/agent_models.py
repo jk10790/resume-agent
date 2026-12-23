@@ -263,7 +263,6 @@ class FitAnalysisStructured(BaseModel):
     recommendations: List[str] = Field(default_factory=list, description="Recommendations")
     matching_areas: List[str] = Field(default_factory=list, description="Matching areas")
     missing_areas: List[str] = Field(default_factory=list, description="Missing areas")
-    requirement_checks: List[Any] = Field(default_factory=list, description="Per must-have verdicts; verified by code on the session path")
 
 
 class FitAnalysis(BaseModel):
@@ -293,7 +292,6 @@ class FitAnalysis(BaseModel):
     # Matching areas (for display)
     matching_areas: List[str] = Field(default_factory=list)
     missing_areas: List[str] = Field(default_factory=list)
-    requirement_checks: List[Any] = Field(default_factory=list)
 
 
 # ============================================================================

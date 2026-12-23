@@ -122,38 +122,6 @@ class Settings(BaseSettings):
     approval_timeout_seconds: int = Field(3600, validation_alias=AliasChoices('APPROVAL_TIMEOUT_SECONDS'))  # 1 hour default
     approval_storage_backend: str = Field("memory", validation_alias=AliasChoices('APPROVAL_STORAGE_BACKEND'))  # memory, redis, database
 
-    # Discover roles configuration
-    discover_enabled: bool = Field(False, validation_alias=AliasChoices('DISCOVER_ENABLED'))
-    discover_provider: str = Field("none", validation_alias=AliasChoices('DISCOVER_PROVIDER'))
-    discover_ats_feed_ttl_minutes: int = Field(30, validation_alias=AliasChoices('DISCOVER_ATS_FEED_TTL_MINUTES'))
-    discover_max_hydration_fetches: int = Field(400, validation_alias=AliasChoices('DISCOVER_MAX_HYDRATION_FETCHES'))
-    discover_max_provider_postings: int = Field(2000, validation_alias=AliasChoices('DISCOVER_MAX_PROVIDER_POSTINGS'))
-    discover_llm_enrichment_provider: str = Field("none", validation_alias=AliasChoices('DISCOVER_LLM_ENRICHMENT_PROVIDER'))
-    discover_llm_enrichment_model: Optional[str] = Field(None, validation_alias=AliasChoices('DISCOVER_LLM_ENRICHMENT_MODEL'))
-    discover_query_cache_hours: int = Field(6, validation_alias=AliasChoices('DISCOVER_QUERY_CACHE_HOURS'))
-    discover_posting_recent_ttl_hours: int = Field(12, validation_alias=AliasChoices('DISCOVER_POSTING_RECENT_TTL_HOURS'))
-    discover_posting_stale_ttl_hours: int = Field(72, validation_alias=AliasChoices('DISCOVER_POSTING_STALE_TTL_HOURS'))
-    discover_max_survivors: int = Field(200, validation_alias=AliasChoices('DISCOVER_MAX_SURVIVORS'))
-    discover_max_display_results: int = Field(20, validation_alias=AliasChoices('DISCOVER_MAX_DISPLAY_RESULTS'))
-    # LLM enrichment budget. Survivors past batch_size * max_calls are still
-    # returned, described by the deterministic fallback instead of the model.
-    discover_enrichment_batch_size: int = Field(4, validation_alias=AliasChoices('DISCOVER_ENRICHMENT_BATCH_SIZE'))
-    discover_max_enrichment_calls: int = Field(3, validation_alias=AliasChoices('DISCOVER_MAX_ENRICHMENT_CALLS'))
-    # Remote scopes a search is willing to work in. A remote posting whose scope
-    # is one of these satisfies an include-location filter that names only towns,
-    # so ticking "remote" and typing a home city stop contradicting each other.
-    discover_remote_scope_terms: str = Field(
-        "united states,usa,us,u.s.,americas,north america,anywhere,global,worldwide",
-        validation_alias=AliasChoices('DISCOVER_REMOTE_SCOPE_TERMS'),
-    )
-    discover_min_extracted_text_chars: int = Field(350, validation_alias=AliasChoices('DISCOVER_MIN_EXTRACTED_TEXT_CHARS'))
-    # Catalog tags that record how an entry was added rather than what the
-    # company does. Excluded from the company-tag filter, so filtering on a
-    # tag cannot accidentally select the whole harvested catalog.
-    discover_bookkeeping_tags: str = Field("harvested,resolved", validation_alias=AliasChoices('DISCOVER_BOOKKEEPING_TAGS'))
-    discover_role_expansion_version: str = Field("v1", validation_alias=AliasChoices('DISCOVER_ROLE_EXPANSION_VERSION'))
-    discover_source_config_path: Optional[str] = Field(None, validation_alias=AliasChoices('DISCOVER_SOURCE_CONFIG_PATH'))  # read via resolved_discover_source_config_path
-    
     # API Configuration
     api_cors_origins: str = Field("http://localhost:3000,http://localhost:5173", validation_alias=AliasChoices('API_CORS_ORIGINS'))
     
@@ -205,26 +173,11 @@ class Settings(BaseSettings):
         return resolve_path(self.memory_file, "memory.json")
     
     @property
-    def discover_bookkeeping_tags_list(self) -> list[str]:
-        """Parsed DISCOVER_BOOKKEEPING_TAGS, lowercased."""
-        return [tag.strip().lower() for tag in (self.discover_bookkeeping_tags or "").split(",") if tag.strip()]
-
-    @property
-    def discover_remote_scope_terms_list(self) -> list[str]:
-        """Parsed DISCOVER_REMOTE_SCOPE_TERMS, lowercased."""
-        return [term.strip().lower() for term in (self.discover_remote_scope_terms or "").split(",") if term.strip()]
-
-    @property
     def resolved_log_file(self) -> Optional[str]:
         """Get resolved log file path"""
         if self.log_file:
             return resolve_path(self.log_file, self.log_file)
         return None
-
-    @property
-    def resolved_discover_source_config_path(self) -> str:
-        """Get resolved discovery source catalog path"""
-        return resolve_path(self.discover_source_config_path, "config/discovery_sources.yml")
 
 
 # Global settings instance
@@ -239,9 +192,7 @@ except (PermissionError, OSError, FileNotFoundError) as e:
         """Settings without .env file loading.
 
         Subclassed rather than restated: the copy this replaced had to be kept
-        in step with `Settings` by hand, and had already drifted -- it was
-        missing `discover_remote_scope_terms_list`, so discovery raised
-        AttributeError on any environment that took this branch.
+        in step with `Settings` by hand, and had already drifted.
         """
 
         model_config = SettingsConfigDict(

@@ -41,13 +41,6 @@ def _clear_sqlite_state():
             "applications",
             "job_strategy_events",
             "job_strategy_briefs",
-            "discovered_role_feedback",
-            "discovered_roles",
-            # `companies` now feeds every search (company_add rows are merged
-            # into the catalog), so a row left behind would leak into the next
-            # test's sweep. Evidence first: it references companies.
-            "company_evidence",
-            "companies",
             "cache_entries",
         ):
             try:
@@ -87,32 +80,3 @@ def _temp_memory_file(monkeypatch, tmp_path):
     from resume_agent.storage import memory
 
     monkeypatch.setattr(memory, "MEMORY_FILE", str(tmp_path / "memory.json"))
-
-
-@pytest.fixture(autouse=True)
-def _isolated_saved_resume(monkeypatch, tmp_path):
-    # The MCP server keeps ONE saved resume on disk. Tests must never read or
-    # write the real one: every test gets its own empty directory.
-    monkeypatch.setenv("NORTHSTAR_RESUME_DIR", str(tmp_path / "northstar_resume"))
-    monkeypatch.setenv("NORTHSTAR_EXPORT_DIR", str(tmp_path / "northstar_exports"))
-    # ...and never the developer's own MCP user selection.
-    monkeypatch.delenv("RESUME_AGENT_USER_EMAIL", raising=False)
-
-
-@pytest.fixture
-def list_role_sightings():
-    """Read every sighting row for one role, oldest first (test-only helper)."""
-    from resume_agent.storage.user_store import get_db_connection
-
-    def _list(role_id: int):
-        conn = get_db_connection()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM role_sightings WHERE role_id = ? ORDER BY seen_at ASC, id ASC",
-                (role_id,),
-            ).fetchall()
-            return [dict(row) for row in rows]
-        finally:
-            conn.close()
-
-    return _list

@@ -1,8 +1,7 @@
 """Turning pipeline results into plain dicts.
 
-One home, because a fit evaluation is rendered by the web API, the Chrome
-extension endpoint and Discovery, and those had drifted into three shapes with
-different key sets.
+One home, because a fit evaluation is rendered by the web API and the Chrome
+extension endpoint, and those had drifted into shapes with different key sets.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ def serialize_evaluation(evaluation: Any) -> Optional[Dict[str, Any]]:
     """A FitEvaluation as the API returns it."""
     if not evaluation:
         return None
-    out = {
+    return {
         "score": evaluation.score,
         "should_apply": evaluation.should_apply,
         "confidence": evaluation.confidence,
@@ -23,8 +22,3 @@ def serialize_evaluation(evaluation: Any) -> Optional[Dict[str, Any]]:
         "recommendations": getattr(evaluation, "recommendations", []) or [],
         "reasoning": getattr(evaluation, "reasoning", None),
     }
-    # Only a session-path run has one: the code-built requirement check.
-    report = getattr(evaluation, "requirement_report", None)
-    if isinstance(report, dict) and report:
-        out["requirement_report"] = report
-    return out

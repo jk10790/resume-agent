@@ -77,12 +77,11 @@ applications.db
 tailoring_cache.json
 .env.bak*
 
-# Derived from DOL PERM disclosure data; regenerate with scripts/build_sponsors.py
+# Derived sponsor data; the script that builds it moved to jk10790/job-search-mcp
 config/sponsors.json
 
-# northstar-jobs MCP: the one saved resume (resume_agent/storage/resume_store.py)
+# Left behind by the MCP server that moved to jk10790/job-search-mcp: a saved resume, exports
 .northstar_resume/
-# northstar-jobs MCP: tailor_export output
 exports/
 # Token file of an earlier MCP version that signed in to Google; keep it out of git
 .northstar_google_token.json

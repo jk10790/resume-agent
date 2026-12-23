@@ -2081,49 +2081,6 @@
   font-size: 1rem;
 }
 
-.tailor-discovery-banner {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 1rem;
-  padding: 1rem 1.1rem;
-  border-radius: 18px;
-  background: rgba(15, 118, 110, 0.08);
-  border: 1px solid rgba(15, 118, 110, 0.16);
-  color: #26474b;
-}
-
-.tailor-discovery-banner strong {
-  color: #17373d;
-}
-
-.tailor-discovery-banner p {
-  margin: 0.35rem 0 0;
-  color: #4d666c;
-}
-
-.tailor-discovery-banner p.tailor-discovery-fit {
-  margin-top: 0.5rem;
-  font-weight: 600;
-  color: #0f5f59;
-}
-
-.tailor-discovery-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  justify-content: flex-end;
-}
-
-.tailor-discovery-meta span {
-  padding: 0.35rem 0.65rem;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.8);
-  border: 1px solid rgba(15, 118, 110, 0.12);
-  font-size: 0.82rem;
-  font-weight: 700;
-}
-
 .form-group,
 .validation-container,
 .progress-container,

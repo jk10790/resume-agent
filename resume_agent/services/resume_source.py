@@ -100,8 +100,7 @@ def resume_source_cache_key(
     """A key that changes when the source document changes.
 
     Keying the parsed-resume cache on the document version rather than its text
-    is what lets a discovery sweep parse the resume once and reuse it for every
-    role. Returns None when no stable key can be derived, which downgrades the
+    is what lets the resume be parsed once and reused for every role. Returns None when no stable key can be derived, which downgrades the
     cache to keying on the text itself rather than serving a stale parse.
     """
     doc_id = resume_doc_id or RESUME_DOC_ID

@@ -59,8 +59,8 @@ def understand_inputs(context) -> Dict[str, Any]:
     """Parse the resume and analyse the JD.
 
     Independent of one another, so they run concurrently. Both are cached on
-    their own inputs, which is what makes a discovery sweep cheap: the resume
-    parse is paid once and reused for every role.
+    their own inputs, so a resume parse is
+    paid once and reused for every role.
     """
     services = context.services
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -95,7 +95,6 @@ def evaluate_fit(context) -> Dict[str, Any]:
     evaluation = context.services.agent("fit_evaluator").evaluate_fit(
         context.parsed_resume, context.analyzed_jd
     )
-    raw_checks = list(getattr(evaluation, "requirement_checks", None) or [])
 
     preferences = getattr(context.profile_context, "target_archetype_preferences", None)
     if preferences:
@@ -114,29 +113,6 @@ def evaluate_fit(context) -> Dict[str, Any]:
             reasoning=f"{evaluation.reasoning or ''} Target alignment: {alignment}.".strip(),
         )
 
-    # Session path only (its answers were verified when recorded): code counts the
-    # years, downgrades, caps the score and writes the report. A hosted-model run
-    # keeps the model's own verdict untouched.
-    if getattr(context.services.llm_service, "strict_answers", False) is True:
-        from ..validation import requirements
-
-        report = requirements.build_report(
-            context.analyzed_jd.must_haves,
-            raw_checks,
-            context.resume_text or "",
-            model_score=evaluation.score,
-            model_should_apply=evaluation.should_apply,
-            audit=context.analyzed_jd.must_have_audit,
-        )
-        evaluation = evaluation.model_copy(
-            update={
-                "score": report["score"],
-                "should_apply": report["should_apply"],
-                "requirement_report": report,
-                "requirement_checks": [],
-            }
-        )
-
     return {"evaluation": evaluation}
 
 
@@ -147,10 +123,7 @@ def evaluate_fit(context) -> Dict[str, Any]:
 
 def build_strategy(context: TailorContext) -> Dict[str, Any]:
     """Produce or reuse the strategy brief that gates tailoring."""
-    from ..storage.user_store import (
-        add_job_strategy_event_for_user,
-        link_discovered_role_strategy_brief_for_user,
-    )
+    from ..storage.user_store import add_job_strategy_event_for_user
 
     service = context.services.agent("strategy_brief")
     request = context.request
@@ -173,10 +146,6 @@ def build_strategy(context: TailorContext) -> Dict[str, Any]:
         )
     brief = service.persist_brief(request.local_user_id, brief)
 
-    if request.local_user_id and request.discovered_role_id and brief.id:
-        link_discovered_role_strategy_brief_for_user(
-            request.local_user_id, request.discovered_role_id, brief.id
-        )
     if request.local_user_id and brief.id:
         add_job_strategy_event_for_user(
             request.local_user_id,

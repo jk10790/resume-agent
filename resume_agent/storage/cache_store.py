@@ -133,9 +133,7 @@ class SQLiteCacheStore:
         """Delete every entry past its TTL, not only ones read again.
 
         `peek` drops an expired row when that exact key is looked up, which
-        never happens for a company dropped from the catalog or a query nobody
-        repeats. Discovery feeds are megabytes each, so those rows were the
-        bulk of the database: 425 MB across 319 rows, all of them expired.
+        never happens for an input nobody repeats.
         """
         now = _utcnow()
         conn = get_db_connection()
@@ -158,7 +156,7 @@ class SQLiteCacheStore:
     def reclaim_space(self, min_free_pages: int = 1000) -> bool:
         """VACUUM when deletions have left enough free pages to be worth it.
 
-        SQLite keeps freed pages in the file, so sweeping megabytes of feed
+        SQLite keeps freed pages in the file, so sweeping the
         cache does not shrink the database on its own. VACUUM rewrites it, and
         takes a write lock while it does -- call it from maintenance, never
         from a request.

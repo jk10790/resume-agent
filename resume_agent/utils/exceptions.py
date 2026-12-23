@@ -269,8 +269,8 @@ class FitEvaluationUnavailable(ResumeAgentError):
     """The model never produced a usable fit judgement.
 
     Raised instead of returning an invented score. A fabricated 5/10 is
-    indistinguishable from a real one once it reaches the UI or the
-    `discovered_roles` row, so callers must be able to tell the two apart.
+    indistinguishable from a real one once it reaches the UI,
+    so callers must be able to tell the two apart.
     """
 
     def __init__(self, message: str, fix_instructions: str = None):

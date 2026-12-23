@@ -69,22 +69,20 @@ class AgentCache:
         )
         logger.debug("Cached parsed resume", cache_key=cache_key)
 
-    def _analyzed_jd_key(self, jd_text: str, strict: bool) -> str:
+    def _analyzed_jd_key(self, jd_text: str) -> str:
         # Versioned: analyses made before must-haves existed are never reused.
-        # `strict` (session path) keeps analyses whose must-haves code verified
-        # apart from those a hosted model produced unchecked.
-        return f"mh1{'s' if strict else ''}_{self._hash_jd(jd_text)}"
+        return f"mh1_{self._hash_jd(jd_text)}"
 
-    def get_analyzed_jd(self, jd_text: str, strict: bool = False) -> Optional[Dict[str, Any]]:
-        cache_key = self._analyzed_jd_key(jd_text, strict)
+    def get_analyzed_jd(self, jd_text: str) -> Optional[Dict[str, Any]]:
+        cache_key = self._analyzed_jd_key(jd_text)
         cached = self.cache_store.get(self.ANALYZED_JD_NAMESPACE, cache_key)
         if cached:
             logger.info("Cache hit for analyzed JD", cache_key=cache_key)
             return cached.get("data")
         return None
 
-    def set_analyzed_jd(self, jd_text: str, analyzed_data: Dict[str, Any], strict: bool = False):
-        cache_key = self._analyzed_jd_key(jd_text, strict)
+    def set_analyzed_jd(self, jd_text: str, analyzed_data: Dict[str, Any]):
+        cache_key = self._analyzed_jd_key(jd_text)
         self.cache_store.put(
             self.ANALYZED_JD_NAMESPACE,
             cache_key,

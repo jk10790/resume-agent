@@ -90,12 +90,11 @@ app.add_middleware(
 )
 
 # Mount modular routers (health, applications, google drive, auth + user skills)
-from api.routers import health_router, applications_router, google_drive_router, auth_router, discover_router
+from api.routers import health_router, applications_router, google_drive_router, auth_router
 app.include_router(health_router)
 app.include_router(applications_router)
 app.include_router(google_drive_router)
 app.include_router(auth_router)
-app.include_router(discover_router)
 
 
 @app.middleware("http")
@@ -231,7 +230,6 @@ class TailorResumeAPIRequest(BaseModel):
     preserve_sections: Optional[list[str]] = None  # Sections to preserve exactly
     resume_doc_id: Optional[str] = None  # Optional: specific resume doc ID (defaults to configured)
     save_folder_id: Optional[str] = None  # Optional: folder to save to (defaults to configured)
-    discovered_role_id: Optional[int] = None
 
 
 class EvaluateFitRequest(BaseModel):
@@ -1431,7 +1429,6 @@ async def tailor_resume_stream(request: TailorResumeAPIRequest, http_request: Re
                 job_url=request.job_url,
                 resume_doc_id=request.resume_doc_id,
                 local_user_id=local_user_id,
-                discovered_role_id=request.discovered_role_id,
             )
 
             fit = orchestrator.evaluate_fit(FitRequest(**common), progress=progress)
@@ -1450,7 +1447,7 @@ async def tailor_resume_stream(request: TailorResumeAPIRequest, http_request: Re
                 refinement_feedback=request.refinement_feedback,
                 revert_target_entry=request.revert_target_entry,
                 save_folder_id=request.save_folder_id,
-                track_application=(request.track_application and not request.discovered_role_id),
+                track_application=request.track_application,
             )
             outcome = orchestrator.tailor(tailor_request, prior=fit, progress=progress)
             return orchestrator, tailor_request, fit, outcome

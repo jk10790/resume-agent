@@ -1,11 +1,10 @@
 """Drop expired cache entries and shrink the database file.
 
-The discovery feed cache is the bulk of `applications.db`: whole ATS boards
-stored as JSON, several megabytes each. Searches sweep expired rows as they
-run, but SQLite keeps the freed pages, so the file only shrinks when something
-runs VACUUM. That takes a write lock, so it lives here rather than in a request.
+SQLite keeps the pages a deleted row used, so `applications.db` only shrinks when
+something runs VACUUM. That takes a write lock, so it lives here rather than in a
+request.
 
-    python -m scripts.prune_discovery_cache [--vacuum]
+    python -m scripts.prune_cache [--vacuum]
 """
 
 from __future__ import annotations

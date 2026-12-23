@@ -21,10 +21,9 @@ class JSONExtractionError(ValueError):
 
     Kept distinct from `json.JSONDecodeError`, which means a candidate *was*
     located -- as-is, inside a ```json fence, or as the first bare `{...}`
-    span -- but failed to parse. Callers (`invoke_structured`,
-    `resume_agent.llm.session_executor.accept_completion`) rely on being able
-    to tell "nothing JSON-shaped here" apart from "something here, and it's
-    broken".
+    span -- but failed to parse. `invoke_structured` relies on being
+    able to tell "nothing JSON-shaped here" apart from "something here, and
+    it's broken".
     """
 
 
@@ -33,9 +32,7 @@ def extract_json_response(text: str) -> Dict[str, Any]:
 
     The single home for the tolerance `invoke_structured` has always applied:
     parse the text as-is, then a ```json fenced block, then the first
-    brace-delimited object anywhere in the text. Do not duplicate this logic
-    elsewhere -- both `invoke_structured` below and
-    `resume_agent.llm.session_executor.accept_completion` call this function.
+    brace-delimited object anywhere in the text.
 
     A `json.JSONDecodeError` raised while parsing a *located* candidate (the
     fenced or bare-brace cases) is intentionally not caught here; it
@@ -421,20 +418,6 @@ class LLMService:
         if task.expects_json:
             return self.invoke_structured(messages, tier=task.tier, use_cache=task.cache)
         return self.invoke_with_retry(messages, use_cache=task.cache, tier=task.tier)
-
-    def prepare_task(self, task_id: str, **variables: Any):
-        """Render a registered task and stop -- for the session, not a provider, to answer.
-
-        Does exactly what `run_task` does up to `task.render(**variables)`:
-        same `get_task`, same `render`, same `TaskError` on a missing
-        variable. It never calls `self.provider` and makes no network call.
-        Returns a `resume_agent.llm.session_executor.PreparedTask` carrying
-        the rendered messages and a signed `prepare_token` that ties a later
-        completion back to this exact rendering.
-        """
-        from ..llm.session_executor import prepare_task
-
-        return prepare_task(task_id, **variables)
 
     def invoke_structured(
         self,
