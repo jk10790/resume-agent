@@ -1,52 +1,18 @@
 # Architecture
 
-How the system works. This is the only design document — everything else that
-described earlier versions has been removed rather than left to rot.
+How the web app works and why. Setup and commands are in the
+[README](../README.md).
 
-Setup and commands live in [`../README.md`](../README.md).
+## Scope
 
----
+You bring a job posting. The app judges it against your resume, tailors the
+resume, and lets you review and approve the draft before it is saved to Drive.
 
-## What it does
-
-Judge a job posting against your resume, tailor the resume for it, and never put a
-claim in front of an employer that your resume does not support.
-
-## The web app, and the plugin that left
-
-This repo is the web app: `make ui`, FastAPI + React, for pasting a posting,
-checking fit, reviewing and approving drafts, saving to Drive and tracking
-applications. It does not search for jobs.
-
-Job search lives in a separate Claude Code plugin,
-[jk10790/job-search-mcp](https://github.com/jk10790/job-search-mcp), with its own
-code, brief, resume and database (`~/.job-search`). The two share nothing at run
-time. An `applications.db` from before the split keeps its old search tables
-(`discovered_roles`, `north_star_briefs`, `companies` and others); nothing here
+Job search is a separate Claude Code plugin,
+[job-search-mcp](https://github.com/jk10790/job-search-mcp), with its own code and
+data. A database from before the split keeps its old search tables
+(`discovered_roles`, `north_star_briefs`, `companies` and others). Nothing here
 reads or writes them.
-
----
-
-## Prompts and model tiers
-
-Every LLM call is one Markdown file in `resume_agent/prompts/library/`, whose
-frontmatter declares its model tier, cache policy and output format. One file per
-task — count them with `ls resume_agent/prompts/library/*.md` rather than trusting
-a number here, which has gone stale before:
-
-| tier | what runs there |
-|---|---|
-| `simple` | mechanical extraction — `resume.parse`, `jd.analyze`, `jd.extract`, `ats.score` |
-| `standard` | structured judgement — `resume.review` |
-| `complex` | anything that writes or judges — `tailor.*`, `fit.evaluate`, `resume.humanize`, `quality.improve` |
-
-The tier is declared, never inferred. The routing provider used to classify by
-prompt length, and its length factor saturated at exactly the "simple"
-threshold, so whole-resume rewrites landed on the cheap tier while shorter
-extraction calls did not. `tests/test_task_registry.py` asserts the policy over
-the whole library, so a new prompt is covered the moment it is added.
-
-Adding a task means adding a file. There is no manifest.
 
 ## Pipelines
 
@@ -59,77 +25,75 @@ tailor_resume   … → evaluate_fit → build_strategy → tailor_resume → hu
 publish_resume  save_to_google → generate_diff → track_application
 ```
 
-A step declares what it needs and what it produces, and the engine refuses to
-run one whose inputs are absent. That guarantee is why no step re-derives its
-own inputs defensively, which is where duplicate LLM calls used to come from.
+Defined in `pipelines/definitions.py`; the engine is `llm/pipeline.py`.
 
-Cost is attributed per step, so `usage` on a result says which stage spent what.
+- **Steps declare what they need and produce.** The engine refuses to run a step
+  whose inputs are missing, so no step re-derives them and pays for a second model call.
+- **Cost is recorded per step.**
+- **Publishing is separate** because it runs only after you approve, and calls no model.
+- **`build_strategy` is optional** (`TailorRequest.include_strategy_brief`). It was
+  45% of a measured run, so it runs only where the strategy is shown for review.
 
-**`build_strategy` is opt-in** (`TailorRequest.include_strategy_brief`). It
-measured at 45% of a tailoring run, and on the streaming path nobody reads the
-brief it produces. The job-strategy endpoints, where it *is* reviewed, build it
-explicitly.
+**Must-haves.** `jd.analyze` lists what the posting requires.
+`validation/requirements.py` drops any entry whose quote, terms or years are not in
+the posting. `fit.evaluate` then judges against that list. The score is the model's own.
 
-**Must-haves.** `jd.analyze` also returns `must_haves`, the things the posting
-requires. Code (`validation/requirements.py`, no model calls) drops any entry whose
-quote, terms or years are not in the posting and numbers the rest, and
-`fit.evaluate` is asked to judge against that list. The score is the model's own.
-Pinned by `test_requirements.py`.
+**Failures.** A fit check that fails raises an error; it never returns a made-up
+score. Steps that only polish a draft (humanize, ATS score) can fail without losing it.
 
----
+## Prompts and model tiers
 
-## Grounding: the part that must not fail
+Each model task is one Markdown file in `resume_agent/prompts/library/`. Its
+frontmatter sets the model tier, caching and output format. To add a task, add a file.
 
-A tailored resume may contain nothing the source resume and your confirmed facts
-do not support. This is enforced deterministically, for free, on every run —
-not by asking a model to check another model.
+| Tier | Used for | Tasks |
+|---|---|---|
+| `simple` | extraction and small edits | `resume.parse`, `jd.*`, `ats.score`, `skills.*`, `quality.strip_metrics`, `quality.dequote` |
+| `standard` | structured review | `resume.review` |
+| `complex` | writing and judging | `fit.evaluate`, `strategy.*`, `tailor.*`, `resume.humanize`, `quality.improve` |
 
-`resume_agent/validation/rules.py`:
+The tier is declared, not guessed. Guessing from prompt length once sent
+whole-resume rewrites to the cheapest model. Tiers choose a model only with
+`LLM_PROVIDER=taut`; other providers use one model for everything.
 
-| check | catches |
+**No prompt may contain an example with an invented figure.** Showing "Improved
+response time by 40%" teaches the model to invent one.
+
+## Grounding
+
+A tailored resume should claim nothing that your resume and confirmed facts do not
+support. Rules in `validation/rules.py` check every draft without a model call:
+
+| Check | Catches |
 |---|---|
 | `check_metric_provenance` | a number not in your resume or confirmed metrics |
-| `check_scale_claims` | the same fabrication without digits — "millions of orders" |
-| `check_skill_authenticity` | a technology you never claimed (capability phrases are skipped) |
+| `check_scale_claims` | scale without digits, such as "millions of orders" |
+| `check_skill_authenticity` | a technology you never claimed |
 | `check_experience_years` | an inflated year count |
-| `check_voice_drift` | first person where your source has none; bullets that grew to explain themselves |
-| `check_structure`, `check_jd_leakage` | shape, and job-description text pasted in |
+| `check_voice_drift` | first person your resume does not use; bloated bullets |
+| `check_structure` | an empty draft, no clear header, or an odd length |
+| `check_jd_leakage` | job-description text pasted in |
 
-Detection alone is not enough: `enforce_grounding` feeds what the rules flagged
-into a targeted removal pass, so a fabricated figure is taken out rather than
-reported. It costs nothing when the draft is clean.
+If a number is unsupported, `enforce_grounding` runs one targeted edit to remove it,
+then checks again. Everything else is flagged for you to judge, so read the draft
+before approving it.
 
-Mode is `TAILORING_VALIDATION_MODE` — `rules` (default, no LLM), `full` (adds one
-review call), `off`.
-
-**No prompt may show a worked example containing an invented figure.** A prompt
-demonstrating "Improved response time by 40%" teaches the model to invent one,
-whatever prohibition follows. `test_task_registry.py` fails the build on the
-known templates.
-
----
-
-## Google and the resume
-
-The web app reads resumes from Google Docs and saves to Drive, through its own
-Google sign-in: `storage/google_docs.py` and the Drive save in `api/`. A run can
-also carry its resume as text (`FitRequest.resume_text`), and then the parse cache
-keys on the text, there being no Drive version to key on.
+`TAILORING_VALIDATION_MODE` is `rules` (default), `full` (adds one model review) or `off`.
 
 ## Storage
 
-SQLite (`applications.db`), user-scoped throughout: confirmed skills and metrics,
-strategy briefs, applications, and a cache store with TTLs. A resume parse is keyed
-on the document's version, so it is paid once and reused for every role.
-`python -m scripts.prune_cache --vacuum` drops expired entries and shrinks the file.
+Resumes live in Google Drive, reached through the web app's own sign-in.
 
----
+Everything else is in SQLite (`applications.db`): confirmed skills and metrics,
+strategies, applications, and a cache with expiry times. Personal data is kept per
+user. A parsed resume is cached against the document's version, so it is parsed
+once until you edit it.
 
-## Tests
+## Tests that guard decisions
 
-Run `pytest tests/` for the current count; it is deliberately not recorded here. The tests that encode a decision rather than a behaviour:
-
-- `test_task_registry.py` — tier policy and the no-invented-metrics rule, over every task
-- `test_validation.py` — each grounding rule, including the ones added after a live run shipped a fabrication
-- `test_pipelines.py` — ordering, no duplicate derivation, per-step cost, and that every deferred import in `steps.py` resolves
-- `test_requirements.py` — must-haves not found in the posting are dropped before fit is judged
+- `test_task_registry.py`: tier policy and the no-invented-figures rule, for every prompt
+- `test_validation.py`: each grounding rule
+- `test_pipelines.py`: step order, no duplicate work, cost per step
+- `test_requirements.py`: must-haves not in the posting are dropped
+- `test_memory_isolation.py`: one user's facts never reach another user's prompt
+- `test_fit_evaluation_failure.py`: a failed fit check never becomes a score

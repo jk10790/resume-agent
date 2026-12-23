@@ -1,219 +1,122 @@
 # Resume Agent
 
-An AI-powered resume tailoring and job application assistant that helps you:
+A local web app that checks how well your resume fits a job posting, tailors the
+resume for it, and tracks your applications. Resumes are read from and saved to
+Google Drive.
 
-- **Tailor your resume** to match specific job descriptions
-- **Evaluate job fit** to determine if you're a good match
-- **Extract job descriptions** from job listing URLs
-- **Track applications** and manage your job search
+- **Fit check:** a 1–10 score with matches, gaps and recommendations
+- **Strategy first:** review and approve a plan for the role before the resume is rewritten
+- **Tailoring:** numbers your resume does not support are taken out; other unsupported claims are flagged
+- **Job description extraction** from a posting URL
+- **Application tracker** with search and statistics
+- **[Chrome extension](chrome_extension/README.md):** run the fit check from a job page
 
-## Features
+It does not search for jobs. For that, use the separate Claude Code plugin
+[job-search-mcp](https://github.com/jk10790/job-search-mcp). The two share no data.
 
-- **Resume tailoring** – AI customizes your resume from job descriptions while keeping content honest
-- **Job fit evaluation** – Fit score (1–10) and recommendations
-- **Job description extraction** – Scrape and clean JDs from URLs
-- **Google Docs integration** – Read/write resumes via Google Docs (OAuth or file-based auth)
-- **Application tracking** – SQLite-backed application tracker
-- **Change logging** – Markdown diffs of resume changes
-- **Multiple LLM providers** – Ollama, Groq, OpenAI, Anthropic (Claude), optional taut
-- **Job search** – not in this app. Finding jobs, and fit checks and tailoring inside a Claude Code session, are a separate plugin: [jk10790/job-search-mcp](https://github.com/jk10790/job-search-mcp)
-- **Prompt library** – one Markdown file per LLM task, each declaring its model tier ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+## Setup
 
-## Quick Start
+You need Python 3.10+, Node.js, a Google account, and access to one LLM provider.
 
-**How it works:** see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-### Prerequisites
-
-- Python 3.10+
-- An LLM provider: **Ollama**, **Groq**, **OpenAI**, or **Anthropic**
-- Google account (Drive + Docs) for the web app's resume storage
-- Node.js for the React frontend (if using Web UI)
-
-### Installation
+### 1. Install
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/jk10790/resume-agent.git
 cd resume-agent
-python3 -m venv venv   # or: python3 -m venv .venv
-source venv/bin/activate   # or: source .venv/bin/activate   (Windows: venv\Scripts\activate)
-pip install -r requirements.txt
-pip install -e .
+python3 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+make install
+npm install --prefix frontend
 ```
 
-On macOS with an externally-managed Python:
+### 2. Choose an LLM provider
 
-```bash
-pip install --break-system-packages -r requirements.txt
+Create `.env` in the project root with one of these:
+
+| Provider | `.env` settings |
+|---|---|
+| Groq | `LLM_PROVIDER=groq`, `GROQ_API_KEY=...` |
+| OpenAI | `LLM_PROVIDER=openai`, `OPENAI_API_KEY=...` |
+| Anthropic | `LLM_PROVIDER=anthropic`, `ANTHROPIC_API_KEY=...` |
+| Ollama (local, default) | `LLM_PROVIDER=ollama`, `OLLAMA_MODEL=llama2`; run `ollama pull llama2` and `ollama serve` |
+
+Anthropic uses `claude-sonnet-4-6` unless you set `ANTHROPIC_MODEL`. The app sends a
+`temperature`, which Claude 4.7 and later reject, so newer models need a code change.
+
+`LLM_PROVIDER=taut` routes calls through the taut middleware, which picks a model
+per task and records cost. It is not on PyPI; see the note in `requirements.txt`.
+
+### 3. Connect Google
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Drive** and **Docs** APIs.
+2. On the OAuth consent screen, add the scopes `drive`, `documents`, `userinfo.email` and `userinfo.profile`. While the app is in Testing mode, add yourself as a test user.
+3. Create an OAuth client ID of type **Web application** with the redirect URI `http://localhost:8000/api/auth/google/callback`.
+4. Add to `.env`:
+
+```env
+GOOGLE_OAUTH_CLIENT_ID=your_client_id.apps.googleusercontent.com
+GOOGLE_OAUTH_CLIENT_SECRET=your_client_secret
+SESSION_SECRET_KEY=a-long-random-string
 ```
 
-### LLM configuration
-
-Pick one provider and add to `.env`:
-
-**Groq (recommended)**  
-`LLM_PROVIDER=groq`  
-`GROQ_API_KEY=<your_key>`  
-`GROQ_MODEL=llama-3.3-70b-versatile`
-
-**Ollama (local)**  
-`LLM_PROVIDER=ollama`  
-`OLLAMA_MODEL=llama2`  
-Run: `ollama serve` and `ollama pull llama2`
-
-**OpenAI**  
-`LLM_PROVIDER=openai`  
-`OPENAI_API_KEY=<your_key>`  
-`OPENAI_MODEL=gpt-4o-mini`
-
-**Anthropic (Claude)**  
-`LLM_PROVIDER=anthropic`  
-`ANTHROPIC_API_KEY=<your_key>`  
-`ANTHROPIC_MODEL=claude-sonnet-4-20250514`
-
-**Taut (optional)**  
-`LLM_PROVIDER=taut` routes calls through the taut middleware (tiered models, cost accounting). taut is not on PyPI: it needs a local editable install (`pip install -e ../taut`; see `requirements.txt`).
-
-A more capable model generally follows edit instructions more reliably. Switching providers needs only `.env` changes, e.g. `OPENAI_MODEL=gpt-4o`.
-
-### Google API (web app only)
-
-1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **Drive API** and **Docs API**.
-2. Create **OAuth 2.0** credentials (Web application).
-3. Add redirect URI: `http://localhost:8000/api/auth/google/callback`.
-4. In **OAuth consent screen**, add scopes: `drive`, `documents`, `userinfo.email`, `userinfo.profile`. Add test users if the app is in Testing mode.
-5. In `.env`:
-   ```env
-   GOOGLE_OAUTH_CLIENT_ID=your_client_id.apps.googleusercontent.com
-   GOOGLE_OAUTH_CLIENT_SECRET=your_client_secret
-   SESSION_SECRET_KEY=your-random-secret-key
-   ```
-
-No `credentials.json` or manual doc IDs needed for the Web UI.
-
-Google Drive and Docs are available only through the web app's Google sign-in. The CLI cannot use file-based Google auth.
-
-### Interactive env setup (optional)
-
-```bash
-make setup    # runs scripts/setup_env.py
-```
-
-### Validate setup
-
-```bash
-python validate_app.py
-```
-
-## Usage
-
-### Web UI (recommended)
-
-Start backend and React frontend together:
+### 4. Run
 
 ```bash
 make ui
 ```
 
-Then open **http://localhost:3000**.  
-To run them separately: `make api` (port 8000) and `make frontend` (port 3000).
+Open http://localhost:3000 and sign in with Google. `make stop` frees ports 8000
+and 3000. `make api` and `make frontend` run each half on its own.
 
-**Alternative UI:**  
-- CLI only: see below.
+## Command line
 
-### Command line
-
-The CLI only reads the application tracker. The `evaluate`, `tailor` and `apply` subcommands exist but exit with status 1 after printing "Google Drive/Docs are available only via the web app." (no resume work is done); use the web UI for those.
+The CLI reads the application tracker:
 
 ```bash
-# List / search / stats
 python main.py list
 python main.py stats
 python main.py search "company name"
 ```
 
-## Configuration
+`evaluate`, `tailor` and `apply` need a Google sign-in, so they only work in the web app.
 
-### Environment variables
+## Other settings
 
-**LLM**  
-- `LLM_PROVIDER` – `ollama` | `groq` | `openai` | `anthropic` | `taut` (tiered routing + per-call cost accounting)  
-- Groq: `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_TEMPERATURE`, `GROQ_TOP_P`, `GROQ_MAX_TOKENS`  
-- Ollama: `OLLAMA_MODEL`  
-- OpenAI: `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TEMPERATURE`, `OPENAI_TOP_P`, `OPENAI_MAX_TOKENS`  
-- Anthropic: `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_TEMPERATURE`, `ANTHROPIC_MAX_TOKENS`
+All optional. The full list, with defaults, is in [`resume_agent/config.py`](resume_agent/config.py).
 
-**Google (optional for Web UI)**  
-- `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`  
-- `GOOGLE_OAUTH_REDIRECT_URI` (default: `http://localhost:8000/api/auth/google/callback`)  
-- `SESSION_SECRET_KEY`
+| Variable | Purpose |
+|---|---|
+| `TAILORING_VALIDATION_MODE` | `rules` (default), `full` (adds a model review) or `off` |
+| `API_CORS_ORIGINS` | allowed origins; add your Chrome extension's here |
+| `GOOGLE_OAUTH_REDIRECT_URI`, `FRONTEND_URL` | change these if you change ports |
+| `APPLICATION_DB_PATH` | database location (default `applications.db`) |
+| `LLM_CACHE_TTL_HOURS` | how long model answers are reused (default 168) |
 
-**Chrome extension**  
-- To use the [Chrome extension](chrome_extension/README.md) (evaluate fit from any job page), add your extension origin to CORS:  
-  `API_CORS_ORIGINS=http://localhost:3000,chrome-extension://YOUR_EXTENSION_ID`  
-  (Get the ID from `chrome://extensions` after loading the unpacked extension.)
-
-**Other**  
-- `APPLICATION_DB_PATH`, `MEMORY_FILE`, `LOG_FILE`  
-- `LLM_CACHE_SIZE`, `LLM_MAX_RETRIES`, `LLM_RETRY_DELAY`  
-- `JD_EXTRACTION_TIMEOUT`, `JD_TEXT_LIMIT`
-- `TAILORING_VALIDATION_MODE` – `rules` (default) | `full` | `off`  
-- `GOOGLE_API_TIMEOUT`
-
-## Testing
+## Development
 
 ```bash
-pytest tests/ -v
+make test
+python validate_app.py                      # quick check of imports, settings and database
+python -m scripts.prune_cache --vacuum      # drop expired cache entries and shrink the database
+python scripts/run_resume_agent.py "..."    # Claude Agent SDK chat; needs ANTHROPIC_API_KEY
 ```
 
-**Test layout**
+| Path | Contents |
+|---|---|
+| `api/` | FastAPI backend |
+| `frontend/` | React (Vite) UI |
+| `chrome_extension/` | fit check from a job page |
+| `resume_agent/` | agents, pipelines, prompts, validation, storage |
+| `tests/` | test suite |
 
-- **Decisions, not just behaviour:** `test_task_registry.py` (model-tier policy over every task), `test_validation.py` (grounding rules), `test_pipelines.py` (step ordering and cost)
-- `test_taut_provider.py` is skipped when taut is not installed
-
-`make test` runs all tests (`make test-all` is equivalent).
-
-## Project structure
-
-```
-resume-agent/
-├── api/                    # FastAPI app
-│   ├── main.py
-│   └── routers/            # health, auth, applications, google_drive
-├── resume_agent/
-│   ├── agents/             # Parser, JD analyzer, fit evaluator, tailor, quality, ATS scorer
-│   ├── agent/              # Claude Agent SDK tools (scripts/run_resume_agent.py)
-│   ├── models/             # Pydantic models
-│   ├── llm/                # Task registry, pipeline engine
-│   ├── prompts/library/    # One Markdown file per LLM task (tier declared in frontmatter)
-│   ├── pipelines/          # Fit/tailor/publish
-│   ├── validation/         # Deterministic grounding rules
-│   ├── review/             # Review bundles, ATS parsing
-│   ├── services/           # LLM, strategy briefs, resume source
-│   ├── storage/, tracking/, utils/, config.py
-├── docs/ARCHITECTURE.md    # The design doc
-├── frontend/                # React (Vite) UI
-├── chrome_extension/        # Fit evaluation from any job page
-├── scripts/                 # setup_env, prune_cache, run_resume_agent
-├── tests/
-├── main.py                 # CLI entry
-├── validate_app.py
-├── requirements.txt
-└── Makefile
-```
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works and why.
 
 ## Troubleshooting
 
-**Google OAuth**  
-- *redirect_uri_mismatch* – Use exactly `http://localhost:8000/api/auth/google/callback` in Cloud Console and `.env`.  
-- *Access blocked / invalid request* – Add test users in OAuth consent screen; add required scopes.  
-
-**LLM**  
-- *Missing API key* – Set the key for your provider (`GROQ_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`).  
-- *Provider not found* – Set `LLM_PROVIDER` to `groq`, `ollama`, `openai`, `anthropic`, or `taut`.
-
-**General**  
-- `.env` must be in project root. Paths in config resolve relative to project root.
+- **`redirect_uri_mismatch`:** the redirect URI in Cloud Console and `.env` must match exactly.
+- **Google says access is blocked:** add yourself as a test user and check the scopes.
+- **Missing API key:** set the key for the provider named in `LLM_PROVIDER`.
+- **Model not found (404):** the model has been retired; set a current one in `.env`.
 
 ## License
 
