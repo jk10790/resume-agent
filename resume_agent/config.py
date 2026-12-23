@@ -59,24 +59,24 @@ class Settings(BaseSettings):
 
     # Anthropic settings
     anthropic_api_key: Optional[str] = Field(None, validation_alias=AliasChoices('ANTHROPIC_API_KEY'))
-    anthropic_model: str = Field("claude-sonnet-4-20250514", validation_alias=AliasChoices('ANTHROPIC_MODEL'))
+    anthropic_model: str = Field("claude-sonnet-4-6", validation_alias=AliasChoices('ANTHROPIC_MODEL'))
     anthropic_temperature: float = Field(0.3, validation_alias=AliasChoices('ANTHROPIC_TEMPERATURE'))
     anthropic_max_tokens: int = Field(4096, validation_alias=AliasChoices('ANTHROPIC_MAX_TOKENS'))
 
     # taut middleware settings (LLM_PROVIDER=taut). Models are litellm ids, so
     # they carry a provider prefix: anthropic/claude-..., openai/gpt-...
     taut_default_model: str = Field(
-        "anthropic/claude-sonnet-4-5-20250929", validation_alias=AliasChoices('TAUT_DEFAULT_MODEL')
+        "anthropic/claude-sonnet-4-6", validation_alias=AliasChoices('TAUT_DEFAULT_MODEL')
     )
     taut_routing_enabled: bool = Field(True, validation_alias=AliasChoices('TAUT_ROUTING_ENABLED'))
     taut_tier_simple: str = Field(
         "anthropic/claude-haiku-4-5-20251001", validation_alias=AliasChoices('TAUT_TIER_SIMPLE')
     )
     taut_tier_standard: str = Field(
-        "anthropic/claude-sonnet-4-5-20250929", validation_alias=AliasChoices('TAUT_TIER_STANDARD')
+        "anthropic/claude-sonnet-4-6", validation_alias=AliasChoices('TAUT_TIER_STANDARD')
     )
     taut_tier_complex: str = Field(
-        "anthropic/claude-sonnet-4-5-20250929", validation_alias=AliasChoices('TAUT_TIER_COMPLEX')
+        "anthropic/claude-sonnet-4-6", validation_alias=AliasChoices('TAUT_TIER_COMPLEX')
     )
     taut_timeout: float = Field(180.0, validation_alias=AliasChoices('TAUT_TIMEOUT'))  # The strategy brief writes a large JSON document and routinely runs past 60s; a shorter timeout just buys a retry that costs another full attempt.
 

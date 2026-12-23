@@ -276,7 +276,7 @@ class AnthropicProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model_name: str = "claude-sonnet-4-20250514",
+        model_name: str = "claude-sonnet-4-6",
         temperature: float = 0.3,
         max_tokens: int = 4096,
     ):
@@ -384,7 +384,7 @@ class TautProvider(LLMProvider):
                     "1. Add the upstream key to .env (e.g. ANTHROPIC_API_KEY=...)\n"
                     "2. Set LLM_PROVIDER=taut\n"
                     "3. Set TAUT_DEFAULT_MODEL to a litellm model id, e.g. "
-                    "anthropic/claude-sonnet-4-5-20250929"
+                    "anthropic/claude-sonnet-4-6"
                 ),
             )
         try:
@@ -557,7 +557,7 @@ def create_provider(provider_type: str, **kwargs) -> LLMProvider:
 
     elif provider_type == "anthropic":
         api_key = kwargs.get("api_key")
-        model_name = kwargs.get("model_name", "claude-sonnet-4-20250514")
+        model_name = kwargs.get("model_name", "claude-sonnet-4-6")
         temperature = kwargs.get("temperature", 0.3)
         max_tokens = kwargs.get("max_tokens", 4096)
         return AnthropicProvider(
@@ -570,7 +570,7 @@ def create_provider(provider_type: str, **kwargs) -> LLMProvider:
     elif provider_type == "taut":
         return TautProvider(
             api_key=kwargs.get("api_key"),
-            default_model=kwargs.get("default_model", "anthropic/claude-sonnet-4-5-20250929"),
+            default_model=kwargs.get("default_model", "anthropic/claude-sonnet-4-6"),
             tiers=kwargs.get("tiers"),
             routing_enabled=kwargs.get("routing_enabled", True),
             temperature=kwargs.get("temperature", 0.3),

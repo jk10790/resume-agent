@@ -55,8 +55,8 @@ class _DummyCacheStore:
 
 TIERS = {
     "simple": ["anthropic/claude-haiku-4-5-20251001"],
-    "standard": ["anthropic/claude-sonnet-4-5-20250929"],
-    "complex": ["anthropic/claude-sonnet-4-5-20250929"],
+    "standard": ["anthropic/claude-sonnet-4-6"],
+    "complex": ["anthropic/claude-sonnet-4-6"],
 }
 
 
@@ -64,7 +64,7 @@ def _provider(pipeline: _FakePipeline, **kwargs) -> TautProvider:
     with patch("taut.create_pipeline", return_value=pipeline):
         return TautProvider(
             api_key="test-key",
-            default_model="anthropic/claude-sonnet-4-5-20250929",
+            default_model="anthropic/claude-sonnet-4-6",
             tiers=kwargs.pop("tiers", TIERS),
             **kwargs,
         )
@@ -72,7 +72,7 @@ def _provider(pipeline: _FakePipeline, **kwargs) -> TautProvider:
 
 def test_missing_api_key_raises():
     with pytest.raises(LLMError):
-        TautProvider(api_key="", default_model="anthropic/claude-sonnet-4-5-20250929")
+        TautProvider(api_key="", default_model="anthropic/claude-sonnet-4-6")
 
 
 def test_messages_are_mapped_to_taut_roles():
@@ -138,7 +138,7 @@ def test_routing_disabled_pins_the_default_model():
 
     provider.invoke([SystemMessage(content="Extract education.")])
 
-    assert pipeline.requests[0].model == "anthropic/claude-sonnet-4-5-20250929"
+    assert pipeline.requests[0].model == "anthropic/claude-sonnet-4-6"
 
 
 def test_no_tiers_configured_pins_the_default_model():
@@ -147,7 +147,7 @@ def test_no_tiers_configured_pins_the_default_model():
 
     provider.invoke([SystemMessage(content="Extract education.")])
 
-    assert pipeline.requests[0].model == "anthropic/claude-sonnet-4-5-20250929"
+    assert pipeline.requests[0].model == "anthropic/claude-sonnet-4-6"
 
 
 def test_empty_message_list_raises():
@@ -200,7 +200,7 @@ def test_usage_reaches_llm_service_metadata():
     assert service.last_invoke_metadata["input_tokens"] == 120
     assert service.last_invoke_metadata["cost_usd"] == 0.00031
     # The configured model stays distinguishable from the one routing picked.
-    assert service.last_invoke_metadata["model"] == "anthropic/claude-sonnet-4-5-20250929"
+    assert service.last_invoke_metadata["model"] == "anthropic/claude-sonnet-4-6"
 
 
 def test_factory_builds_a_taut_provider():
@@ -209,8 +209,8 @@ def test_factory_builds_a_taut_provider():
         provider = create_provider(
             "taut",
             api_key="test-key",
-            default_model="anthropic/claude-sonnet-4-5-20250929",
+            default_model="anthropic/claude-sonnet-4-6",
             tiers=TIERS,
         )
     assert isinstance(provider, TautProvider)
-    assert provider.get_model_name() == "anthropic/claude-sonnet-4-5-20250929"
+    assert provider.get_model_name() == "anthropic/claude-sonnet-4-6"
