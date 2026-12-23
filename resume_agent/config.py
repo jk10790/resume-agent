@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     )
     taut_routing_enabled: bool = Field(True, validation_alias=AliasChoices('TAUT_ROUTING_ENABLED'))
     taut_tier_simple: str = Field(
-        "anthropic/claude-haiku-4-5-20251001", validation_alias=AliasChoices('TAUT_TIER_SIMPLE')
+        "anthropic/claude-haiku-5-5", validation_alias=AliasChoices('TAUT_TIER_SIMPLE')
     )
     taut_tier_standard: str = Field(
         "anthropic/claude-sonnet-4-6", validation_alias=AliasChoices('TAUT_TIER_STANDARD')

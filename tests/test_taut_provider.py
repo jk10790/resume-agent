@@ -28,7 +28,7 @@ class _FakeUsage:
 
 
 class _FakeResponse:
-    def __init__(self, content: str = '{"ok": true}', model: str = "anthropic/claude-haiku-4-5-20251001"):
+    def __init__(self, content: str = '{"ok": true}', model: str = "anthropic/claude-haiku-5-5"):
         self.content = content
         self.model = model
         self.usage = _FakeUsage()
@@ -54,7 +54,7 @@ class _DummyCacheStore:
 
 
 TIERS = {
-    "simple": ["anthropic/claude-haiku-4-5-20251001"],
+    "simple": ["anthropic/claude-haiku-5-5"],
     "standard": ["anthropic/claude-sonnet-4-6"],
     "complex": ["anthropic/claude-sonnet-4-6"],
 }
@@ -123,6 +123,36 @@ def test_declared_tier_pins_that_tier_s_model():
     assert pipeline.requests[1].model == TIERS["simple"][0]
 
 
+def test_haiku_5_5_gets_only_settings_it_accepts():
+    """Haiku 5.5 rejects a custom temperature and thinks unless told not to."""
+    pipeline = _FakePipeline()
+    provider = _provider(pipeline, temperature=0.3, max_tokens=3000)
+    message = [SystemMessage(content="Extract education.")]
+
+    provider.invoke(message, tier="simple")
+    provider.invoke(message)  # the classifier may still pick Haiku
+    provider.invoke(message, tier="complex")
+
+    simple, unrouted, complex_ = pipeline.requests
+    for request in (simple, unrouted):
+        assert request.temperature is None
+        assert request.max_tokens == 4000
+        assert request.metadata["openai_params"] == {"thinking": {"type": "disabled"}}
+    assert complex_.temperature == 0.3
+    assert complex_.max_tokens == 3000
+    assert "openai_params" not in complex_.metadata
+
+
+def test_thinking_switch_is_not_sent_when_another_vendor_may_be_picked():
+    pipeline = _FakePipeline()
+    provider = _provider(pipeline, tiers={**TIERS, "complex": ["openai/gpt-4o-mini"]})
+
+    provider.invoke([SystemMessage(content="Extract education.")])
+
+    assert pipeline.requests[0].temperature is None
+    assert "openai_params" not in pipeline.requests[0].metadata
+
+
 def test_unknown_tier_falls_back_to_the_classifier():
     pipeline = _FakePipeline()
     provider = _provider(pipeline)
@@ -177,7 +207,7 @@ def test_usage_is_recorded_on_the_provider():
     provider.invoke([SystemMessage(content="Extract education.")])
 
     assert provider.last_usage == {
-        "routed_model": "anthropic/claude-haiku-4-5-20251001",
+        "routed_model": "anthropic/claude-haiku-5-5",
         "input_tokens": 120,
         "output_tokens": 40,
         "cached_tokens": 0,
@@ -196,7 +226,7 @@ def test_usage_reaches_llm_service_metadata():
         service = LLMService(provider_type="taut", api_key="test-key")
         service.invoke_with_retry([SystemMessage(content="Extract education.")], use_cache=False, max_retries=1)
 
-    assert service.last_invoke_metadata["routed_model"] == "anthropic/claude-haiku-4-5-20251001"
+    assert service.last_invoke_metadata["routed_model"] == "anthropic/claude-haiku-5-5"
     assert service.last_invoke_metadata["input_tokens"] == 120
     assert service.last_invoke_metadata["cost_usd"] == 0.00031
     # The configured model stays distinguishable from the one routing picked.

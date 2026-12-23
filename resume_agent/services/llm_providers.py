@@ -353,6 +353,11 @@ class AnthropicProvider(LLMProvider):
         return self.model_name
 
 
+# Rejects any non-default temperature, thinks unless told not to, and counts
+# about 30% more tokens for the same text than Haiku 4.5.
+_HAIKU_5_5 = "claude-haiku-5-5"
+
+
 class TautProvider(LLMProvider):
     """taut middleware as an in-process provider.
 
@@ -456,6 +461,27 @@ class TautProvider(LLMProvider):
         models = self.tiers.get(tier) or []
         return models[0] if models else None
 
+    def _request_settings(self, routed_model: Optional[str]) -> Dict[str, Any]:
+        """Sampling, thinking and length settings the chosen model accepts.
+
+        With no model chosen yet, taut may pick any configured tier, so the
+        settings must suit all of them.
+        """
+        candidates = (
+            [routed_model]
+            if routed_model
+            else [model for models in self.tiers.values() for model in models]
+        )
+        if not any(_HAIKU_5_5 in model for model in candidates):
+            return {"temperature": self.temperature, "max_tokens": self.max_tokens}
+
+        settings: Dict[str, Any] = {"max_tokens": self.max_tokens * 4 // 3}
+        # Thinking counts toward max_tokens and could cut off a parsed resume.
+        # Other vendors' models do not accept the parameter.
+        if all("claude" in model for model in candidates):
+            settings["metadata"] = {"openai_params": {"thinking": {"type": "disabled"}}}
+        return settings
+
     def invoke(self, messages: List[BaseMessage], tier: Optional[str] = None) -> str:
         from taut import LLMRequest
 
@@ -478,8 +504,7 @@ class TautProvider(LLMProvider):
             # Left unset only when no tier was declared and routing is on: that
             # is what lets the classifier pick.
             model=routed_model,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
+            **self._request_settings(routed_model),
         )
         try:
             response = self._pipeline.run_sync(request)
